@@ -28,12 +28,14 @@
 - 外部 CLI 严禁执行 `git commit`、`git push` 或切分支；主会话收活时通过 `git status --short`、`git diff` 核对改动并亲自跑 `npx tsc --noEmit` 与 `npm run build`。
 - 视觉与手感类步骤（Phase 1 各步）在构建通过后，由主会话启动本地预览并核对交互与画面表现。
 
+### 核心原则：设计与编码分离
+
+- **尽量不让 Astra / 主会话（Gemini 4 Neon Medium）写常规代码**：美术设计、视觉方案、着色器/建模技术选型与复杂架构拆解由 **Codex `gpt-6.2-astra (medium)`** 或主会话负责；凡是能抽离出清晰、可执行实现方案的纯开发任务，一律交给 **CodeBuddy** 编写。
+- **例外**：当某项任务（如复杂自定义 GLSL Shader、精密程序化 3D 拓扑建模）把方案写细反而比直接写代码更耗额度或更易失真时，直接由 `gpt-6.2-astra (medium)` 编写代码。
+
 ### 本项目分档映射
 
-| 档位 | 执行者与模型 | 适用任务 |
+| 档位 | 执行者与模型 | 适用任务与兜底策略 |
 |---|---|---|
-| 查找 | ① CodeBuddy `hy4flash-free` → ② ZCode `GLM-5.3-Flash` → ③ CodeBuddy `deepseek-v4.1-flash` | 跨目录只读检索、模块结构梳理 |
-| 轻 | 同查找档 ①→②→③；均不对再派 Codex `gpt-6-luna`（`medium`） | Vite/TS/Three.js 工程样板、样式与配置、`spring.ts` 等纯数学工具、品种数据表、文档同步、机械修改 |
-| 中 | 先试 CodeBuddy `hy4flash-free`（做不对再 fallback `deepseek-v4.1-flash` 或升 Codex `gpt-6.2-sol` `medium`） | `engine.ts`、`camera.ts`、`props.ts`、`dayNight.ts`、`woolBall.ts`、瞬时 HUD、存档/音效模块、一般功能与 bug 修复 |
-| 重 | Codex `gpt-6.2-sol`（`high`） | `diorama.ts`（有机羽化地形 Shader）、`sheepMesh.ts`（特写级羊毛毡小羊建模与材质）、`pointer.ts`（手势解耦与 0.5s 蓄力拎起/滑剪）、复杂生态 AI、跨系统联调 |
-| 特重 | Codex `gpt-6.2-astra`（`high`） | 仅在重档失败一次后，或大型跨系统重构前征得用户同意后再用 |
+| 查找 / 轻 / 中 | ① CodeBuddy `hy4flash-free` → ② ZCode `GLM-5.3-Flash`（**仅周末使用**）→ ③ CodeBuddy `deepseek-v4.1-flash` | 只读检索、样板/样式/工具、常规模块（`engine.ts`、`camera.ts`、`props.ts`、`sheepAI.ts`、HUD、存档、音效等）及所有已拆清方案的纯开发任务。**三步均不行时直接告知用户并中断任务，不擅自升档。** |
+| 重 / 美术与核心视觉 | Codex `gpt-6.2-astra`（`medium`） | 美术与视觉方案设计、复杂自定义 Shader（`diorama.ts`）、特写级程序化 3D 建模（`sheepMesh.ts`）、高难度手势与跨系统核心逻辑（`pointer.ts`）。**Codex 额度用完后，直接换主会话（Gemini 4 Neon Medium）接手。** |
