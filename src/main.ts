@@ -6,12 +6,14 @@ import { Engine } from './core/engine';
 import { PastureCamera } from './core/camera';
 import { PastureDiorama } from './world/diorama';
 import { PastureProps } from './world/props';
+import { SheepFlock } from './entities/sheepAI';
 
 interface SheepDebug {
   setPowerSave(enabled: boolean): void;
   isPowerSave(): boolean;
   isPaused(): boolean;
   resetView(): void;
+  setAllWoolGrowth(growth: number): void;
 }
 
 declare global {
@@ -63,11 +65,15 @@ engine.scene.add(diorama.group);
 const props = new PastureProps(diorama.field);
 engine.scene.add(props.group);
 
+const flock = new SheepFlock(diorama.field, 7);
+engine.scene.add(flock.group);
+
 engine.onResize((width, height) => pastureCamera.resize(width, height));
 engine.onUpdate((dt, elapsed) => {
   pastureCamera.update(dt);
   diorama.update(dt, elapsed);
   props.update(dt, elapsed);
+  flock.update(dt, elapsed);
 });
 engine.start(pastureCamera.camera);
 
@@ -77,4 +83,5 @@ window.__sheepDebug = {
   isPowerSave: () => engine.isPowerSave(),
   isPaused: () => engine.isPaused(),
   resetView: () => pastureCamera.resetView(),
+  setAllWoolGrowth: (growth) => flock.setAllWoolGrowth(growth),
 };

@@ -1,0 +1,532 @@
+import * as THREE from 'three';
+import { SheepMesh, type SheepAppearance, type SheepExpression, type SheepPoseInput } from './sheepMesh';
+import type { DioramaField } from '../world/diorama';
+import { Spring1D, TACTILE_SNAP_PRESETS } from '../core/spring';
+
+export type SheepAIState = 'idle' | 'graze' | 'walk' | 'wade' | 'hop';
+
+export interface SheepAgent {
+  readonly id: number;
+  readonly mesh: SheepMesh;
+  x: number;
+  z: number;
+  yaw: number;
+  state: SheepAIState;
+  /** 0..1，吃草时增长；调用 mesh.setWoolGrowth 后毛团肉眼可见变蓬松。 */
+  woolGrowth: number;
+  /** true 时暂停 AI 的位置/状态更新，为 Step 1.4 的撸毛/拎起接管预留。 */
+  externalControl: boolean;
+}
+
+const clamp = THREE.MathUtils.clamp;
+const TAU = Math.PI * 2;
+const WOOL_COLORS: readonly THREE.ColorRepresentation[] = [
+  0xfaf5ea, 0xfcf7ee, 0xf6efe0, 0xfbf3e6,
+];
+
+/** 确定性伪随机，保证每次打开牧场布点一致。 */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function approach(current: number, target: number, rate: number, dt: number): number {
+  return current + (target - current) * (1 - Math.exp(-rate * dt));
+}
+
+/** 取到目标角度的最短转向差，避免 yaw 在 ±π 处绕远路。 */
+function angleDelta(from: number, to: number): number {
+  let d = (to - from) % TAU;
+  if (d > Math.PI) d -= TAU;
+  if (d < -Math.PI) d += TAU;
+  return d;
+}
+
+interface SheepRuntime {
+  agent: SheepAgent;
+  /** 0..1 的性格活泼度，影响散步速度。 */
+  personality: number;
+  stateTime: number;
+  stateDuration: number;
+  nextLook: number;
+  lookYaw: number;
+  lookRoll: number;
+  targetX: number;
+  targetZ: number;
+  wasOutside: boolean;
+  sleepy: boolean;
+  hopLanded: boolean;
+  walkCycle: number;
+  walkSpeed: number;
+  earBounce: number;
+  tailWag: number;
+  liftHeight: number;
+  inAirKick: number;
+  woolTremble: number;
+  expression: SheepExpression;
+  headPitch: Spring1D;
+  headYaw: Spring1D;
+  headRoll: Spring1D;
+  squashY: Spring1D;
+  pose: SheepPoseInput;
+}
+
+export class SheepFlock {
+  readonly group = new THREE.Group();
+  readonly agents: SheepAgent[] = [];
+
+  private readonly field: DioramaField;
+  private readonly random = mulberry32(0x5eed);
+  private readonly runtimes: SheepRuntime[] = [];
+
+  constructor(field: DioramaField, count = 7) {
+    this.field = field;
+    this.group.name = 'Sheep Flock';
+    const total = Math.max(1, Math.floor(count));
+    const placed: { x: number; z: number }[] = [];
+
+    for (let i = 0; i < total; i++) {
+      const point = this.findSpawn(placed, i < 2);
+      placed.push(point);
+
+      const appearance: SheepAppearance = {
+        seed: Math.floor(this.random() * 0xffffffff),
+        scale: 0.93 + this.random() * 0.14,
+        woolColor: WOOL_COLORS[Math.floor(this.random() * WOOL_COLORS.length)],
+        initialWoolGrowth: 0.35 + this.random() * 0.55,
+      };
+      const mesh = new SheepMesh(appearance);
+      mesh.root.position.set(point.x, field.getGroundHeight(point.x, point.z), point.z);
+      mesh.root.rotation.y = this.random() * TAU;
+      this.group.add(mesh.root);
+
+      const agent: SheepAgent = {
+        id: i,
+        mesh,
+        x: point.x,
+        z: point.z,
+        yaw: mesh.root.rotation.y,
+        state: 'idle',
+        woolGrowth: appearance.initialWoolGrowth ?? 0.55,
+        externalControl: false,
+      };
+      this.agents.push(agent);
+      this.runtimes.push(this.createRuntime(agent));
+    }
+  }
+
+  update(dt: number, elapsed: number): void {
+    const step = clamp(dt, 0, 0.1);
+    for (const runtime of this.runtimes) this.updateAgent(runtime, step, elapsed);
+  }
+
+  /** 控制台一键测试：0 为刚剪完毛，1 为满毛。 */
+  setAllWoolGrowth(growth: number): void {
+    const g = clamp(growth, 0, 1);
+    for (const agent of this.agents) {
+      agent.woolGrowth = g;
+      agent.mesh.setWoolGrowth(g);
+    }
+  }
+
+  dispose(): void {
+    for (const agent of this.agents) agent.mesh.dispose();
+    this.agents.length = 0;
+    this.runtimes.length = 0;
+    this.group.removeFromParent();
+    this.group.clear();
+  }
+
+  /** 在草甸上找布点：主岛内缩、远离小溪、彼此间距 >= 1.6；前两只优先落在中央草甸。 */
+  private findSpawn(placed: readonly { x: number; z: number }[], preferCenter: boolean): { x: number; z: number } {
+    const radius = Math.min(this.field.boundsRadius * 0.82, 7.2);
+    for (let attempt = 0; attempt < 320; attempt++) {
+      let x: number;
+      let z: number;
+      if (preferCenter && attempt < 70) {
+        const angle = this.random() * TAU;
+        const r = 0.4 + this.random() * 2.7;
+        x = Math.cos(angle) * r + 1.0;
+        z = Math.sin(angle) * r + 0.2;
+      } else {
+        const angle = this.random() * TAU;
+        const r = Math.sqrt(this.random()) * radius;
+        x = Math.cos(angle) * r;
+        z = Math.sin(angle) * r;
+      }
+      if (!this.field.isInsidePasture(x, z, 1.35)) continue;
+      if (this.field.getStreamDistance(x, z) <= 1.0) continue;
+      const biome = this.field.getBiomeAt(x, z);
+      if (biome !== 'meadow' && biome !== 'wheat') continue;
+      let clear = true;
+      for (const p of placed) {
+        if (Math.hypot(x - p.x, z - p.z) < 1.6) {
+          clear = false;
+          break;
+        }
+      }
+      if (clear) return { x, z };
+    }
+    // 极端情况下放宽生境与间距限制，但仍保证不在水里、不出岛。
+    for (let attempt = 0; attempt < 400; attempt++) {
+      const angle = this.random() * TAU;
+      const r = Math.sqrt(this.random()) * radius;
+      const x = Math.cos(angle) * r;
+      const z = Math.sin(angle) * r;
+      if (!this.field.isInsidePasture(x, z, 1.15)) continue;
+      if (this.field.getStreamDistance(x, z) <= 0.95) continue;
+      let clear = true;
+      for (const p of placed) {
+        if (Math.hypot(x - p.x, z - p.z) < 1.15) {
+          clear = false;
+          break;
+        }
+      }
+      if (clear) return { x, z };
+    }
+    return { x: 2.4, z: -1.0 };
+  }
+
+  private createRuntime(agent: SheepAgent): SheepRuntime {
+    const runtime: SheepRuntime = {
+      agent,
+      personality: this.random(),
+      stateTime: 0,
+      stateDuration: 0,
+      nextLook: 0,
+      lookYaw: 0,
+      lookRoll: 0,
+      targetX: agent.x,
+      targetZ: agent.z,
+      wasOutside: false,
+      sleepy: false,
+      hopLanded: false,
+      walkCycle: this.random() * TAU,
+      walkSpeed: 0,
+      earBounce: 0,
+      tailWag: 0,
+      liftHeight: 0,
+      inAirKick: 0,
+      woolTremble: 0,
+      expression: 'normal',
+      headPitch: new Spring1D(0, TACTILE_SNAP_PRESETS.gentle),
+      headYaw: new Spring1D(0, TACTILE_SNAP_PRESETS.gentle),
+      headRoll: new Spring1D(0, TACTILE_SNAP_PRESETS.gentle),
+      squashY: new Spring1D(1, TACTILE_SNAP_PRESETS.snappy),
+      pose: {
+        dt: 0, elapsed: 0, walkCycle: 0, walkSpeed: 0,
+        headPitch: 0, headYaw: 0, headRoll: 0,
+        earBounce: 0, tailWag: 0, squashY: 1,
+        liftHeight: 0, inAirKick: 0, expression: 'normal',
+      },
+    };
+    // 错开初始状态与计时器，避免整齐划一的机械感。
+    const roll = this.random();
+    if (roll < 0.38) this.enterIdle(runtime, true);
+    else if (roll < 0.76) this.enterGraze(runtime, true);
+    else this.enterWalk(runtime, true);
+    return runtime;
+  }
+
+  private enterIdle(rt: SheepRuntime, initial = false): void {
+    rt.agent.state = 'idle';
+    rt.stateTime = 0;
+    rt.stateDuration = 2.2 + this.random() * 2.6;
+    if (initial) rt.stateTime = this.random() * rt.stateDuration;
+    rt.sleepy = this.random() < 0.14;
+    rt.expression = rt.sleepy ? 'sleepy' : 'normal';
+    rt.nextLook = 0.3 + this.random() * 0.7;
+    rt.lookYaw = (this.random() * 2 - 1) * 0.42;
+    rt.lookRoll = this.random() < 0.32 ? (this.random() * 2 - 1) * 0.14 : 0;
+  }
+
+  private enterGraze(rt: SheepRuntime, initial = false): void {
+    rt.agent.state = 'graze';
+    rt.stateTime = 0;
+    rt.stateDuration = 3.0 + this.random() * 3.0;
+    if (initial) rt.stateTime = this.random() * rt.stateDuration;
+    rt.sleepy = false;
+    rt.expression = 'normal';
+  }
+
+  private enterWalk(rt: SheepRuntime, initial = false): void {
+    rt.agent.state = 'walk';
+    rt.stateTime = 0;
+    rt.stateDuration = 5 + this.random() * 4;
+    if (initial) rt.stateTime = this.random() * 2;
+    rt.sleepy = false;
+    rt.expression = 'normal';
+    this.planWalkTarget(rt);
+  }
+
+  private enterWade(rt: SheepRuntime): void {
+    rt.agent.state = 'wade';
+    rt.sleepy = false;
+    rt.expression = 'normal';
+  }
+
+  private enterHop(rt: SheepRuntime): void {
+    rt.agent.state = 'hop';
+    rt.stateTime = 0;
+    rt.stateDuration = 0.85;
+    rt.hopLanded = false;
+    rt.sleepy = false;
+    rt.expression = 'normal';
+  }
+
+  /** 状态结束后按脚下生境挑选下一个行为。 */
+  private chooseNext(rt: SheepRuntime): void {
+    const biome = this.field.getBiomeAt(rt.agent.x, rt.agent.z);
+    const roll = this.random();
+    if (roll < 0.34) this.enterIdle(rt);
+    else if (roll < 0.78 && (biome === 'meadow' || biome === 'wheat')) this.enterGraze(rt);
+    else this.enterWalk(rt);
+  }
+
+  /** 选 2.2~5.5 外且避开树篱的散步目标。 */
+  private planWalkTarget(rt: SheepRuntime): void {
+    const a = rt.agent;
+    for (let i = 0; i < 40; i++) {
+      const angle = this.random() * TAU;
+      const dist = 2.2 + this.random() * 3.3;
+      const tx = a.x + Math.cos(angle) * dist;
+      const tz = a.z + Math.sin(angle) * dist;
+      if (!this.field.isInsidePasture(tx, tz, 1.2)) continue;
+      if (this.field.getHedgeMask(tx, tz) >= 0.45) continue;
+      rt.targetX = tx;
+      rt.targetZ = tz;
+      return;
+    }
+    rt.targetX = a.x * 0.35;
+    rt.targetZ = a.z * 0.35;
+  }
+
+  private updateAgent(rt: SheepRuntime, dt: number, elapsed: number): void {
+    const a = rt.agent;
+
+    if (a.externalControl) {
+      // 交互接管：只让姿态柔和归位，不改位置、状态与毛量。
+      rt.walkSpeed = approach(rt.walkSpeed, 0, 8, dt);
+      rt.earBounce = approach(rt.earBounce, 0, 8, dt);
+      rt.tailWag = approach(rt.tailWag, 0, 8, dt);
+      rt.liftHeight = 0;
+      rt.inAirKick = 0;
+      rt.woolTremble = 0;
+      rt.expression = 'normal';
+      rt.headPitch.setTarget(0.02);
+      rt.headYaw.setTarget(0);
+      rt.headRoll.setTarget(0);
+      rt.squashY.setTarget(1);
+      this.stepSprings(rt, dt);
+      this.applyPose(rt, dt, elapsed);
+      return;
+    }
+
+    rt.stateTime += dt;
+
+    let moveX = 0;
+    let moveZ = 0;
+    let poseWalkSpeed = 0;
+    let headPitchTarget = 0.02;
+    let headYawTarget = 0;
+    let headRollTarget = 0;
+    let squashTarget = 1;
+    let earBounceTarget = 0;
+    let tailWagTarget = 0.1;
+    let tremble = 0;
+    let kick = 0;
+    let lift = 0;
+
+    switch (a.state) {
+      case 'idle': {
+        rt.nextLook -= dt;
+        if (rt.nextLook <= 0) {
+          rt.nextLook = 1.2 + this.random();
+          rt.lookYaw = (this.random() * 2 - 1) * 0.42;
+          rt.lookRoll = this.random() < 0.3 ? (this.random() * 2 - 1) * 0.14 : 0;
+        }
+        headPitchTarget = rt.sleepy ? 0.1 : 0.02;
+        headYawTarget = rt.lookYaw;
+        headRollTarget = rt.lookRoll;
+        rt.expression = rt.sleepy ? 'sleepy' : 'normal';
+        if (rt.stateTime >= rt.stateDuration) this.chooseNext(rt);
+        break;
+      }
+      case 'graze': {
+        const previous = a.woolGrowth;
+        a.woolGrowth = Math.min(1, a.woolGrowth + 0.045 * dt);
+        if (a.woolGrowth !== previous) a.mesh.setWoolGrowth(a.woolGrowth);
+        headPitchTarget = 0.56 + 0.06 * Math.sin(elapsed * 5.5 + a.id);
+        tailWagTarget = 0.22;
+        earBounceTarget = 0.06;
+        tremble = 0.3;
+        rt.expression = 'normal';
+        if (previous < 0.98 && a.woolGrowth >= 0.98) {
+          if (this.random() < 0.75) {
+            this.enterHop(rt);
+            squashTarget = 0.84;
+            rt.expression = 'normal';
+          } else if (rt.stateTime >= rt.stateDuration) {
+            this.chooseNext(rt);
+          }
+        } else if (rt.stateTime >= rt.stateDuration) {
+          this.chooseNext(rt);
+        }
+        break;
+      }
+      case 'walk':
+      case 'wade': {
+        const inStream = this.field.getBiomeAt(a.x, a.z) === 'stream';
+        if (a.state === 'walk' && inStream) this.enterWade(rt);
+        else if (a.state === 'wade' && !inStream) a.state = 'walk';
+
+        const wading = a.state === 'wade';
+        const speed = 0.72 + (1 - rt.personality) * 0.23;
+        poseWalkSpeed = 0.85;
+        tailWagTarget = wading ? 1.2 : 0.6;
+        earBounceTarget = wading ? 0.35 : 0.12;
+        headPitchTarget = wading ? 0.1 : 0.06;
+        lift = wading ? 0.014 * (0.5 + 0.5 * Math.sin(rt.walkCycle * 2)) : 0;
+        rt.expression = 'normal';
+
+        const dx = rt.targetX - a.x;
+        const dz = rt.targetZ - a.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist > 0.001) {
+          const groundSpeed = speed * (wading ? 0.65 : 1);
+          moveX = (dx / dist) * groundSpeed;
+          moveZ = (dz / dist) * groundSpeed;
+          a.yaw += angleDelta(a.yaw, Math.atan2(dx, dz)) * (1 - Math.exp(-4.5 * dt));
+        }
+        rt.walkCycle += dt * speed * 6.8 * (wading ? 0.8 : 1);
+
+        if (rt.stateTime >= rt.stateDuration || dist < 0.28) this.chooseNext(rt);
+        break;
+      }
+      case 'hop': {
+        const t = rt.stateTime;
+        const crouchEnd = 0.15;
+        const airEnd = 0.6;
+        poseWalkSpeed = 0.2;
+        rt.walkCycle += dt * 4.2;
+        headPitchTarget = 0.02;
+        if (t < crouchEnd) {
+          squashTarget = 0.84;
+          rt.expression = 'normal';
+        } else if (t < airEnd) {
+          const u = (t - crouchEnd) / (airEnd - crouchEnd);
+          lift = 4 * 0.32 * u * (1 - u);
+          squashTarget = 1.14;
+          rt.expression = 'happy';
+          earBounceTarget = 0.7;
+          tailWagTarget = 1.8;
+          tremble = 0.6;
+          kick = 1;
+          moveX = Math.sin(a.yaw) * 0.3;
+          moveZ = Math.cos(a.yaw) * 0.3;
+        } else {
+          if (!rt.hopLanded) {
+            rt.hopLanded = true;
+            rt.squashY.snapTo(0.86);
+          }
+          squashTarget = 1;
+          rt.expression = 'happy';
+          earBounceTarget = 0.35;
+          tailWagTarget = 0.9;
+          tremble = 0.25;
+        }
+        if (t >= rt.stateDuration) this.chooseNext(rt);
+        break;
+      }
+    }
+
+    // 羊间柔和分离力：距离 < 1.15 时推开，不瞬移、不鬼畜。
+    let sepX = 0;
+    let sepZ = 0;
+    for (const other of this.runtimes) {
+      if (other === rt) continue;
+      const dx = a.x - other.agent.x;
+      const dz = a.z - other.agent.z;
+      const d = Math.hypot(dx, dz);
+      if (d > 0 && d < 1.15) {
+        const strength = ((1.15 - d) * 2.2) / d;
+        sepX += dx * strength;
+        sepZ += dz * strength;
+      } else if (d === 0) {
+        sepX += (this.random() - 0.5) * 0.4;
+        sepZ += (this.random() - 0.5) * 0.4;
+      }
+    }
+    const sepMag = Math.hypot(sepX, sepZ);
+    if (sepMag > 1.6) {
+      sepX = (sepX / sepMag) * 1.6;
+      sepZ = (sepZ / sepMag) * 1.6;
+    }
+
+    // 靠近岛屿边缘时向中心(0,0)温和回拉，并重新规划散步目标。
+    let pullX = 0;
+    let pullZ = 0;
+    if (!this.field.isInsidePasture(a.x, a.z, 1.05)) {
+      const d = Math.max(0.001, Math.hypot(a.x, a.z));
+      pullX = (-a.x / d) * 1.35;
+      pullZ = (-a.z / d) * 1.35;
+      if (!rt.wasOutside && (a.state === 'walk' || a.state === 'wade')) this.planWalkTarget(rt);
+      rt.wasOutside = true;
+    } else {
+      rt.wasOutside = false;
+    }
+
+    a.x += (moveX + sepX + pullX) * dt;
+    a.z += (moveZ + sepZ + pullZ) * dt;
+
+    rt.walkSpeed = approach(rt.walkSpeed, poseWalkSpeed, 7, dt);
+    rt.earBounce = approach(rt.earBounce, earBounceTarget, 9, dt);
+    rt.tailWag = approach(rt.tailWag, tailWagTarget, 6, dt);
+    rt.liftHeight = lift;
+    rt.inAirKick = kick;
+    rt.woolTremble = tremble;
+
+    rt.headPitch.setTarget(headPitchTarget);
+    rt.headYaw.setTarget(headYawTarget);
+    rt.headRoll.setTarget(headRollTarget);
+    rt.squashY.setTarget(squashTarget);
+    this.stepSprings(rt, dt);
+
+    const groundY = Math.max(this.field.getGroundHeight(a.x, a.z), this.field.waterLevel - 0.14);
+    a.mesh.root.position.set(a.x, groundY, a.z);
+    a.mesh.root.rotation.y = a.yaw;
+    this.applyPose(rt, dt, elapsed);
+  }
+
+  private stepSprings(rt: SheepRuntime, dt: number): void {
+    rt.headPitch.step(dt);
+    rt.headYaw.step(dt);
+    rt.headRoll.step(dt);
+    rt.squashY.step(dt);
+  }
+
+  private applyPose(rt: SheepRuntime, dt: number, elapsed: number): void {
+    const p = rt.pose;
+    p.dt = dt;
+    p.elapsed = elapsed;
+    p.walkCycle = rt.walkCycle;
+    p.walkSpeed = rt.walkSpeed;
+    p.headPitch = rt.headPitch.value;
+    p.headYaw = rt.headYaw.value;
+    p.headRoll = rt.headRoll.value;
+    p.earBounce = rt.earBounce;
+    p.tailWag = rt.tailWag;
+    p.squashY = rt.squashY.value;
+    p.liftHeight = rt.liftHeight;
+    p.inAirKick = rt.inAirKick;
+    p.expression = rt.expression;
+    p.woolTremble = rt.woolTremble;
+    rt.agent.mesh.applyPose(p);
+  }
+}
