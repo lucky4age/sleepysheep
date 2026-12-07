@@ -9,3 +9,9 @@
 | 2026-12-02 | Step 1.2b | CodeBuddy | hy4flash-free | - | 通过 | 软陶风樱花树/落樱/绿树/树篱/麦田/雏菊/浮云 `src/world/props.ts` 与 `src/main.ts` 接入（初版基础几何体，后续可再精修） |
 | 2026-12-02 | Step 1.3a | Codex | gpt-6.2-astra | medium | 通过 | 特写级高精度羊毛毡小羊 `src/entities/sheepMesh.ts`（3,982 面、16 团光滑融合羊毛毡纤维与绒光 Shader、双高光豆豆眼/眨眼/4种表情/独立地影），仅用 31k tokens 一次通过 |
 | 2026-12-02 | Step 1.3b | CodeBuddy | hy4flash-free | - | 通过 | 7 只小羊自主生态 AI `src/entities/sheepAI.ts`（发呆/吃草长毛/散步/涉水/跳跃、避界与防重叠）及 `src/main.ts` 接入，一次通过 `tsc` 与 `vite build` |
+| 2026-12-02 | Polish A | Codex | gpt-6.2-astra | medium | 通过 | 蓬松绘本风树冠（6,336 片球面法线花叶簇卡片，仅 3 draw calls）+ 3D 噪点柔边棉花糖云朵（保留草地云影），仅用 46k tokens |
+| 2026-12-02 | Polish B | 主会话 | Gemini 4 Neon | medium | 通过 | Codex 5h 额度达 88% 触发保护改由主会话接手；增强 `sheepMesh.ts` 卷毛鼓包、缝隙暖影 AO、Velvet Rim 绒光并新增柔边微绒轮廓壳 |
+| 2026-12-02 | Sculpt 1 | Codex | gpt-6.2-astra | medium | 通过 | 多边形场景质变 `src/world/props.ts`：3,800 簇立体风吹草叶、精准跨溪弧形小木桥、11 棵带根分叉树干、24 块手雕河石、12 簇芦苇香蒲、3 段木栅栏、103 朵七瓣雏菊，全道具仅 22 draw calls |
+| 2026-12-02 | Sculpt 2 | Codex | gpt-6.2-astra | medium | 通过 | 小羊解剖级多边形雕塑 `src/entities/sheepMesh.ts`（5,474 面、一体眼窝/Y形嘴线头脸、内凹卷边垂耳、分瓣双蹄、18 团毛簇+微绒壳），WebGL2 着色器 0 报错，仅用 40k tokens |
+| 2026-12-02 | Polish C | 主会话 | Gemini 4 Neon | medium | 通过 | 树冠去 94 个实心球内芯改双层纯硬裁剪花叶簇并去雾边；小羊先试去半透明外壳方案 2 |
+| 2026-12-02 | Polish D | Codex | gpt-6.2-astra | medium | 通过 | 小羊方案 1 多层硬裁剪短绒壳 `src/entities/sheepMesh.ts`（躯干 6 层 + 刘海/尾巴各 4 层，仅增 1 draw call，零半透明，绒长随毛量 0.008→0.032），仅用 33k tokens |
