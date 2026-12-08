@@ -436,7 +436,7 @@ export class PastureProps {
   private readonly sheepYaw = new Float32Array(12);
   private readonly sheepShake = new Uint8Array(12);
 
-  constructor(field: DioramaField) {
+  constructor(field: DioramaField, private readonly environment: THREE.Texture | null = null) {
     this.field = field;
     this.rng = mulberry32(0x51a9c0de);
     this.group.name = 'Pasture props';
@@ -525,8 +525,13 @@ export class PastureProps {
     return geometry;
   }
 
-  private clay(color: THREE.ColorRepresentation, roughness = 0.92): THREE.MeshStandardMaterial {
+  private clay(color: THREE.ColorRepresentation, roughness = 0.92, envMapIntensity?: number): THREE.MeshStandardMaterial {
     const material = new THREE.MeshStandardMaterial({ color, roughness, metalness: 0 });
+    // Three uses the scene intensity unless the material explicitly owns an envMap binding.
+    if (envMapIntensity !== undefined) {
+      material.envMap = this.environment;
+      material.envMapIntensity = envMapIntensity;
+    }
     this.materials.add(material);
     return material;
   }
@@ -552,7 +557,7 @@ export class PastureProps {
   private woodMaterial(): THREE.MeshStandardMaterial {
     const maps = makeWoodTextures();
     this.textures.add(maps.color).add(maps.bump).add(maps.roughness);
-    const material = this.clay(0xffffff, 1);
+    const material = this.clay(0xffffff, 0.86, 0.45);
     material.vertexColors = true;
     material.map = maps.color;
     material.bumpMap = maps.bump;
@@ -571,7 +576,8 @@ export class PastureProps {
   }
 
   private windMaterial(): THREE.MeshStandardMaterial {
-    const material = this.carvedMaterial();
+    const material = this.clay(0xffffff, 0.92, 0.42);
+    material.vertexColors = true;
     material.onBeforeCompile = shader => {
       shader.uniforms.uTime = this.time;
       shader.vertexShader = 'uniform float uTime;\n' + shader.vertexShader;
@@ -682,7 +688,7 @@ export class PastureProps {
   }
 
   private grassMaterial(): THREE.MeshStandardMaterial {
-    const material = this.clay(0xffffff, 0.82);
+    const material = this.clay(0xffffff, 0.78, 0.28);
     material.side = THREE.DoubleSide;
     material.onBeforeCompile = shader => {
       this.applyGrassDeformation(shader);
@@ -700,17 +706,19 @@ export class PastureProps {
       shader.fragmentShader = shader.fragmentShader.replace('#include <color_fragment>', `
         #include <color_fragment>
         float tip = smoothstep(0.35, 1.0, vBladeT);
-        // Terrain grass endpoints (#84ae69 and #b9d78b), in linear light.
-        vec3 root = mix(vec3(0.231, 0.423, 0.141), vec3(0.485, 0.680, 0.258), vTint.x);
-        vec3 leaf = mix(vec3(0.27, 0.39, 0.09), vec3(0.45, 0.68, 0.22), vTint.x);
-        leaf = mix(leaf, vec3(0.73, 0.56, 0.19), tip * vTint.y);
+        // Linear-sRGB albedo: shaded roots #396329–#4f7d36, leaves #588c34–#89b84a.
+        vec3 root = mix(vec3(0.041, 0.125, 0.022), vec3(0.078, 0.205, 0.037), vTint.x);
+        vec3 leaf = mix(vec3(0.098, 0.262, 0.034), vec3(0.25, 0.479, 0.068), vTint.x);
+        leaf = mix(leaf, vec3(0.31, 0.33, 0.063), tip * smoothstep(0.73, 0.92, vTint.x));
+        leaf = mix(leaf, vec3(0.52, 0.36, 0.075), tip * vTint.y);
         diffuseColor.rgb = mix(root, leaf, smoothstep(0.0, 0.96, vBladeT))
-          * mix(0.74, 1.0, smoothstep(0.0, 0.48, vBladeT));
-        diffuseColor.rgb += vec3(0.17, 0.15, 0.06) * vWindHighlight * tip * (1.0 - vTrample);
+          * mix(0.46, 1.0, smoothstep(0.0, 0.52, vBladeT));
+        diffuseColor.rgb *= 1.0 - 0.14 * (1.0 - vWindHighlight) * tip;
+        diffuseColor.rgb += vec3(0.18, 0.16, 0.035) * vWindHighlight * tip * (1.0 - vTrample);
       `).replace('#include <opaque_fragment>', `
         vec3 viewDir = normalize(cameraPosition - vGrassWorldPos);
         float sss = pow(clamp(dot(-viewDir, uSunDir), 0.0, 1.0), 3.0) * tip;
-        outgoingLight += vec3(0.42, 0.46, 0.14) * sss * 0.35;
+        outgoingLight += vec3(0.46, 0.52, 0.14) * sss * 0.42;
         #include <opaque_fragment>
       `);
     };
@@ -881,8 +889,8 @@ export class PastureProps {
     sphere.dispose();
     const pos = geometry.getAttribute('position');
     const colors = new THREE.Float32BufferAttribute(pos.count * 3, 3);
-    const wet = new THREE.Color(0x6f756d), dry = new THREE.Color(0xb7b2a4);
-    const moss = new THREE.Color(0x93a183);
+    const wet = new THREE.Color(0x57564c), dry = new THREE.Color(0x92897a);
+    const moss = new THREE.Color(0x637642);
     for (let i = 0; i < pos.count; i++) {
       const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
       const relief = noise.noise(x * 1.35 + seed, y * 1.35, z * 1.35);
@@ -907,7 +915,7 @@ export class PastureProps {
       const a = j * 2.4, h = 0.22 + this.rng() * 0.25;
       const leaf = (r: number, y: number) => V(Math.cos(a) * r, y, Math.sin(a) * r);
       reeds.stem([leaf(0.026, 0), leaf(0.047, h * 0.61), leaf(0.114, h * 0.92), leaf(0.16, h)],
-        [0.012, 0.022, 0.011, 0.001], 3, j % 2 ? 0x8da957 : 0x6d935a, 0.48);
+        [0.012, 0.022, 0.011, 0.001], 3, j % 2 ? 0x819a49 : 0x547c40, 0.48);
     }
     for (let j = 0; j < 2; j++) {
       const h = 0.49 + j * 0.095;
@@ -919,7 +927,7 @@ export class PastureProps {
       reeds.stem([head, head.clone().lerp(end, 0.13), head.clone().lerp(end, 0.82), end],
         [0.011, 0.021, 0.02, 0.008], 6, 0x995c43);
     }
-    const stoneMaterial = this.clay(0xffffff, 0.86);
+    const stoneMaterial = this.clay(0xffffff, 0.84, 0.45);
     stoneMaterial.vertexColors = true;
     const stones = [3, 17].map(seed => {
       const mesh = this.batch('Weathered river stones', this.riverStone(seed), stoneMaterial, 12);
@@ -1013,7 +1021,7 @@ export class PastureProps {
       [-2.8, 4.5, 0.95],
     ];
     const bark = 0x9a7358;
-    const greens = [0x6faf59, 0x84c469, 0x5d9a4b, 0x97d178];
+    const greens = [0x57883e, 0x709b48, 0x456f36, 0x82a855];
 
     for (const [ax, az, scale] of anchors) {
       const x = ax + (this.rng() - 0.5) * 0.14;
@@ -1079,7 +1087,7 @@ export class PastureProps {
   // ------------------------------------------------------------------- hedge
 
   private buildHedge(): void {
-    const palette = [0x4e8247, 0x5e9452, 0x6ba35b];
+    const palette = [0x396437, 0x48783a, 0x598842];
     const spots: Array<{ x: number; z: number }> = [];
     let attempts = 0;
 
@@ -1106,7 +1114,7 @@ export class PastureProps {
   }
 
   private foliageMaterial(kind: FoliageKind, stamp: THREE.Texture): THREE.MeshStandardMaterial {
-    const material = this.clay(0xffffff, 0.96);
+    const material = this.clay(0xffffff, 0.96, 0.42);
     material.map = stamp;
     material.alphaTest = 0.48;
     material.side = THREE.DoubleSide;
@@ -1265,7 +1273,7 @@ export class PastureProps {
   }
 
   private wheatMaterial(): THREE.MeshStandardMaterial {
-    const material = this.clay(0xffffff, 0.84);
+    const material = this.clay(0xffffff, 0.84, 0.42);
     material.vertexColors = true;
     material.onBeforeCompile = shader => {
       Object.assign(shader.uniforms, this.grassUniforms);
