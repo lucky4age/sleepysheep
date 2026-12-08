@@ -6,6 +6,7 @@ import { Engine } from './core/engine';
 import { PastureCamera } from './core/camera';
 import { PastureDiorama } from './world/diorama';
 import { PastureProps } from './world/props';
+import { WindTrails } from './world/windTrails';
 import { SheepFlock } from './entities/sheepAI';
 import { setSheepSunDirection } from './entities/sheepMesh';
 import { WoolBallSystem } from './entities/woolBall';
@@ -320,6 +321,9 @@ props.setSunDirection(sun.position);
 props.setWaterSplashHandler((x, z, strength) => diorama.addWaterRipple(x, z, strength));
 engine.scene.add(props.group);
 
+const windTrails = new WindTrails(diorama.field);
+engine.scene.add(windTrails.group);
+
 setSheepSunDirection(SUN_DIRECTION);
 const flock = new SheepFlock(diorama.field, 7);
 engine.scene.add(flock.group);
@@ -407,6 +411,7 @@ engine.onUpdate((dt, elapsed) => {
   }
   props.setSheepPositions(grassContacts);
   props.update(dt, elapsed);
+  windTrails.update(dt, elapsed);
   woolBalls.update(dt, elapsed, pastureCamera.camera);
   woolHud.update(dt);
   sheepToolbar.update(dt, pastureCamera.camera);
@@ -418,6 +423,7 @@ window.__sheepDebug = {
   setPowerSave: (enabled) => {
     engine.setPowerSave(enabled);
     props.setGrassDensityScale(enabled ? 0.55 : 1);
+    windTrails.setPowerSave(enabled);
   },
   isPowerSave: () => engine.isPowerSave(),
   isPaused: () => engine.isPaused(),
