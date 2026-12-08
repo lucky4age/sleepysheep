@@ -7,6 +7,7 @@ import { PastureCamera } from './core/camera';
 import { PastureDiorama } from './world/diorama';
 import { PastureProps } from './world/props';
 import { SheepFlock } from './entities/sheepAI';
+import { setSheepSunDirection } from './entities/sheepMesh';
 import { WoolBallSystem } from './entities/woolBall';
 import { PasturePointerController } from './interaction/pointer';
 import { SheepToolbar } from './ui/sheepToolbar';
@@ -249,6 +250,7 @@ const props = new PastureProps(diorama.field, environmentTarget.texture);
 props.setSunDirection(sun.position);
 engine.scene.add(props.group);
 
+setSheepSunDirection(SUN_DIRECTION);
 const flock = new SheepFlock(diorama.field, 7);
 engine.scene.add(flock.group);
 const grassContacts = flock.agents.slice(0, 12).map(() => ({

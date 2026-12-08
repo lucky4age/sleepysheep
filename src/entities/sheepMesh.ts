@@ -36,6 +36,11 @@ export interface SheepPoseInput {
 
 const clamp = THREE.MathUtils.clamp;
 const tau = Math.PI * 2;
+const sheepSunDir = { value: new THREE.Vector3(-13, 8.5, 6.5).normalize() };
+
+export function setSheepSunDirection(direction: THREE.Vector3) {
+  sheepSunDir.value.copy(direction).normalize();
+}
 
 function seededRandom(seed: number) {
   let state = seed >>> 0;
@@ -111,6 +116,7 @@ function felt(color: THREE.ColorRepresentation, wool: boolean, sheen: { value: n
   const material = new THREE.MeshStandardMaterial({ color, roughness: 0.94, metalness: 0 });
   material.onBeforeCompile = shader => {
     shader.uniforms.feltSheen = sheen;
+    shader.uniforms.uSunDir = sheepSunDir;
     shader.vertexShader = shader.vertexShader.replace('#include <common>', `
       #include <common>
       varying vec3 feltPosition;`).replace('#include <begin_vertex>', `
@@ -120,6 +126,7 @@ function felt(color: THREE.ColorRepresentation, wool: boolean, sheen: { value: n
       #include <common>
       varying vec3 feltPosition;
       uniform float feltSheen;
+      uniform vec3 uSunDir;
       ${feltNoiseGLSL}
       float feltGrain(vec3 p) {
         float footprint = length(fwidth(p));
@@ -132,11 +139,18 @@ function felt(color: THREE.ColorRepresentation, wool: boolean, sheen: { value: n
       diffuseColor.rgb *= 1.0 + (nap*0.12 + fibre*0.24)*${wool ? '1.0' : '0.36'};
       diffuseColor.rgb *= 1.0 - max(-nap,0.0)*vec3(0.02,0.062,0.11);`)
       .replace('#include <opaque_fragment>', `
-      float velvet = pow(1.0-max(dot(normal,normalize(vViewPosition)),0.0),1.95);
-      outgoingLight += feltSheen * velvet * vec3(1.0,0.93,0.82);
+      vec3 feltViewDir = normalize(vViewPosition);
+      vec3 feltSunView = normalize((viewMatrix * vec4(uSunDir, 0.0)).xyz);
+      float velvet = pow(1.0 - max(dot(normal, feltViewDir), 0.0), ${wool ? '2.05' : '2.35'});
+      float sunWrap = smoothstep(-0.45, 0.72, dot(normal, feltSunView));
+      float backlit = smoothstep(-0.15, 0.85, dot(-feltViewDir, feltSunView));
+      float rimBoost = 0.42 + 0.78 * sunWrap + 0.68 * backlit;
+      vec3 rimColor = mix(vec3(0.76, 0.86, 0.98), vec3(1.0, 0.90, 0.72), clamp(0.38 + 0.62 * max(sunWrap, backlit), 0.0, 1.0));
+      outgoingLight += feltSheen * velvet * rimBoost * rimColor;
+      ${wool ? 'outgoingLight += diffuseColor.rgb * (0.045 * (1.0 - sunWrap) * vec3(1.0, 0.93, 0.84));' : ''}
       #include <opaque_fragment>`);
   };
-  material.customProgramCacheKey = () => wool ? 'sheep-fleece' : 'sheep-suede';
+  material.customProgramCacheKey = () => wool ? 'sheep-fleece-v2' : 'sheep-suede-v2';
   return material;
 }
 
@@ -177,6 +191,7 @@ function fleeceShells(cores: THREE.Mesh[], color: THREE.Color, furLength: { valu
   material.onBeforeCompile = shader => {
     shader.uniforms.uFurLength = furLength;
     shader.uniforms.uPartFrame = { value: frames };
+    shader.uniforms.uSunDir = sheepSunDir;
     shader.vertexShader = shader.vertexShader.replace('#include <common>', `
       #include <common>
       attribute float aShellLayer, aPart;
@@ -197,6 +212,7 @@ function fleeceShells(cores: THREE.Mesh[], color: THREE.Color, furLength: { valu
       vLayer = aShellLayer;`);
     shader.fragmentShader = shader.fragmentShader.replace('#include <common>', `
       #include <common>
+      uniform vec3 uSunDir;
       varying float vLayer;
       varying vec3 vLocalPos;
       ${feltNoiseGLSL}`).replace('#include <color_fragment>', `
@@ -223,9 +239,19 @@ function fleeceShells(cores: THREE.Mesh[], color: THREE.Color, furLength: { valu
       float threshold = mix(0.22, mix(0.76, 0.60, farSoft), vLayer);
       if (density < threshold) discard;
       diffuseColor.rgb *= mix(vec3(0.89, 0.84, 0.78), vec3(1.03, 1.01, 0.99), vLayer)
-        * (1.0 + (density - 0.54) * mix(0.18, 0.08, farSoft));`);
+        * (1.0 + (density - 0.54) * mix(0.18, 0.08, farSoft));`)
+      .replace('#include <opaque_fragment>', `
+      vec3 furViewDir = normalize(vViewPosition);
+      vec3 furSunView = normalize((viewMatrix * vec4(uSunDir, 0.0)).xyz);
+      float furRim = pow(1.0 - max(dot(normal, furViewDir), 0.0), 1.9) * (0.35 + 0.65 * vLayer);
+      float furSunSide = smoothstep(-0.38, 0.75, dot(normal, furSunView));
+      float furBacklit = smoothstep(-0.10, 0.85, dot(-furViewDir, furSunView));
+      float furSss = (0.32 + 0.78 * furSunSide + 0.95 * furBacklit) * furRim;
+      vec3 furGlow = mix(vec3(0.84, 0.90, 0.98), vec3(1.0, 0.91, 0.73), clamp(0.45 + 0.55 * max(furSunSide, furBacklit), 0.0, 1.0));
+      outgoingLight += furGlow * furSss * 0.24;
+      #include <opaque_fragment>`);
   };
-  material.customProgramCacheKey = () => 'sheep-shell-fur';
+  material.customProgramCacheKey = () => 'sheep-shell-fur-v2';
   const mesh = new THREE.Mesh(geometry, material);
   mesh.name = 'fleeceShells';
   mesh.userData.skipAO = true;
@@ -297,7 +323,7 @@ function headGeometry() {
     const cleft = bell(x, 0.012) * bell(p.y - 0.086, 0.015);
     const mouth = bell(p.y - (0.073 + 0.14 * x), 0.005) * bell(x - 0.028, 0.034);
     p.z += facing * (0.013 * cheek - 0.012 * socket + 0.018 * lip - 0.006 * cleft - 0.006 * mouth);
-    const shade = 1 - facing * (0.40 * mouth + 0.24 * cleft + 0.08 * socket);
+    const shade = 1 - facing * (0.34 * mouth + 0.20 * cleft + 0.06 * socket);
     colors.push(shade, shade, shade);
   });
   geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
@@ -516,15 +542,24 @@ export class SheepMesh {
     fleece.vertexColors = true;
     const shellColor = fleece.color.clone();
     fleece.color.multiply(new THREE.Color(0.84, 0.78, 0.71));
-    const suede = felt(appearance.faceColor ?? 0x3b3330, false, { value: 0.021 });
-    const hoof = felt(0x28211f, false, { value: 0.014 });
-    hoof.roughness = 0.72;
-    const pink = felt(0xeaa7af, false, { value: 0.024 });
+    const suede = felt(appearance.faceColor ?? 0x5a4f49, false, { value: 0.078 });
+    const hoof = felt(0x3a302c, false, { value: 0.032 });
+    hoof.roughness = 0.62;
+    const pink = felt(0xefadb3, false, { value: 0.042 });
     const blush = new THREE.MeshStandardMaterial({ color: 0xde9d9d, roughness: 1, transparent: true, opacity: 0, depthWrite: false });
-    const obsidian = new THREE.MeshStandardMaterial({ color: 0x211a1b, roughness: 0.31 });
+    const obsidian = new THREE.MeshPhysicalMaterial({
+      color: 0x1b1414,
+      roughness: 0.07,
+      metalness: 0,
+      clearcoat: 1,
+      clearcoatRoughness: 0.04,
+      envMapIntensity: 1.65,
+    });
+    const smileMat = new THREE.MeshStandardMaterial({ color: 0x2a2220, roughness: 0.55 });
     const glint = new THREE.MeshBasicMaterial({ color: 0xfffaf1 });
-    const small = new THREE.SphereGeometry(1, 8, 4);
-    const bead = new THREE.SphereGeometry(1, 6, 3);
+    const glintSub = new THREE.MeshBasicMaterial({ color: 0xdbeeff, transparent: true, opacity: 0.78 });
+    const small = new THREE.SphereGeometry(1, 14, 10);
+    const bead = new THREE.SphereGeometry(1, 8, 6);
     const part = (parent: THREE.Object3D, geometry: THREE.BufferGeometry, material: THREE.Material,
       x: number, y: number, z: number, sx = 1, sy = 1, sz = 1, hit = true) => {
       const mesh = new THREE.Mesh(geometry, material);
@@ -541,7 +576,7 @@ export class SheepMesh {
     const trunk = part(this.woolGroup, fleeceGeo, fleece, 0, 0, 0);
     const tail = fleeceGeometry(this.random, 8, 2);
     const pom = part(this.tailPivot, tail, fleece, 0, 0.018, -0.051, 0.33, 0.36, 0.25);
-    const face = felt(suede.color, false, { value: 0.021 });
+    const face = felt(suede.color, false, { value: 0.078 });
     face.vertexColors = true;
     part(this.headGroup, headGeometry(), face, 0, 0, 0);
     const nose = loft([
@@ -556,7 +591,7 @@ export class SheepMesh {
     this.bodyGroup.add(shells);
     this.geometries.add(shells.geometry);
     this.materials.add(shells.material);
-    const earSuede = felt(0xffffff, false, { value: 0.021 });
+    const earSuede = felt(0xffffff, false, { value: 0.078 });
     earSuede.vertexColors = true;
     const leaf = earGeometry(suede.color, pink.color);
     const arc = new THREE.TubeGeometry(new THREE.QuadraticBezierCurve3(
@@ -571,9 +606,9 @@ export class SheepMesh {
       socket.rotation.x = -0.20;
       const eye = group(socket, 'bead');
       part(eye, small, obsidian, 0, 0, 0, 0.025, 0.030, 0.017, false);
-      part(eye, bead, glint, -0.008, 0.010, 0.014, 0.0072, 0.0072, 0.004, false);
-      part(eye, bead, glint, 0.007, -0.005, 0.016, 0.0034, 0.0034, 0.002, false);
-      const smile = part(socket, arc, obsidian, 0, 0, 0.009, 1, 1, 1, false);
+      part(eye, bead, glint, -0.008, 0.010, 0.0145, 0.0074, 0.0074, 0.004, false);
+      part(eye, bead, glintSub, 0.007, -0.0055, 0.016, 0.0038, 0.0038, 0.0022, false);
+      const smile = part(socket, arc, smileMat, 0, 0, 0.009, 1, 1, 1, false);
       const cheek = part(socket, small, blush, side * 0.008, -0.037, 0.018, 0.026, 0.012, 0.007, false);
       smile.visible = cheek.visible = false;
       this.eyes.push({ bead: eye, smile, cheek });
@@ -616,7 +651,7 @@ export class SheepMesh {
     this.growth = clamp(growth, 0, 1);
     this.furLength.value = 0.008 + 0.024 * this.growth;
     this.woolGroup.scale.setScalar(0.78 + 0.48 * this.growth);
-    this.sheen.value = 0.045 + 0.028 * this.growth;
+    this.sheen.value = 0.065 + 0.045 * this.growth;
   }
 
   getWoolGrowth() { return this.growth; }
