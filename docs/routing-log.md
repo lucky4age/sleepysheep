@@ -15,3 +15,6 @@
 | 2026-12-02 | Sculpt 2 | Codex | gpt-6.2-astra | medium | 通过 | 小羊解剖级多边形雕塑 `src/entities/sheepMesh.ts`（5,474 面、一体眼窝/Y形嘴线头脸、内凹卷边垂耳、分瓣双蹄、18 团毛簇+微绒壳），WebGL2 着色器 0 报错，仅用 40k tokens |
 | 2026-12-02 | Polish C | 主会话 | Gemini 4 Neon | medium | 通过 | 树冠去 94 个实心球内芯改双层纯硬裁剪花叶簇并去雾边；小羊先试去半透明外壳方案 2 |
 | 2026-12-02 | Polish D | Codex | gpt-6.2-astra | medium | 通过 | 小羊方案 1 多层硬裁剪短绒壳 `src/entities/sheepMesh.ts`（躯干 6 层 + 刘海/尾巴各 4 层，仅增 1 draw call，零半透明，绒长随毛量 0.008→0.032），仅用 33k tokens |
+| 2026-12-07 | Step 1.4a | CodeBuddy | hy4flash-free | - | 通过 | 首次单行读外部路径 180s 无输出，改为 stdin 管道后顺利生成 `src/ui/transientHud.ts`（0 HUD 飞顶胶囊）与 `src/entities/woolBall.ts`（多瓣羊毛团弹跳、飞顶弧线与微绒粒子），`tsc` 一次通过 |
+| 2026-12-07 | Step 1.4b | Codex | gpt-6.2-astra | medium | 通过 | 编写核心手势解耦状态机 `src/interaction/pointer.ts`（轻点/撸毛/0.5s 拎起搬家/滑剪/划过捡毛，45k tokens 并通过无头手势冒烟测试）；`sheepAI.ts` 交接与 `main.ts` 接入由主会话直接收尾，`tsc` 与 `vite build` 一次通过 |
+| 2026-12-07 | Step 1.4c | CodeBuddy | hy4flash-free | - | 通过 | 新增小羊头顶极简气泡工具条 `src/ui/sheepToolbar.ts`（撸毛 + 带毛量进度环的剪毛按钮，平时 0 HUD）；主会话同步增强撸毛弹性揉捏/仰头蹭手/暖粉金微绒粒子，并将轻滑改为纯撸毛、剪毛收进工具条 |
