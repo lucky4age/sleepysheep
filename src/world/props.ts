@@ -700,13 +700,13 @@ export class PastureProps {
       shader.fragmentShader = shader.fragmentShader.replace('#include <color_fragment>', `
         #include <color_fragment>
         float tip = smoothstep(0.35, 1.0, vBladeT);
-        // Linear-light palette. Root endpoints correspond to sRGB #6d9654 and #7ea862.
-        vec3 root = mix(vec3(0.153, 0.305, 0.089), vec3(0.209, 0.392, 0.122), vTint.x);
+        // Terrain grass endpoints (#84ae69 and #b9d78b), in linear light.
+        vec3 root = mix(vec3(0.231, 0.423, 0.141), vec3(0.485, 0.680, 0.258), vTint.x);
         vec3 leaf = mix(vec3(0.27, 0.39, 0.09), vec3(0.45, 0.68, 0.22), vTint.x);
         leaf = mix(leaf, vec3(0.73, 0.56, 0.19), tip * vTint.y);
         diffuseColor.rgb = mix(root, leaf, smoothstep(0.0, 0.96, vBladeT))
-          * mix(0.62, 1.0, smoothstep(0.0, 0.45, vBladeT));
-        diffuseColor.rgb += vec3(0.115, 0.092, 0.025) * vWindHighlight * tip * (1.0 - vTrample);
+          * mix(0.74, 1.0, smoothstep(0.0, 0.48, vBladeT));
+        diffuseColor.rgb += vec3(0.17, 0.15, 0.06) * vWindHighlight * tip * (1.0 - vTrample);
       `).replace('#include <opaque_fragment>', `
         vec3 viewDir = normalize(cameraPosition - vGrassWorldPos);
         float sss = pow(clamp(dot(-viewDir, uSunDir), 0.0, 1.0), 3.0) * tip;
@@ -731,10 +731,12 @@ export class PastureProps {
       #include <beginnormal_vertex>
       ${FIELD_WIND}
       vBladeT = uv.y;
-      vWindHighlight = wave;
+      vWindHighlight = smoothstep(0.18, 0.92, wave);
       vTrample = pressure;
       float height = length(placement[1].xyz);
-      vec3 offset = vec3(bend.x, -drop, bend.y) * (height * uv.y * uv.y);
+      bend += windDir * (0.18 * wave * (1.0 - pressure));
+      drop += 0.09 * wave * wave * (1.0 - pressure);
+      vec3 offset = vec3(bend.x, -drop, bend.y) * (height * position.y * uv.y);
       // The instance axes are orthogonal: project the world offset back into blade space.
       vec3 localOffset = vec3(dot(offset, placement[0].xyz), dot(offset, placement[1].xyz),
                               dot(offset, placement[2].xyz))
@@ -742,39 +744,52 @@ export class PastureProps {
                dot(placement[2].xyz, placement[2].xyz));
     `).replace('#include <defaultnormal_vertex>', `
       #include <defaultnormal_vertex>
-      transformedNormal = normalize(transformedNormal)
-        + mat3(viewMatrix) * vec3(bend.x, 0.0, bend.y) * (uv.y * 0.55);
+      // The groomed normal follows the tuft orientation independently of its height scale.
+      vec3 groomed = normalize(placement[0].xyz) * normal.x + normalize(placement[1].xyz) * normal.y
+                   + normalize(placement[2].xyz) * normal.z;
+      transformedNormal = mat3(viewMatrix) * (groomed + vec3(bend.x, 0.0, bend.y) * (uv.y * 0.42));
     `).replace('#include <begin_vertex>', `
       #include <begin_vertex>
       transformed += localOffset;
       vGrassWorldPos = (placement * vec4(transformed, 1.0)).xyz;
     `);
-    // Preserve the upward component of the grooming normal on both faces.
+    // Undo Three's back-face flip: both sides share the same terrain lighting.
     shader.fragmentShader = shader.fragmentShader.replace('#include <normal_fragment_begin>', `
       #include <normal_fragment_begin>
-      vec3 grassUp = viewMatrix[1].xyz;
-      normal -= 2.0 * min(dot(normal, grassUp), 0.0) * grassUp;
+      normal *= faceDirection;
     `);
   }
 
   private buildGrass(): void {
     const positions: number[] = [], normals: number[] = [], uvs: number[] = [];
-    for (const t of [0, 0.35, 0.72, 1]) {
-      const halfWidth = 0.011 * (1 - t * t);
-      for (const side of t === 1 ? [0] : [-1, 1]) {
-        positions.push(side * halfWidth, t, 0.038 * t * t);
-        normals.push(side * 0.18, 0.21 + 0.10 * t, 0.98 - 0.2 * t);
-        uvs.push(side * 0.5 + 0.5, t);
+    const indices: number[] = [];
+    for (const [degrees, radius, width, reach, height] of [
+      [0, 0.014, 0.018, 0.108, 0.76],
+      [118, 0.018, 0.019, 0.135, 1],
+      [242, 0.012, 0.016, 0.085, 0.88],
+    ]) {
+      const angle = THREE.MathUtils.degToRad(degrees);
+      const dx = Math.cos(angle), dz = Math.sin(angle);
+      const base = positions.length / 3;
+      for (const t of [0, 0.55, 1]) {
+        const along = radius + reach * t * t;
+        for (const side of t === 1 ? [0] : [-1, 1]) {
+          const across = side * width * (1 - t * t);
+          positions.push(dx * along - dz * across, height * t, dz * along + dx * across);
+          normals.push(dx * 0.18 * t, 0.94, dz * 0.18 * t);
+          uvs.push(side * 0.5 + 0.5, t);
+        }
       }
+      indices.push(base, base + 1, base + 2, base + 1, base + 3, base + 2, base + 2, base + 3, base + 4);
     }
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
     geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
     geometry.normalizeNormals();
     geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
-    geometry.setIndex([0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4, 4, 5, 6]);
+    geometry.setIndex(indices);
 
-    const capacity = 56000;
+    const capacity = 38000;
     const tints = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 2), 2);
     geometry.setAttribute('aGrassTint', tints);
     const mesh = this.batch('Windblown grass', geometry, this.grassMaterial(), capacity);
@@ -789,7 +804,10 @@ export class PastureProps {
     for (let attempt = 0; count < capacity && attempt < capacity * 40; attempt++) {
       const x = (random() * 2 - 1) * field.boundsRadius;
       const z = (random() * 2 - 1) * field.boundsRadius;
-      if (!field.isInsidePasture(x, z, 0.72)) continue;
+      // Overlapping island lobes have a shallow interior saddle by the bridge.
+      // Reserve the broad paper feather for the perimeter of the diorama.
+      const margin = 0.72 * smoothstep(x * x + z * z, 3.2 ** 2, 4.4 ** 2);
+      if (!field.isInsidePasture(x, z, margin)) continue;
       const bank = field.getStreamDistance(x, z) - streamLimit;
       const path = field.getPathDistance(x, z) - 0.36;
       const wheat = field.getWheatMask(x, z);
@@ -807,22 +825,25 @@ export class PastureProps {
 
       // The field exposes margin tests. Refine the distance only in the feather band.
       let edge = 1;
-      if (!field.isInsidePasture(x, z, 1.38)) {
-        let lo = 0.72, hi = 1.38;
+      if (!field.isInsidePasture(x, z, margin + 0.66)) {
+        let lo = margin, hi = margin + 0.66;
         for (let j = 0; j < 6; j++) {
           const mid = (lo + hi) * 0.5;
           if (field.isInsidePasture(x, z, mid)) lo = mid;
           else hi = mid;
         }
-        edge = smoothstep(lo, 0.72, 1.38);
+        edge = smoothstep(lo, margin, margin + 0.66);
       }
       const fringe = Math.min(edge, smoothstep(bank, 0, 0.35), smoothstep(path, 0, 0.26), 1 - cropEdge);
       const zone = clamp(0.5 + noise.noise(x * 0.38, z * 0.38, 3.4), 0, 1);
       const shelter = Math.max(1 - smoothstep(treeDistSq, 0.4, 3.8), smoothstep(ground, 0.25, 0.57));
-      const height = (0.126 + 0.076 * zone + 0.035 * shelter + 0.045 * random()) * (0.32 + 0.68 * fringe);
+      const accent = random() < 0.08 ? 0.035 : 0;
+      const height = (0.15 + 0.095 * zone + 0.045 * random() + 0.055 * shelter + accent)
+        * (0.28 + 0.72 * fringe);
       this.dummy.position.set(x, ground - 0.005, z);
       this.dummy.rotation.set(0, random() * TAU, 0);
-      this.dummy.scale.set(0.88 + 0.6 * random(), height, height * (3.6 + random() * 3));
+      const spread = (0.92 + 0.16 * random()) * (0.35 + 0.65 * fringe);
+      this.dummy.scale.set(spread, height, spread);
       this.dummy.updateMatrix();
       mesh.setMatrixAt(count, this.dummy.matrix);
       const gold = random() < 0.28 ? smoothstep(wheat, 0, 0.18) : 0;

@@ -148,13 +148,26 @@ export class PastureCamera {
 
     const targetX = this.targetSpring.x;
     const targetZ = this.targetSpring.y;
+    // 拉近或压低俯仰角时，将注视点平滑抬至小羊视线高度，避免低视角平视钻地。
+    const lowView = THREE.MathUtils.clamp(
+      (THREE.MathUtils.degToRad(26) - elevation) / THREE.MathUtils.degToRad(18),
+      0,
+      1,
+    );
+    const closeView = THREE.MathUtils.clamp(
+      (8.5 - distance) / Math.max(0.5, 8.5 - this.minDistance),
+      0,
+      1,
+    );
+    const targetY = 0.36 * Math.max(lowView, closeView * 0.75);
+    const cameraY = Math.max(targetY + offsetY, 0.42);
 
     this.camera.position.set(
       targetX + offsetX,
-      offsetY,
+      cameraY,
       targetZ + offsetZ,
     );
-    this.camera.lookAt(targetX, 0, targetZ);
+    this.camera.lookAt(targetX, targetY, targetZ);
   }
 
   resize(width: number, height: number): void {

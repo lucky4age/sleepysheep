@@ -103,6 +103,70 @@ function createSkyDome(): THREE.Mesh {
   return dome;
 }
 
+/** 极淡阳光光尘 / 花粉微粒：纯 GPU 缓慢漂浮，不写深度并自动跳过 GTAO。 */
+function createSunMotes(timeUniform: { value: number }): THREE.Points {
+  const count = 110;
+  const positions = new Float32Array(count * 3);
+  const seeds = new Float32Array(count * 3);
+  let state = 0x91e10da5;
+  const rand = () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), state | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  for (let i = 0; i < count; i++) {
+    const angle = rand() * Math.PI * 2;
+    const radius = Math.sqrt(rand()) * 7.8;
+    positions[i * 3] = Math.cos(angle) * radius;
+    positions[i * 3 + 1] = 0.35 + rand() * 2.4;
+    positions[i * 3 + 2] = Math.sin(angle) * radius * 0.82;
+    seeds[i * 3] = rand() * Math.PI * 2;
+    seeds[i * 3 + 1] = 0.55 + rand() * 0.9;
+    seeds[i * 3 + 2] = 0.65 + rand() * 0.85;
+  }
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geometry.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 3));
+  const material = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.NormalBlending,
+    uniforms: { uTime: timeUniform },
+    vertexShader: /* glsl */ `
+      attribute vec3 aSeed;
+      uniform float uTime;
+      varying float vAlpha;
+      void main() {
+        float t = uTime * 0.38 * aSeed.y + aSeed.x;
+        vec3 p = position;
+        p.x += sin(t) * 0.42 + cos(t * 0.43) * 0.18;
+        p.y += sin(t * 0.72 + aSeed.x) * 0.18;
+        p.z += cos(t * 0.86) * 0.32;
+        vec4 mv = modelViewMatrix * vec4(p, 1.0);
+        gl_Position = projectionMatrix * mv;
+        gl_PointSize = clamp((24.0 * aSeed.z) / max(1.0, -mv.z), 1.8, 7.5);
+        vAlpha = (0.24 + 0.24 * sin(t * 1.45)) * smoothstep(26.0, 6.0, -mv.z);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      varying float vAlpha;
+      void main() {
+        vec2 d = gl_PointCoord - vec2(0.5);
+        float r2 = dot(d, d);
+        if (r2 > 0.25) discard;
+        float glow = exp(-r2 * 14.0);
+        gl_FragColor = vec4(vec3(1.0, 0.96, 0.82), glow * vAlpha);
+      }
+    `,
+  });
+  const motes = new THREE.Points(geometry, material);
+  motes.name = 'Sunlight pollen motes';
+  motes.userData.skipAO = true;
+  motes.frustumCulled = false;
+  return motes;
+}
+
 interface SheepDebug {
   setPowerSave(enabled: boolean): void;
   isPowerSave(): boolean;
@@ -132,8 +196,9 @@ const pastureCamera = new PastureCamera({
   domElement: engine.domElement,
   aspect: Math.max(1, app.clientWidth) / Math.max(1, app.clientHeight),
   defaultDistance: 17.5,
-  minDistance: 4.5,
+  minDistance: 3.2,
   maxDistance: 28,
+  minElevationDeg: 8,
   panBounds: { minX: -7, maxX: 7, minZ: -5.5, maxZ: 5.5 },
   canStartOrbit: (event) => pointerController?.canStartOrbit(event) ?? true,
 });
@@ -146,6 +211,8 @@ engine.scene.environmentIntensity = 0.65;
 engine.scene.background = paperColor;
 engine.scene.fog = new THREE.FogExp2(paperColor, 0.012);
 engine.scene.add(createSkyDome());
+const motesTime = { value: 0 };
+engine.scene.add(createSunMotes(motesTime));
 
 // 拉开主光与暗部反差：淡蓝天光 + 暖绿地面反射，强侧逆光勾勒草尖、树冠与羊毛边缘
 const hemisphere = new THREE.HemisphereLight(0xe6f0fb, 0xa8c28c, 0.48);
@@ -218,6 +285,7 @@ window.addEventListener('keydown', (event) => {
 
 engine.onResize((width, height) => pastureCamera.resize(width, height));
 engine.onUpdate((dt, elapsed) => {
+  motesTime.value = elapsed;
   pastureCamera.update(dt);
   diorama.update(dt, elapsed);
   flock.update(dt, elapsed);
