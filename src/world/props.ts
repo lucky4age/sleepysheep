@@ -202,6 +202,22 @@ const FIELD_WIND = `
     radial += delta / max(dist, 0.012) * push;
     pressure = max(pressure, push);
   }
+  for (int i = 0; i < 6; i++) {
+    vec4 imp = uGrassImpulses[i];
+    if (imp.w <= 0.001) continue;
+    float age = uTime - imp.z;
+    if (age <= 0.0 || age > 1.45) continue;
+    vec2 delta = p - imp.xy;
+    float dist = length(delta);
+    float ringR = 0.16 + age * 1.65;
+    float band = dist - ringR;
+    float fade = (1.0 - smoothstep(0.25, 1.42, age)) * smoothstep(0.0, 0.08, age);
+    float ring = exp(-band * band * 7.5) * fade * imp.w;
+    if (ring > 0.004) {
+      radial += delta / max(dist, 0.02) * ring * 0.72;
+      pressure = max(pressure, ring * 0.58);
+    }
+  }
   vec2 bend = wind * (1.0 - pressure) + radial / max(1.0, length(radial)) * 0.88;
   float drop = 0.45 * dot(wind, wind) * (1.0 - pressure) + 0.76 * pressure;
 `;
@@ -420,7 +436,10 @@ export class PastureProps {
     uSunDir: { value: new THREE.Vector3(0, 1, 0) },
     uSheepCount: { value: 0 },
     uSheepPositions: { value: Array.from({ length: 12 }, () => new THREE.Vector4()) },
+    uGrassImpulses: { value: Array.from({ length: 6 }, () => new THREE.Vector4(0, 0, -10, 0)) },
   };
+  private grassImpulseCursor = 0;
+  private waterSplashHandler: ((x: number, z: number, strength: number) => void) | null = null;
   private grassMesh: THREE.InstancedMesh | null = null;
   private grassFullCount = 0;
   private readonly lobes: Record<FoliageKind, CrownLobe[]> = { cherry: [], green: [], hedge: [] };
@@ -481,6 +500,18 @@ export class PastureProps {
 
   setSunDirection(dir: THREE.Vector3): void {
     this.grassUniforms.uSunDir.value.copy(dir).normalize();
+  }
+
+  /** 触发一圈从 (x, z) 向外扩散的温柔草浪/麦浪压痕波纹。 */
+  addGrassImpulse(x: number, z: number, strength = 1.0): void {
+    const slot = this.grassUniforms.uGrassImpulses.value[this.grassImpulseCursor];
+    slot.set(x, z, this.time.value, THREE.MathUtils.clamp(strength, 0.2, 1.4));
+    this.grassImpulseCursor = (this.grassImpulseCursor + 1) % 6;
+  }
+
+  /** 注册樱花花瓣落入小溪时的微涟漪回调。 */
+  setWaterSplashHandler(handler: ((x: number, z: number, strength: number) => void) | null): void {
+    this.waterSplashHandler = handler;
   }
 
   setSheepPositions(positions: ReadonlyArray<SheepContact>): void {
@@ -731,6 +762,7 @@ export class PastureProps {
     shader.vertexShader = `
       uniform float uTime;
       uniform vec4 uSheepPositions[12];
+      uniform vec4 uGrassImpulses[6];
       uniform int uSheepCount;
       varying float vBladeT, vWindHighlight, vTrample;
       varying vec3 vGrassWorldPos;
@@ -1280,6 +1312,7 @@ export class PastureProps {
       shader.vertexShader = `
         uniform float uTime;
         uniform vec4 uSheepPositions[12];
+        uniform vec4 uGrassImpulses[6];
         uniform int uSheepCount;
         varying float vGold;
       ` + shader.vertexShader;
@@ -1448,10 +1481,13 @@ export class PastureProps {
   }
 
   private fallPetal(p: PetalState, dt: number, elapsed: number): void {
-    const orbit = elapsed * 0.86 + p.phase;
-    p.tumble += dt * p.spin;
-    p.x += dt * (0.14 + 0.24 * Math.cos(orbit));
-    p.z += dt * (0.045 + 0.19 * Math.sin(orbit));
+    const orbit = elapsed * 0.92 + p.phase;
+    const flutter = Math.sin(elapsed * 2.15 + p.phase * 1.7);
+    const gust = 0.5 + 0.5 * Math.sin(elapsed * 0.52 + p.x * 0.35 + p.z * 0.22);
+    p.tumble += dt * (p.spin * (0.72 + 0.55 * Math.abs(flutter)));
+    // Soft gliding arc along the pasture breeze with gentle figure-8 side sway.
+    p.x += dt * (0.12 + 0.16 * gust + 0.28 * Math.cos(orbit) + 0.10 * flutter);
+    p.z += dt * (0.04 + 0.08 * gust + 0.22 * Math.sin(orbit * 0.85) - 0.08 * Math.cos(orbit * 1.7));
     // Slide off the fleece before resuming the normal descending spiral.
     if (p.sheepIndex >= 0 && p.remaining > 0) {
       const impulse = p.remaining / 0.65;
@@ -1460,7 +1496,8 @@ export class PastureProps {
       p.y += impulse * dt * 0.56;
       p.remaining -= dt;
     }
-    p.y -= dt * p.speed;
+    // Buoyant glide: petals dip slower when tilting flat against the breeze.
+    p.y -= dt * p.speed * (0.76 + 0.34 * (0.5 + 0.5 * Math.sin(orbit * 1.6)));
 
     const slots = this.grassUniforms.uSheepPositions.value;
     for (let i = 0; i < this.grassUniforms.uSheepCount.value; i++) {
@@ -1494,6 +1531,7 @@ export class PastureProps {
     p.remaining = 3.5 + this.rng() * (water ? 2 : 2.5);
     if (water) {
       p.localX = p.x - field.getStreamCenterX(p.z);
+      this.waterSplashHandler?.(p.x, p.z, 0.26);
     } else {
       // Sample the slope once on landing. localX/Z hold pitch and roll at rest.
       p.localX = -Math.atan2(field.getGroundHeight(p.x, p.z + 0.05) + 0.025 - surface, 0.05);
@@ -1598,12 +1636,13 @@ export class PastureProps {
         uniform vec3 milk, shade;
         void main() {
           float fiber = cloudNoise(vFiber * 1.3) * 0.74 + cloudNoise(vFiber * 3.1) * 0.26;
+          float eyeDist = length(vEye);
+          float camFade = smoothstep(2.8, 6.4, eyeDist);
           float facing = max(dot(normalize(vEye), normalize(vCloudNormal)), 0.0);
-          float density = smoothstep(0.06, 0.76, facing + (fiber - 0.5) * 0.26);
+          float density = smoothstep(0.06, 0.76, facing + (fiber - 0.5) * 0.26) * camFade;
           float sunlight = smoothstep(-0.55, 0.40, vHeight + (fiber - 0.5) * 0.52);
-          gl_FragColor = vec4(mix(shade, milk, sunlight), density * 0.94);
-          #include <tonemapping_fragment>
-          #include <colorspace_fragment>
+          // Stay in linear HDR space so OutputPass applies ACES & sRGB once cleanly.
+          gl_FragColor = vec4(mix(shade, milk, sunlight) * 1.12, density * 0.94);
         }
       `,
     });
@@ -1619,6 +1658,7 @@ export class PastureProps {
       );
       const puffs = 4 + Math.floor(this.rng() * 3);
       const tufts = new THREE.InstancedMesh(sphere, material, puffs);
+      tufts.userData.skipAO = true;
       const pose = new THREE.Object3D();
       for (let p = 0; p < puffs; p++) {
         const angle = (p / puffs) * TAU + this.rng() * 0.6;

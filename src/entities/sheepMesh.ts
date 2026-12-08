@@ -112,16 +112,35 @@ const feltNoiseGLSL = `
                        mix(feltHash(i+d.yxx),feltHash(i+1.),f.x),f.y),f.z);
       }`;
 
-function felt(color: THREE.ColorRepresentation, wool: boolean, sheen: { value: number }) {
+function felt(
+  color: THREE.ColorRepresentation,
+  wool: boolean,
+  sheen: { value: number },
+  rubLocal?: { value: THREE.Vector3 },
+  rubState?: { value: THREE.Vector2 },
+) {
   const material = new THREE.MeshStandardMaterial({ color, roughness: 0.94, metalness: 0 });
   material.onBeforeCompile = shader => {
     shader.uniforms.feltSheen = sheen;
     shader.uniforms.uSunDir = sheepSunDir;
+    if (wool && rubLocal && rubState) {
+      shader.uniforms.uRubLocal = rubLocal;
+      shader.uniforms.uRubState = rubState;
+    }
     shader.vertexShader = shader.vertexShader.replace('#include <common>', `
       #include <common>
-      varying vec3 feltPosition;`).replace('#include <begin_vertex>', `
+      varying vec3 feltPosition;
+      ${wool && rubLocal ? 'uniform vec3 uRubLocal; uniform vec2 uRubState;' : ''}`).replace('#include <begin_vertex>', `
       #include <begin_vertex>
-      feltPosition = position * vec3(length(modelMatrix[0].xyz), length(modelMatrix[1].xyz), length(modelMatrix[2].xyz));`);
+      ${wool && rubLocal ? `
+      if (uRubState.x > 0.002) {
+        float rubDist = length(position - uRubLocal);
+        float indent = exp(-rubDist * rubDist * 28.0);
+        float halo = exp(-pow(rubDist - 0.145, 2.0) * 44.0);
+        float rustle = sin(uRubState.y * 28.0 + rubDist * 34.0) * 0.0035;
+        transformed += normal * ((-0.021 * indent + (0.0085 + rustle) * halo) * uRubState.x);
+      }` : ''}
+      feltPosition = transformed * vec3(length(modelMatrix[0].xyz), length(modelMatrix[1].xyz), length(modelMatrix[2].xyz));`);
     shader.fragmentShader = shader.fragmentShader.replace('#include <common>', `
       #include <common>
       varying vec3 feltPosition;
@@ -150,12 +169,18 @@ function felt(color: THREE.ColorRepresentation, wool: boolean, sheen: { value: n
       ${wool ? 'outgoingLight += diffuseColor.rgb * (0.045 * (1.0 - sunWrap) * vec3(1.0, 0.93, 0.84));' : ''}
       #include <opaque_fragment>`);
   };
-  material.customProgramCacheKey = () => wool ? 'sheep-fleece-v2' : 'sheep-suede-v2';
+  material.customProgramCacheKey = () => wool ? (rubLocal ? 'sheep-fleece-rub-v3' : 'sheep-fleece-v2') : 'sheep-suede-v2';
   return material;
 }
 
 // Vertices stay in each core's local frame. The three animated parts share one draw.
-function fleeceShells(cores: THREE.Mesh[], color: THREE.Color, furLength: { value: number }) {
+function fleeceShells(
+  cores: THREE.Mesh[],
+  color: THREE.Color,
+  furLength: { value: number },
+  rubLocal: { value: THREE.Vector3 },
+  rubState: { value: THREE.Vector2 },
+) {
   const positions: number[] = [], normals: number[] = [], shades: number[] = [];
   const layers: number[] = [], parts: number[] = [], indices: number[] = [];
   const frames = cores.map(() => new THREE.Matrix4());
@@ -192,11 +217,15 @@ function fleeceShells(cores: THREE.Mesh[], color: THREE.Color, furLength: { valu
     shader.uniforms.uFurLength = furLength;
     shader.uniforms.uPartFrame = { value: frames };
     shader.uniforms.uSunDir = sheepSunDir;
+    shader.uniforms.uRubLocal = rubLocal;
+    shader.uniforms.uRubState = rubState;
     shader.vertexShader = shader.vertexShader.replace('#include <common>', `
       #include <common>
       attribute float aShellLayer, aPart;
       uniform float uFurLength;
       uniform mat4 uPartFrame[3];
+      uniform vec3 uRubLocal;
+      uniform vec2 uRubState;
       varying float vLayer;
       varying vec3 vLocalPos;`).replace('#include <beginnormal_vertex>', `
       #include <beginnormal_vertex>
@@ -207,7 +236,15 @@ function fleeceShells(cores: THREE.Mesh[], color: THREE.Color, furLength: { valu
         dot(basis[1],basis[1]), dot(basis[2],basis[2])));`).replace('#include <begin_vertex>', `
       #include <begin_vertex>
       float lengthScale = aPart == 1.0 ? 0.42 : 1.0;
-      transformed = (frame * vec4(position + normal * (aShellLayer * uFurLength * lengthScale), 1.0)).xyz;
+      vec3 basePos = position;
+      if (aPart < 0.5 && uRubState.x > 0.002) {
+        float rubDist = length(position - uRubLocal);
+        float indent = exp(-rubDist * rubDist * 28.0);
+        float halo = exp(-pow(rubDist - 0.145, 2.0) * 44.0);
+        float rustle = sin(uRubState.y * 28.0 + rubDist * 34.0 + aShellLayer * 2.2) * 0.0045;
+        basePos += normal * ((-0.021 * indent + (0.009 + rustle * (0.45 + 0.55 * aShellLayer)) * halo) * uRubState.x);
+      }
+      transformed = (frame * vec4(basePos + normal * (aShellLayer * uFurLength * lengthScale), 1.0)).xyz;
       vLocalPos = position * (aPart == 2.0 ? 0.45 : 1.0);
       vLayer = aShellLayer;`);
     shader.fragmentShader = shader.fragmentShader.replace('#include <common>', `
@@ -251,7 +288,7 @@ function fleeceShells(cores: THREE.Mesh[], color: THREE.Color, furLength: { valu
       outgoingLight += furGlow * furSss * 0.24;
       #include <opaque_fragment>`);
   };
-  material.customProgramCacheKey = () => 'sheep-shell-fur-v2';
+  material.customProgramCacheKey = () => 'sheep-shell-fur-v3';
   const mesh = new THREE.Mesh(geometry, material);
   mesh.name = 'fleeceShells';
   mesh.userData.skipAO = true;
@@ -524,6 +561,10 @@ export class SheepMesh {
   private readonly eyes: { bead: THREE.Group; smile: THREE.Mesh; cheek: THREE.Mesh }[] = [];
   private readonly furLength = { value: 0.008 };
   private readonly sheen = { value: 0.055 };
+  private readonly rubLocal = { value: new THREE.Vector3(0, 0.2, 0) };
+  private readonly rubState = { value: new THREE.Vector2(0, 0) };
+  private readonly rubTargetLocal = new THREE.Vector3(0, 0.2, 0);
+  private rubTargetStrength = 0;
   private readonly random: () => number;
   private readonly phase: number;
   private blinkIn: number;
@@ -538,7 +579,7 @@ export class SheepMesh {
     this.blinkIn = 2.4 + 2.8 * this.random();
     this.root.name = 'Sheep';
     this.root.scale.setScalar(appearance.scale ?? 0.94 + this.random() * 0.12);
-    const fleece = felt(appearance.woolColor ?? 0xfaf5ea, true, this.sheen);
+    const fleece = felt(appearance.woolColor ?? 0xfaf5ea, true, this.sheen, this.rubLocal, this.rubState);
     fleece.vertexColors = true;
     const shellColor = fleece.color.clone();
     fleece.color.multiply(new THREE.Color(0.84, 0.78, 0.71));
@@ -587,7 +628,7 @@ export class SheepMesh {
     part(this.headGroup, nose, pink, 0, 0, 0);
     const hairstyle = appearance.hairstyle ?? HAIRSTYLES[Math.floor(this.random() * HAIRSTYLES.length)];
     const forelock = part(this.headGroup, forelockGeometry(hairstyle, this.random), fleece, 0, 0.232, 0.157);
-    const shells = fleeceShells([trunk, forelock, pom], shellColor, this.furLength);
+    const shells = fleeceShells([trunk, forelock, pom], shellColor, this.furLength, this.rubLocal, this.rubState);
     this.bodyGroup.add(shells);
     this.geometries.add(shells.geometry);
     this.materials.add(shells.material);
@@ -632,8 +673,6 @@ export class SheepMesh {
         void main(){
           float falloff=1.0-smoothstep(0.0,1.0,dot(disc,disc));
           gl_FragColor=vec4(tint,opacity*falloff*falloff);
-          #include <tonemapping_fragment>
-          #include <colorspace_fragment>
         }`,
       transparent: true, depthWrite: false,
     });
@@ -655,6 +694,16 @@ export class SheepMesh {
   }
 
   getWoolGrowth() { return this.growth; }
+
+  /** 设置撸毛时的世界空间命中点，驱动羊背局部毛团压陷与周围蓬松微颤。 */
+  setRubPointWorld(worldPoint: THREE.Vector3 | null, strength: number): void {
+    if (worldPoint) {
+      this.woolGroup.updateWorldMatrix(true, false);
+      this.rubTargetLocal.copy(worldPoint);
+      this.woolGroup.worldToLocal(this.rubTargetLocal);
+    }
+    this.rubTargetStrength = clamp(strength, 0, 1);
+  }
 
   applyPose(pose: SheepPoseInput) {
     const t = pose.elapsed, cycle = pose.walkCycle, speed = clamp(pose.walkSpeed, 0, 1.4);
@@ -689,6 +738,11 @@ export class SheepMesh {
     this.groundShadow.position.set(0.055 * (1 - fade), 0.018, -0.027 * (1 - fade));
 
     const dt = Math.max(0, pose.dt), ease = 1 - Math.exp(-15 * dt);
+    const rubEase = 1 - Math.exp(-18 * dt);
+    this.rubLocal.value.lerp(this.rubTargetLocal, rubEase);
+    this.rubState.value.x += (this.rubTargetStrength - this.rubState.value.x) * rubEase;
+    this.rubState.value.y = t;
+    this.rubTargetStrength = Math.max(0, this.rubTargetStrength - dt * 2.8);
     this.happy += (Number(pose.expression === 'happy') - this.happy) * ease;
     this.sleepy += (Number(pose.expression === 'sleepy') - this.sleepy) * ease;
     this.surprise += (Number(pose.expression === 'surprised') - this.surprise) * ease;

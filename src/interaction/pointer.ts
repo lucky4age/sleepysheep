@@ -3,7 +3,7 @@ import { Spring1D, Spring2D, TACTILE_SNAP_PRESETS } from '../core/spring';
 import type { SheepAgent, SheepFlock } from '../entities/sheepAI';
 import type { SheepPoseInput } from '../entities/sheepMesh';
 import type { WoolBallSystem } from '../entities/woolBall';
-import type { DioramaField } from '../world/diorama';
+import type { BiomeType, DioramaField } from '../world/diorama';
 
 export interface PasturePointerOptions {
   domElement: HTMLElement;
@@ -12,6 +12,8 @@ export interface PasturePointerOptions {
   flock: SheepFlock;
   woolBalls: WoolBallSystem;
   onSelectAgent?: (agent: SheepAgent | null) => void;
+  onSheepLand?: (x: number, z: number, biome: BiomeType) => void;
+  onGroundTap?: (x: number, z: number, biome: BiomeType) => void;
 }
 
 interface Motion {
@@ -35,6 +37,7 @@ interface Stroke extends Motion {
   groundY: number;
   offsetX: number;
   offsetZ: number;
+  rubPoint: THREE.Vector3;
 }
 
 type Gesture = Stroke | { mode: 'sweep'; id: number };
@@ -50,11 +53,14 @@ const clamp = THREE.MathUtils.clamp;
 
 export class PasturePointerController {
   private active: Gesture | null = null;
+  private emptyTap: { id: number; startX: number; startY: number } | null = null;
   private readonly settling = new Map<SheepAgent, Transition>();
   private readonly ray = new THREE.Raycaster();
   private readonly ndc = new THREE.Vector2();
   private readonly plane = new THREE.Plane(new THREE.Vector3(0, 1, 0));
   private readonly point = new THREE.Vector3();
+  private readonly hitPoint = new THREE.Vector3();
+  private readonly backPoint = new THREE.Vector3();
   private readonly events = new AbortController();
 
   constructor(private readonly options: PasturePointerOptions) {
@@ -90,6 +96,7 @@ export class PasturePointerController {
       if (first && first.distance < distance) {
         distance = first.distance;
         nearest = agent;
+        this.hitPoint.copy(first.point);
       }
     }
     return nearest;
@@ -115,7 +122,9 @@ export class PasturePointerController {
     squash.snapTo(0.84);
     squash.setTarget(1);
     lift.setTarget(0);
-    this.options.woolBalls.emitPetPuff(this.back(agent), 5);
+    const back = this.back(agent);
+    agent.mesh.setRubPointWorld(back, 0.85);
+    this.options.woolBalls.emitPetPuff(back, 5);
     this.settling.set(agent, {
       agent,
       squash,
@@ -164,8 +173,10 @@ export class PasturePointerController {
     const hit = this.hit();
     if (!hit) {
       this.options.onSelectAgent?.(null);
+      this.emptyTap = { id: event.pointerId, startX: event.clientX, startY: event.clientY };
       return;
     }
+    this.emptyTap = null;
     const { domElement, woolBalls } = this.options;
     if (hit === 'wool') {
       this.options.onSelectAgent?.(null);
@@ -185,6 +196,7 @@ export class PasturePointerController {
         charge: 0, lastX: event.clientX, lastY: event.clientY, distance: 0,
         puffDistance: 0, frameDistance: 0, frameDx: 0, groundY,
         offsetX: anchor ? hit.x - anchor.x : 0, offsetZ: anchor ? hit.z - anchor.z : 0,
+        rubPoint: this.hitPoint.clone(),
         follow: new Spring2D(hit.x, hit.z, TACTILE_SNAP_PRESETS.smooth),
         lift, squash: previous?.squash ?? new Spring1D(hit.mesh.bodyGroup.scale.y),
       };
@@ -195,6 +207,11 @@ export class PasturePointerController {
   };
 
   private readonly move = (event: PointerEvent): void => {
+    if (this.emptyTap && this.emptyTap.id === event.pointerId) {
+      if (Math.hypot(event.clientX - this.emptyTap.startX, event.clientY - this.emptyTap.startY) > 8) {
+        this.emptyTap = null;
+      }
+    }
     const gesture = this.active;
     if (gesture && gesture.id !== event.pointerId) return;
     if (!gesture && (event.buttons !== 0 || !event.isPrimary)) return;
@@ -227,7 +244,8 @@ export class PasturePointerController {
         s.mode = 'petting';
         s.puffDistance = 0;
         this.options.onSelectAgent?.(null);
-        this.options.woolBalls.emitPetPuff(this.back(s.agent), 3);
+        s.agent.mesh.setRubPointWorld(s.rubPoint, 0.85);
+        this.options.woolBalls.emitPetPuff(s.rubPoint, 3);
       }
     }
     if (s.mode === 'lifted') {
@@ -238,11 +256,14 @@ export class PasturePointerController {
         s.follow.setTarget(x * scale, z * scale);
       }
     } else if (s.mode === 'petting') {
+      const liveHit = this.ray.intersectObjects(s.agent.mesh.hitMeshes, false)[0];
+      if (liveHit) s.rubPoint.copy(liveHit.point);
+      s.agent.mesh.setRubPointWorld(s.rubPoint, 0.88);
       const wool = this.options.woolBalls;
       const strokeLength = 26;
       s.puffDistance += delta;
       while (s.puffDistance >= strokeLength) {
-        wool.emitPetPuff(this.back(s.agent), 3);
+        wool.emitPetPuff(s.rubPoint, 3);
         s.puffDistance -= strokeLength;
       }
     }
@@ -258,7 +279,8 @@ export class PasturePointerController {
   }
 
   private back(agent: SheepAgent): THREE.Vector3 {
-    return agent.mesh.woolGroup.localToWorld(new THREE.Vector3(0, 0.23, 0));
+    this.backPoint.set(0, 0.23, 0);
+    return agent.mesh.woolGroup.localToWorld(this.backPoint);
   }
 
   private safeScale(x: number, z: number): number {
@@ -274,6 +296,21 @@ export class PasturePointerController {
   }
 
   private readonly up = (event: PointerEvent): void => {
+    const tap = this.emptyTap;
+    if (tap && tap.id === event.pointerId && event.button === 0) {
+      this.emptyTap = null;
+      if (Math.hypot(event.clientX - tap.startX, event.clientY - tap.startY) <= 8) {
+        this.aim(event);
+        this.plane.constant = -0.18;
+        if (this.ray.ray.intersectPlane(this.plane, this.point)) {
+          const { x, z } = this.point;
+          const biome = this.options.field.getBiomeAt(x, z);
+          if (biome !== 'outside') {
+            this.options.onGroundTap?.(x, z, biome);
+          }
+        }
+      }
+    }
     const s = this.active;
     if (!s || s.id !== event.pointerId || event.button !== 0) return;
     this.aim(event);
@@ -283,6 +320,7 @@ export class PasturePointerController {
   };
 
   private readonly cancel = (event: PointerEvent): void => {
+    if (this.emptyTap?.id === event.pointerId) this.emptyTap = null;
     if (this.active?.id === event.pointerId) this.finish(true);
   };
 
@@ -303,7 +341,8 @@ export class PasturePointerController {
       const tap = s.mode === 'charging';
       if (tap) {
         s.squash.snapTo(0.88);
-        woolBalls.emitPetPuff(this.back(s.agent), 3);
+        s.agent.mesh.setRubPointWorld(s.rubPoint, 0.72);
+        woolBalls.emitPetPuff(s.rubPoint, 3);
         this.options.onSelectAgent?.(s.agent);
       }
       s.squash.setTarget(1);
@@ -320,6 +359,7 @@ export class PasturePointerController {
       if (petBurst) {
         const knead = Math.sin(elapsed * 12) * 0.08;
         transition.squash.setTarget(0.92 + knead);
+        agent.mesh.setRubPointWorld(this.back(agent), 0.78);
         if (transition.puffTimer !== undefined) {
           transition.puffTimer -= dt;
           if (transition.puffTimer <= 0 && transition.remaining > 0.25) {
@@ -343,6 +383,9 @@ export class PasturePointerController {
       transition.remaining -= dt;
       if (dropping ? transition.lift.value > 0.015 : transition.remaining > 0) continue;
       transition.lift.snapTo(0);
+      if (dropping) {
+        this.options.onSheepLand?.(agent.x, agent.z, this.options.field.getBiomeAt(agent.x, agent.z));
+      }
       this.options.flock.releaseExternalControl(agent,
         dropping ? { squashOnLand: 0.85, idleSeconds: 1.3 } : { idleSeconds: 1.2 });
       this.settling.delete(agent);
