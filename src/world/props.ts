@@ -1,18 +1,36 @@
 import * as THREE from 'three';
+import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
+import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
 import type { DioramaField } from './diorama';
 
 const TAU = Math.PI * 2;
 const V = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
+// One wood texture repeat per ~0.42 world units; grain runs along the loft axis.
+const WOOD_UV_REPEAT = 0.42;
 
 /** Closed ring lofts with per-face normals. Rings run counterclockwise about the spine. */
 class Carving {
   private positions: number[] = [];
   private colors: number[] = [];
+  private uvs: number[] = [];
+  private indices: number[] = [];
 
-  private face(a: THREE.Vector3, b: THREE.Vector3, c: THREE.Vector3, tint: THREE.Color): void {
-    for (const p of [a, b, c]) {
+  constructor(private readonly smooth = false) {}
+
+  private face(
+    a: THREE.Vector3,
+    b: THREE.Vector3,
+    c: THREE.Vector3,
+    tint: THREE.Color,
+    uvA: readonly [number, number],
+    uvB: readonly [number, number],
+    uvC: readonly [number, number],
+  ): void {
+    const corners: Array<[THREE.Vector3, readonly [number, number]]> = [[a, uvA], [b, uvB], [c, uvC]];
+    for (const [p, uv] of corners) {
       this.positions.push(p.x, p.y, p.z);
       this.colors.push(tint.r, tint.g, tint.b);
+      this.uvs.push(uv[0], uv[1]);
     }
   }
 
@@ -20,19 +38,85 @@ class Carving {
     const base = new THREE.Color(color);
     const tint = new THREE.Color();
     const n = rings[0].length;
+    // Accumulate the ring-center arc length so the grain stays continuous across bends.
+    const arc = [0];
+    for (let k = 1; k < rings.length; k++) {
+      let dx = 0, dy = 0, dz = 0;
+      for (let j = 0; j < n; j++) {
+        dx += rings[k][j].x - rings[k - 1][j].x;
+        dy += rings[k][j].y - rings[k - 1][j].y;
+        dz += rings[k][j].z - rings[k - 1][j].z;
+      }
+      arc.push(arc[k - 1] + Math.hypot(dx / n, dy / n, dz / n) / WOOD_UV_REPEAT);
+    }
+    const uv = (k: number, j: number): readonly [number, number] => [j / n, arc[k]];
+    const topRing = rings.length - 1;
+
+    if (this.smooth) {
+      // Shared rings give the slender stalks and kernels continuous normals,
+      // and run the instanced wind shader just once per unique ring vertex.
+      const first = this.positions.length / 3;
+      for (let k = 0; k < rings.length; k++) {
+        const start = first + k * n;
+        for (let j = 0; j < n; j++) {
+          const p = rings[k][j];
+          this.positions.push(p.x, p.y, p.z);
+          this.colors.push(base.r, base.g, base.b);
+          this.uvs.push(...uv(k, j));
+          if (k === 0) continue;
+          const next = (j + 1) % n;
+          this.indices.push(start - n + j, start - n + next, start + j,
+            start - n + next, start + next, start + j);
+        }
+      }
+      const last = first + topRing * n;
+      for (let j = 1; j < n - 1; j++) {
+        this.indices.push(first, first + j + 1, first + j, last, last + j, last + j + 1);
+      }
+      return;
+    }
     for (let k = 1; k < rings.length; k++) {
       const lo = rings[k - 1], hi = rings[k];
       for (let j = 0; j < n; j++) {
         const next = (j + 1) % n;
         tint.copy(base).multiplyScalar(0.96 + 0.045 * Math.sin(j * 4.2 + k * 0.35));
-        this.face(lo[j], lo[next], hi[j], tint);
-        this.face(lo[next], hi[next], hi[j], tint);
+        this.face(lo[j], lo[next], hi[j], tint, uv(k - 1, j), uv(k - 1, next), uv(k, j));
+        this.face(lo[next], hi[next], hi[j], tint, uv(k - 1, next), uv(k, next), uv(k, j));
       }
     }
-    const bottom = rings[0], top = rings[rings.length - 1];
+    const bottom = rings[0], top = rings[topRing];
+    // Project cap polygons onto a local orthogonal plane aligned with their longest edge
+    // so wood grain runs straight along each plank without fan-triangle distortion.
+    const capUVs = (ring: THREE.Vector3[]): Array<readonly [number, number]> => {
+      const origin = ring[0];
+      let longestLenSq = 0;
+      const axisV = V(1, 0, 0);
+      for (let j = 0; j < n; j++) {
+        const edge = ring[(j + 1) % n].clone().sub(ring[j]);
+        const lenSq = edge.lengthSq();
+        if (lenSq > longestLenSq) {
+          longestLenSq = lenSq;
+          axisV.copy(edge);
+        }
+      }
+      if (longestLenSq > 1e-8) axisV.normalize();
+      const normal = V(0, 0, 0);
+      for (let j = 1; j < n - 1; j++) {
+        normal.add(ring[j].clone().sub(origin).cross(ring[j + 1].clone().sub(origin)));
+      }
+      if (normal.lengthSq() > 1e-8) normal.normalize();
+      else normal.set(0, 1, 0);
+      const axisU = new THREE.Vector3().crossVectors(axisV, normal).normalize();
+      return ring.map((p) => {
+        const rel = p.clone().sub(origin);
+        return [rel.dot(axisU) / WOOD_UV_REPEAT, rel.dot(axisV) / WOOD_UV_REPEAT] as const;
+      });
+    };
+    const bottomUV = capUVs(bottom);
+    const topUV = capUVs(top);
     for (let j = 1; j < n - 1; j++) {
-      this.face(bottom[0], bottom[j + 1], bottom[j], base);
-      this.face(top[0], top[j], top[j + 1], base);
+      this.face(bottom[0], bottom[j + 1], bottom[j], base, bottomUV[0], bottomUV[j + 1], bottomUV[j]);
+      this.face(top[0], top[j], top[j + 1], base, topUV[0], topUV[j], topUV[j + 1]);
     }
   }
 
@@ -56,8 +140,10 @@ class Carving {
 
   geometry(): THREE.BufferGeometry {
     const g = new THREE.BufferGeometry();
+    if (this.smooth) g.setIndex(this.indices);
     g.setAttribute('position', new THREE.Float32BufferAttribute(this.positions, 3));
     g.setAttribute('color', new THREE.Float32BufferAttribute(this.colors, 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute(this.uvs, 2));
     g.computeVertexNormals();
     return g;
   }
@@ -92,6 +178,34 @@ function mulberry32(seed: number): () => number {
   };
 }
 
+const FIELD_WIND = `
+  mat4 placement = modelMatrix * instanceMatrix;
+  vec3 rootPos = placement[3].xyz;
+  vec2 p = rootPos.xz;
+  vec2 windDir = vec2(0.8944, 0.4472);
+  float front = dot(p, windDir) * 1.48 - uTime * 1.58;
+  float swell = sin(front + 0.87 * sin(dot(p, vec2(-0.42, 0.71)) - uTime * 0.37));
+  float gust = sin(front * 1.81 + p.y * 0.82 - uTime * 0.27);
+  float wave = smoothstep(-0.82, 0.94, swell * 0.78 + gust * 0.22);
+  vec2 wind = windDir * (0.08 + 0.54 * wave) + vec2(-windDir.y, windDir.x) * gust * 0.08;
+  vec2 radial = vec2(0.0);
+  float pressure = 0.0;
+  for (int i = 0; i < 12; i++) {
+    if (i >= uSheepCount) break;
+    vec4 sheep = uSheepPositions[i];
+    vec2 delta = p - sheep.xz;
+    float d2 = dot(delta, delta);
+    if (d2 >= 0.62 * 0.62 || sheep.w <= 0.0) continue;
+    float dist = sqrt(d2);
+    float contact = min(sheep.w, clamp(1.0 - (sheep.y - rootPos.y) / 0.65, 0.0, 1.0));
+    float push = contact * (1.0 - smoothstep(0.10, 0.62, dist));
+    radial += delta / max(dist, 0.012) * push;
+    pressure = max(pressure, push);
+  }
+  vec2 bend = wind * (1.0 - pressure) + radial / max(1.0, length(radial)) * 0.88;
+  float drop = 0.45 * dot(wind, wind) * (1.0 - pressure) + 0.76 * pressure;
+`;
+
 type FoliageKind = 'cherry' | 'green' | 'hedge';
 
 interface CrownLobe {
@@ -111,13 +225,16 @@ interface Canopy {
 }
 
 interface PetalState {
+  state: 'falling' | 'ground' | 'water' | 'sheep';
+  canopy: Canopy;
   x: number;
   y: number;
   z: number;
-  originX: number;
-  originY: number;
-  originZ: number;
-  groundY: number;
+  localX: number;
+  localY: number;
+  localZ: number;
+  sheepIndex: number;
+  remaining: number;
   speed: number;
   phase: number;
   spin: number;
@@ -125,12 +242,14 @@ interface PetalState {
   tumble: number;
 }
 
-interface WheatState {
+interface SheepContact {
   x: number;
   y: number;
   z: number;
-  scale: number;
-  yaw: number;
+  weight?: number;
+  centerY?: number;
+  yaw?: number;
+  shake?: boolean;
 }
 
 interface DaisyState {
@@ -192,6 +311,98 @@ function paintCluster(cherry: boolean): THREE.CanvasTexture {
 }
 
 /**
+ * Offscreen 512×512 wood grain set: near-white albedo modulation, height and roughness.
+ * The albedo stays light on purpose so the carved vertex palette (planks vs. bark) still reads.
+ */
+function makeWoodTextures(): {
+  color: THREE.CanvasTexture;
+  bump: THREE.CanvasTexture;
+  roughness: THREE.CanvasTexture;
+} {
+  const size = 512;
+  const random = mulberry32(0x51a9c07d);
+  const fibers = Array.from({ length: 110 }, () => ({
+    x: random() * size,
+    width: 0.7 + random() * 2.3,
+    phase: random() * TAU,
+    drift: 2 + random() * 11,
+    speed: 0.003 + random() * 0.009,
+    weight: 0.35 + random() * 0.65,
+  }));
+  const knots = Array.from({ length: 3 }, () => ({
+    x: random() * size,
+    y: random() * size,
+    r: 14 + random() * 26,
+  }));
+
+  const canvases = Array.from({ length: 3 }, () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = size;
+    return canvas;
+  });
+  const contexts = canvases.map((canvas) => canvas.getContext('2d')!);
+  const images = contexts.map((ctx) => ctx.createImageData(size, size));
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const i = (y * size + x) * 4;
+      // Longitudinal fibers wander slowly; the warp keeps them from looking like a barcode.
+      const warp = 5.5 * Math.sin(y * 0.021 + x * 0.003) + 2.6 * Math.sin(y * 0.008 - x * 0.011);
+      const u = x + warp;
+      let grain = 0;
+      for (const fiber of fibers) {
+        const center = fiber.x + fiber.drift * Math.sin(y * fiber.speed + fiber.phase);
+        const d = Math.abs(u - center);
+        if (d > fiber.width * 3) continue;
+        const q = d / fiber.width;
+        grain += Math.exp(-q * q) * fiber.weight;
+      }
+      for (const knot of knots) {
+        const dx = (u - knot.x) / (knot.r * 1.6);
+        const dy = (y - knot.y) / knot.r;
+        const dist = Math.hypot(dx, dy);
+        if (dist < 1.6) grain += 0.55 * (1 - dist / 1.6) * (0.5 + 0.5 * Math.cos(dist * 13));
+      }
+      grain = Math.min(1, grain);
+      const mottle = 0.5 * Math.sin(u * 0.06) * Math.sin(y * 0.017)
+        + 0.25 * Math.sin(u * 0.19 + y * 0.011);
+      // Plank edges darken along u; two faint cross joints break up the length.
+      const edge = Math.min(x, size - 1 - x);
+      const seam = 1 - THREE.MathUtils.smoothstep(edge, 0, 7);
+      const crossSeam = Math.min(Math.abs(y - 173), Math.abs(y - 389));
+      const joint = (1 - THREE.MathUtils.smoothstep(crossSeam, 0, 2)) * 0.45;
+      const shade = THREE.MathUtils.clamp(
+        0.95 - 0.24 * grain + 0.05 * mottle - 0.13 * seam - 0.09 * joint, 0.45, 1,
+      );
+      images[0].data[i] = 255 * shade;
+      images[0].data[i + 1] = 246 * shade;
+      images[0].data[i + 2] = 228 * shade;
+      images[0].data[i + 3] = 255;
+      const height = THREE.MathUtils.clamp(
+        0.56 + 0.26 * mottle - 0.5 * grain - 0.18 * seam, 0, 1,
+      ) * 255;
+      images[1].data[i] = images[1].data[i + 1] = images[1].data[i + 2] = height;
+      images[1].data[i + 3] = 255;
+      const rough = THREE.MathUtils.clamp(
+        0.92 - 0.16 * grain + 0.06 * mottle + 0.07 * seam, 0.55, 1,
+      ) * 255;
+      images[2].data[i] = images[2].data[i + 1] = images[2].data[i + 2] = rough;
+      images[2].data[i + 3] = 255;
+    }
+  }
+  contexts.forEach((ctx, k) => ctx.putImageData(images[k], 0, 0));
+
+  const [color, bump, roughness] = canvases.map((canvas) => {
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+    texture.anisotropy = 4;
+    return texture;
+  });
+  color.colorSpace = THREE.SRGBColorSpace;
+  return { color, bump, roughness };
+}
+
+/**
  * Procedural soft-clay storybook props for chapter one (Spring Blossom Creek Meadow).
  */
 export class PastureProps {
@@ -204,6 +415,14 @@ export class PastureProps {
   private readonly instanced: THREE.InstancedMesh[] = [];
   private readonly textures = new Set<THREE.Texture>();
   private readonly time = { value: 0 };
+  private readonly grassUniforms = {
+    uTime: this.time,
+    uSunDir: { value: new THREE.Vector3(0, 1, 0) },
+    uSheepCount: { value: 0 },
+    uSheepPositions: { value: Array.from({ length: 12 }, () => new THREE.Vector4()) },
+  };
+  private grassMesh: THREE.InstancedMesh | null = null;
+  private grassFullCount = 0;
   private readonly lobes: Record<FoliageKind, CrownLobe[]> = { cherry: [], green: [], hedge: [] };
   private readonly canopies: Canopy[] = [];
   private readonly clouds: CloudState[] = [];
@@ -213,9 +432,9 @@ export class PastureProps {
   private readonly treeBases: THREE.Vector3[] = [];
   private petals: PetalState[] = [];
   private petalMesh: THREE.InstancedMesh | null = null;
-  private wheat: WheatState[] = [];
-  private wheatStalkMesh: THREE.InstancedMesh | null = null;
-  private wheatHeadMesh: THREE.InstancedMesh | null = null;
+  private readonly sheepCenterY = new Float32Array(12);
+  private readonly sheepYaw = new Float32Array(12);
+  private readonly sheepShake = new Uint8Array(12);
 
   constructor(field: DioramaField) {
     this.field = field;
@@ -223,18 +442,18 @@ export class PastureProps {
     this.group.name = 'Pasture props';
 
     const wood = new Carving();
-    const stalk = this.keep(new THREE.ConeGeometry(1, 1, 6).translate(0, 0.5, 0));
+
     this.buildCherryTrees(wood);
     this.buildGreenTrees(wood);
     this.buildHedge();
     this.buildFoliage();
-    this.buildWheat(stalk, this.wheatEar());
+    this.buildWheat();
     this.buildDaisies();
     this.buildPetals();
     this.buildClouds();
     const footings = this.buildBridge(wood);
     this.buildFences(wood);
-    const timber = new THREE.Mesh(this.keep(wood.geometry()), this.carvedMaterial());
+    const timber = new THREE.Mesh(this.keep(wood.geometry()), this.woodMaterial());
     timber.name = 'Pasture timber';
     timber.castShadow = timber.receiveShadow = true;
     this.group.add(timber);
@@ -246,12 +465,35 @@ export class PastureProps {
     this.time.value = elapsed;
 
     this.updatePetals(dt, elapsed);
-    this.updateWheat(elapsed);
+
 
     for (const cloud of this.clouds) {
       cloud.group.position.x += cloud.speed * dt;
       if (cloud.group.position.x > 13.5) cloud.group.position.x = -13.5;
     }
+  }
+
+  setGrassDensityScale(scale: number): void {
+    if (this.grassMesh) {
+      this.grassMesh.count = Math.floor(this.grassFullCount * THREE.MathUtils.clamp(scale, 0.25, 1));
+    }
+  }
+
+  setSunDirection(dir: THREE.Vector3): void {
+    this.grassUniforms.uSunDir.value.copy(dir).normalize();
+  }
+
+  setSheepPositions(positions: ReadonlyArray<SheepContact>): void {
+    const slots = this.grassUniforms.uSheepPositions.value;
+    const count = Math.min(slots.length, positions.length);
+    for (let i = 0; i < count; i++) {
+      const { x, y, z, weight = 1 } = positions[i];
+      slots[i].set(x, y, z, THREE.MathUtils.clamp(weight, 0, 1));
+      this.sheepCenterY[i] = positions[i].centerY ?? y;
+      this.sheepYaw[i] = positions[i].yaw ?? 0;
+      this.sheepShake[i] = positions[i].shake ? 1 : 0;
+    }
+    this.grassUniforms.uSheepCount.value = count;
   }
 
   dispose(): void {
@@ -267,12 +509,13 @@ export class PastureProps {
     this.canopies.length = 0;
     this.clouds.length = 0;
     this.petals.length = 0;
-    this.wheat.length = 0;
+
     this.geometries.clear();
     this.materials.clear();
     this.petalMesh = null;
-    this.wheatStalkMesh = null;
-    this.wheatHeadMesh = null;
+    this.grassMesh = null;
+    this.grassFullCount = 0;
+
   }
 
   // ---------------------------------------------------------------- helpers
@@ -302,6 +545,19 @@ export class PastureProps {
   private carvedMaterial(): THREE.MeshStandardMaterial {
     const material = this.clay(0xffffff);
     material.vertexColors = true;
+    return material;
+  }
+
+  /** Wood grain from the generated color/height/roughness maps, tinted by carved vertex colors. */
+  private woodMaterial(): THREE.MeshStandardMaterial {
+    const maps = makeWoodTextures();
+    this.textures.add(maps.color).add(maps.bump).add(maps.roughness);
+    const material = this.clay(0xffffff, 1);
+    material.vertexColors = true;
+    material.map = maps.color;
+    material.bumpMap = maps.bump;
+    material.bumpScale = 0.02;
+    material.roughnessMap = maps.roughness;
     return material;
   }
 
@@ -425,64 +681,205 @@ export class PastureProps {
     }
   }
 
+  private grassMaterial(): THREE.MeshStandardMaterial {
+    const material = this.clay(0xffffff, 0.82);
+    material.side = THREE.DoubleSide;
+    material.onBeforeCompile = shader => {
+      this.applyGrassDeformation(shader);
+      shader.vertexShader = 'attribute vec2 aGrassTint;\nvarying vec2 vTint;\n' + shader.vertexShader;
+      shader.vertexShader = shader.vertexShader.replace('#include <uv_vertex>', `
+        #include <uv_vertex>
+        vTint = aGrassTint;
+      `);
+      shader.fragmentShader = `
+        uniform vec3 uSunDir;
+        varying float vBladeT, vWindHighlight, vTrample;
+        varying vec2 vTint;
+        varying vec3 vGrassWorldPos;
+      ` + shader.fragmentShader;
+      shader.fragmentShader = shader.fragmentShader.replace('#include <color_fragment>', `
+        #include <color_fragment>
+        float tip = smoothstep(0.35, 1.0, vBladeT);
+        // Linear-light palette. Root endpoints correspond to sRGB #6d9654 and #7ea862.
+        vec3 root = mix(vec3(0.153, 0.305, 0.089), vec3(0.209, 0.392, 0.122), vTint.x);
+        vec3 leaf = mix(vec3(0.27, 0.39, 0.09), vec3(0.45, 0.68, 0.22), vTint.x);
+        leaf = mix(leaf, vec3(0.73, 0.56, 0.19), tip * vTint.y);
+        diffuseColor.rgb = mix(root, leaf, smoothstep(0.0, 0.96, vBladeT))
+          * mix(0.62, 1.0, smoothstep(0.0, 0.45, vBladeT));
+        diffuseColor.rgb += vec3(0.115, 0.092, 0.025) * vWindHighlight * tip * (1.0 - vTrample);
+      `).replace('#include <opaque_fragment>', `
+        vec3 viewDir = normalize(cameraPosition - vGrassWorldPos);
+        float sss = pow(clamp(dot(-viewDir, uSunDir), 0.0, 1.0), 3.0) * tip;
+        outgoingLight += vec3(0.42, 0.46, 0.14) * sss * 0.35;
+        #include <opaque_fragment>
+      `);
+    };
+    return material;
+  }
+
+  /** Share the silhouette and soft blade normals between the beauty and GTAO passes. */
+  private applyGrassDeformation(shader: THREE.WebGLProgramParametersWithUniforms): void {
+    Object.assign(shader.uniforms, this.grassUniforms);
+    shader.vertexShader = `
+      uniform float uTime;
+      uniform vec4 uSheepPositions[12];
+      uniform int uSheepCount;
+      varying float vBladeT, vWindHighlight, vTrample;
+      varying vec3 vGrassWorldPos;
+    ` + shader.vertexShader;
+    shader.vertexShader = shader.vertexShader.replace('#include <beginnormal_vertex>', `
+      #include <beginnormal_vertex>
+      ${FIELD_WIND}
+      vBladeT = uv.y;
+      vWindHighlight = wave;
+      vTrample = pressure;
+      float height = length(placement[1].xyz);
+      vec3 offset = vec3(bend.x, -drop, bend.y) * (height * uv.y * uv.y);
+      // The instance axes are orthogonal: project the world offset back into blade space.
+      vec3 localOffset = vec3(dot(offset, placement[0].xyz), dot(offset, placement[1].xyz),
+                              dot(offset, placement[2].xyz))
+        / vec3(dot(placement[0].xyz, placement[0].xyz), height * height,
+               dot(placement[2].xyz, placement[2].xyz));
+    `).replace('#include <defaultnormal_vertex>', `
+      #include <defaultnormal_vertex>
+      transformedNormal = normalize(transformedNormal)
+        + mat3(viewMatrix) * vec3(bend.x, 0.0, bend.y) * (uv.y * 0.55);
+    `).replace('#include <begin_vertex>', `
+      #include <begin_vertex>
+      transformed += localOffset;
+      vGrassWorldPos = (placement * vec4(transformed, 1.0)).xyz;
+    `);
+    // Preserve the upward component of the grooming normal on both faces.
+    shader.fragmentShader = shader.fragmentShader.replace('#include <normal_fragment_begin>', `
+      #include <normal_fragment_begin>
+      vec3 grassUp = viewMatrix[1].xyz;
+      normal -= 2.0 * min(dot(normal, grassUp), 0.0) * grassUp;
+    `);
+  }
+
   private buildGrass(): void {
-    const positions: number[] = [], colors: number[] = [], indices: number[] = [];
-    const root = new THREE.Color(0x79ae5a), tip = new THREE.Color(0xbce07a);
-    // Two triangular cross sections and a pointed apex per blade (ten triangles).
-    for (let blade = 0; blade < 3; blade++) {
-      const yaw = blade * 2.3;
-      const dx = Math.cos(yaw), dz = Math.sin(yaw);
-      const h = [0.105, 0.15, 0.125][blade];
-      const base = positions.length / 3;
-      for (const t of [0, 0.57, 1]) {
-        const spread = 0.012 + 0.048 * t * t;
-        const color = root.clone().lerp(tip, t);
-        const width = 0.019 * (1 - t * 0.74);
-        const outline = t === 1 ? [[0, 0]] : [[-1, 0], [1, 0], [0, 0.52]];
-        for (const [side, ridge] of outline) {
-          positions.push(dx * (spread + ridge * width) - dz * side * width, t * h,
-            dz * (spread + ridge * width) + dx * side * width);
-          colors.push(color.r, color.g, color.b);
-        }
-      }
-      indices.push(base, base + 2, base + 1);
-      for (let j = 0; j < 3; j++) {
-        const a = base + j, b = base + (j + 1) % 3;
-        indices.push(a, b, a + 3, b, b + 3, a + 3, a + 3, b + 3, base + 6);
+    const positions: number[] = [], normals: number[] = [], uvs: number[] = [];
+    for (const t of [0, 0.35, 0.72, 1]) {
+      const halfWidth = 0.011 * (1 - t * t);
+      for (const side of t === 1 ? [0] : [-1, 1]) {
+        positions.push(side * halfWidth, t, 0.038 * t * t);
+        normals.push(side * 0.18, 0.21 + 0.10 * t, 0.98 - 0.2 * t);
+        uvs.push(side * 0.5 + 0.5, t);
       }
     }
     const geometry = new THREE.BufferGeometry();
     geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-    geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-    geometry.setIndex(indices);
-    geometry.computeVertexNormals();
-    const mesh = this.batch('Windblown grass', geometry, this.windMaterial(), 3800);
+    geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    geometry.normalizeNormals();
+    geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+    geometry.setIndex([0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4, 4, 5, 6]);
+
+    const capacity = 56000;
+    const tints = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 2), 2);
+    geometry.setAttribute('aGrassTint', tints);
+    const mesh = this.batch('Windblown grass', geometry, this.grassMaterial(), capacity);
+    mesh.castShadow = false;
+    mesh.frustumCulled = false;
     const random = mulberry32(0x65a38f);
-    const pose = this.dummy;
+    const noise = new ImprovedNoise();
+    const { smoothstep, clamp } = THREE.MathUtils;
+    const field = this.field;
+    const streamLimit = field.streamHalfWidth * 1.05;
     let count = 0;
-    for (let attempt = 0; count < mesh.count && attempt < 100000; attempt++) {
-      const x = (random() * 2 - 1) * this.field.boundsRadius;
-      const z = (random() * 2 - 1) * this.field.boundsRadius;
-      if (!this.field.isInsidePasture(x, z, 0.9) || this.field.getBiomeAt(x, z) !== 'meadow'
-        || this.field.getStreamDistance(x, z) < this.field.streamHalfWidth * 1.55
-        || this.field.getPathDistance(x, z) < 0.52 || this.field.getWheatMask(x, z) > 0.12
-        || this.treeBases.some(p => Math.hypot(x - p.x, z - p.z) < 0.46)) continue;
-      pose.position.set(x, this.field.getGroundHeight(x, z) - 0.012, z);
-      pose.rotation.set(0, random() * TAU, 0);
-      pose.scale.setScalar(0.58 + random() * 0.63);
-      pose.updateMatrix();
-      mesh.setMatrixAt(count++, pose.matrix);
+    for (let attempt = 0; count < capacity && attempt < capacity * 40; attempt++) {
+      const x = (random() * 2 - 1) * field.boundsRadius;
+      const z = (random() * 2 - 1) * field.boundsRadius;
+      if (!field.isInsidePasture(x, z, 0.72)) continue;
+      const bank = field.getStreamDistance(x, z) - streamLimit;
+      const path = field.getPathDistance(x, z) - 0.36;
+      const wheat = field.getWheatMask(x, z);
+      const ground = field.getGroundHeight(x, z);
+      // Hedge biomes include open gaps between shrubs. Only exclude submerged banks
+      // and the planted wheat interior, including near the bridge approaches.
+      if (bank < 0 || path < 0 || ground < field.waterLevel + 0.012) continue;
+      const cropEdge = smoothstep(wheat, 0.24, 0.64) * smoothstep(path, 0.48, 0.76);
+      if (cropEdge >= 1 || random() < cropEdge) continue;
+      let treeDistSq = Infinity;
+      for (const tree of this.treeBases) {
+        treeDistSq = Math.min(treeDistSq, (x - tree.x) ** 2 + (z - tree.z) ** 2);
+      }
+      if (treeDistSq < 0.19 ** 2) continue;
+
+      // The field exposes margin tests. Refine the distance only in the feather band.
+      let edge = 1;
+      if (!field.isInsidePasture(x, z, 1.38)) {
+        let lo = 0.72, hi = 1.38;
+        for (let j = 0; j < 6; j++) {
+          const mid = (lo + hi) * 0.5;
+          if (field.isInsidePasture(x, z, mid)) lo = mid;
+          else hi = mid;
+        }
+        edge = smoothstep(lo, 0.72, 1.38);
+      }
+      const fringe = Math.min(edge, smoothstep(bank, 0, 0.35), smoothstep(path, 0, 0.26), 1 - cropEdge);
+      const zone = clamp(0.5 + noise.noise(x * 0.38, z * 0.38, 3.4), 0, 1);
+      const shelter = Math.max(1 - smoothstep(treeDistSq, 0.4, 3.8), smoothstep(ground, 0.25, 0.57));
+      const height = (0.126 + 0.076 * zone + 0.035 * shelter + 0.045 * random()) * (0.32 + 0.68 * fringe);
+      this.dummy.position.set(x, ground - 0.005, z);
+      this.dummy.rotation.set(0, random() * TAU, 0);
+      this.dummy.scale.set(0.88 + 0.6 * random(), height, height * (3.6 + random() * 3));
+      this.dummy.updateMatrix();
+      mesh.setMatrixAt(count, this.dummy.matrix);
+      const gold = random() < 0.28 ? smoothstep(wheat, 0, 0.18) : 0;
+      tints.setXY(count++, 0.76 * zone + random() * 0.24, gold);
     }
-    mesh.count = count;
+    mesh.count = this.grassFullCount = count;
+    this.grassMesh = mesh;
+
+    // r172 GTAO uses a shared scene.overrideMaterial. Draw this one mesh with the
+    // matching deformed normal material, then skip its undeformed override draw.
+    const normalMaterial = new THREE.MeshNormalMaterial({ side: THREE.DoubleSide });
+    normalMaterial.onBeforeCompile = shader => this.applyGrassDeformation(shader);
+    this.materials.add(normalMaterial);
+    let normalPassCount = 0;
+    mesh.onBeforeRender = (renderer, scene, camera, geom, override, group) => {
+      if (!(override instanceof THREE.MeshNormalMaterial)) return;
+      mesh.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse, mesh.matrixWorld);
+      mesh.normalMatrix.getNormalMatrix(mesh.modelViewMatrix);
+      renderer.renderBufferDirect(camera, scene, geom, normalMaterial, mesh, group);
+      normalPassCount = mesh.count;
+      mesh.count = 0;
+    };
+    mesh.onAfterRender = (_renderer, _scene, _camera, _geom, override) => {
+      if (override instanceof THREE.MeshNormalMaterial) mesh.count = normalPassCount;
+    };
+  }
+
+  private riverStone(seed: number): THREE.BufferGeometry {
+    const noise = new ImprovedNoise();
+    const sphere = new THREE.IcosahedronGeometry(1, 3);
+    // Weld the UV seam and shared edges before averaging the deformed normals.
+    sphere.deleteAttribute('normal');
+    sphere.deleteAttribute('uv');
+    const geometry = mergeVertices(sphere);
+    sphere.dispose();
+    const pos = geometry.getAttribute('position');
+    const colors = new THREE.Float32BufferAttribute(pos.count * 3, 3);
+    const wet = new THREE.Color(0x6f756d), dry = new THREE.Color(0xb7b2a4);
+    const moss = new THREE.Color(0x93a183);
+    for (let i = 0; i < pos.count; i++) {
+      const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+      const relief = noise.noise(x * 1.35 + seed, y * 1.35, z * 1.35);
+      const r = 1 + 0.17 * relief;
+      const h = y < -0.35 ? -0.35 + (y + 0.35) * 0.45 : y;
+      pos.setXYZ(i, x * r + y * 0.08, h * r * (seed === 3 ? 0.76 : 0.64), z * r);
+      const upper = THREE.MathUtils.smoothstep(y + relief * 0.3, -0.55, 0.8);
+      const grain = noise.noise(x * 13, y * 13 + seed, z * 13);
+      this.tint.copy(wet).lerp(dry, upper).lerp(moss, upper * (0.5 + relief * 0.6))
+        .multiplyScalar(1 + grain * 0.065);
+      colors.setXYZ(i, this.tint.r, this.tint.g, this.tint.b);
+    }
+    geometry.setAttribute('color', colors);
+    geometry.computeVertexNormals();
+    return geometry;
   }
 
   private buildBanks(footings: THREE.Vector3[]): void {
-    const rock = new Carving();
-    const angles = Array.from({ length: 8 }, (_, j) => -TAU * (j + this.rng() * 0.28) / 8);
-    const shoulders = angles.map(() => 0.8 + this.rng() * 0.32);
-    rock.loft([[-0.58, 0.7], [-0.12, 1], [0.44, 0.86], [0.66, 0.48]].map(([y, radius], k) =>
-      angles.map((a, j) => V(Math.cos(a + k * 0.07) * shoulders[j] * radius - k * 0.046,
-        y + 0.085 * Math.sin(a * 2 + k), Math.sin(a + k * 0.07) * radius))), 0xffffff);
 
     const reeds = new Carving();
     for (let j = 0; j < 7; j++) {
@@ -501,10 +898,16 @@ export class PastureProps {
       reeds.stem([head, head.clone().lerp(end, 0.13), head.clone().lerp(end, 0.82), end],
         [0.011, 0.021, 0.02, 0.008], 6, 0x995c43);
     }
-    const stones = this.batch('Carved river stones', rock.geometry(), this.carvedMaterial(), 24);
-    stones.castShadow = true;
+    const stoneMaterial = this.clay(0xffffff, 0.86);
+    stoneMaterial.vertexColors = true;
+    const stones = [3, 17].map(seed => {
+      const mesh = this.batch('Weathered river stones', this.riverStone(seed), stoneMaterial, 12);
+      mesh.castShadow = true;
+      mesh.count = 0;
+      return mesh;
+    });
     const rushes = this.batch('Bank reeds and cattails', reeds.geometry(), this.windMaterial(), 12);
-    const palette = [0xa8a498, 0x8f958b, 0x859a74];
+
     const pose = this.dummy;
     const occupied: THREE.Vector3[] = [...footings];
     // Distribute each bank along the creek, with reeds concentrated near bends.
@@ -523,20 +926,19 @@ export class PastureProps {
         return spot;
       }
     };
-    let stoneCount = 0;
-    for (let i = 0; i < stones.count; i++) {
+    for (let i = 0; i < 24; i++) {
       const footing = i < footings.length;
       const p = footing ? footings[i] : shore(i - footings.length, 20, false);
       if (!p) continue;
-      pose.position.set(p.x, this.field.getGroundHeight(p.x, p.z) + 0.015, p.z);
+      pose.position.set(p.x, this.field.getGroundHeight(p.x, p.z) + (footing ? -0.015 : 0.015), p.z);
       pose.rotation.set(0.09 * this.rng(), TAU * this.rng(), 0.13 * this.rng());
-      const size = footing ? 0.18 : 0.11 + this.rng() * 0.14;
-      pose.scale.set(size * 1.14, size * (footing ? 1.05 : 0.74), size * 0.84);
+      const size = footing ? 0.125 : 0.11 + this.rng() * 0.14;
+      pose.scale.set(size * 1.14, size * (footing ? 0.42 : 0.74), size * 0.88);
       pose.updateMatrix();
-      stones.setMatrixAt(stoneCount, pose.matrix);
-      stones.setColorAt(stoneCount++, this.tint.setHex(palette[i % 3]));
+      const mesh = stones[i % stones.length];
+      mesh.setMatrixAt(mesh.count++, pose.matrix);
     }
-    stones.count = stoneCount;
+
     let reedCount = 0;
     for (let i = 0; i < rushes.count; i++) {
       const p = shore(i, rushes.count, true);
@@ -792,92 +1194,113 @@ export class PastureProps {
 
   // ------------------------------------------------------------------- wheat
 
-  private wheatEar(): THREE.BufferGeometry {
-    const ear = new Carving();
-    ear.stem([V(0, -0.23, 0), V(0, 0.64, 0), V(0.06, 1.12, 0)],
-      [0.13, 0.14, 0.018], 5, 0xfff0c2);
-    for (let j = 0; j < 6; j++) {
-      const a = j * 2.4, y = j * 0.12 - 0.24;
-      const grain = (r: number, h: number) => V(Math.cos(a) * r, y + h, Math.sin(a) * r);
-      ear.stem([grain(0, 0), grain(0.22, 0.22), grain(0.32, 0.36), grain(0.48, 0.59)],
-        [0.09, 0.21, 0.17, 0.014], 5, j % 2 ? 0xffedba : 0xfff6da);
+  private wheatPlant(): THREE.BufferGeometry {
+    const plant = new Carving(true);
+    plant.stem([
+      V(0, 0, 0), V(0, 0.22, 0), V(0.002, 0.23, 0), V(0.012, 0.46, 0),
+      V(0.032, 0.59, 0), V(0.066, 0.68, 0), V(0.116, 0.723, 0), V(0.16, 0.72, 0),
+    ], [0.008, 0.007, 0.008, 0.006, 0.0055, 0.005, 0.0045, 0.0045], 6, 0xd9b352);
+
+    // Folded ribbon leaves have a raised midrib and taper back to a point.
+    for (let j = 0; j < 3; j++) {
+      const angle = j * 2.4 + 0.8;
+      const rings = [];
+      for (let k = 0; k <= 5; k++) {
+        const t = k / 5;
+        const reach = (0.24 - j * 0.025) * t;
+        const width = 0.001 + 0.016 * Math.sin(Math.PI * t) * (1.3 - t);
+        const x = j * 0.004 + Math.cos(angle) * reach, z = Math.sin(angle) * reach;
+        const y = 0.15 + j * 0.105 + 0.27 * t - 0.29 * t * t;
+        rings.push([V(x, y + width * 0.34, z),
+          V(x - Math.sin(angle) * width, y, z + Math.cos(angle) * width),
+          V(x, y - 0.001, z), V(x + Math.sin(angle) * width, y, z - Math.cos(angle) * width)]);
+      }
+      plant.loft(rings, 0xd9b352);
     }
-    return this.keep(ear.geometry());
+
+    const spike = (t: number) => V(0.16 + 0.135 * t, 0.72 - 0.043 * t - 0.11 * t * t, 0.012 * t);
+    plant.stem([spike(0), spike(0.5), spike(1)], [0.005, 0.0045, 0.003], 4, 0xecc55b);
+    for (let j = 0; j < 12; j++) {
+      const t = j / 12, angle = j * 2.4;
+      const base = spike(t);
+      const belly = spike(t + 0.065).add(V(0.012, 0.017 * Math.cos(angle), 0.021 * Math.sin(angle)));
+      const tip = belly.clone().add(V(0.023, -0.019, 0.009 * Math.sin(angle)));
+      plant.stem([base, belly, tip], [0.004, 0.016 * (1 - 0.28 * t), 0.002], 5,
+        j % 3 ? 0xecc55b : 0xf8df8b);
+      if (j % 2 === 0) {
+        plant.stem([tip, tip.clone().add(V(0.052, -0.044 - t * 0.022, 0.024 * Math.sin(angle)))],
+          [0.0018, 0.0003], 3, 0xf8df8b);
+      }
+    }
+    const geometry = plant.geometry();
+    const positions = geometry.getAttribute('position'), colors = geometry.getAttribute('color');
+    const green = new THREE.Color(0x9bb058);
+    for (let i = 0; i < positions.count; i++) {
+      const mix = 1 - THREE.MathUtils.smoothstep(positions.getY(i), 0, 0.54);
+      this.tint.fromBufferAttribute(colors, i).lerp(green, mix);
+      colors.setXYZ(i, this.tint.r, this.tint.g, this.tint.b);
+    }
+    return geometry;
   }
 
-  private buildWheat(stalkGeometry: THREE.BufferGeometry, headGeometry: THREE.BufferGeometry): void {
-    const spots: WheatState[] = [];
-    let attempts = 0;
-    while (spots.length < 300 && attempts < 30000) {
-      attempts++;
-      const x = 1.8 + this.rng() * 5.2;
-      const z = 0.4 + this.rng() * 5.0;
-      if (this.field.getWheatMask(x, z) <= 0.25) continue;
-      if (!this.clearGround(x, z, 0.15)) continue;
-      spots.push({
-        x,
-        y: this.groundY(x, z),
-        z,
-        scale: 0.8 + this.rng() * 0.5,
-        yaw: this.rng() * TAU,
-      });
-    }
-    this.wheat = spots;
-    if (spots.length === 0) return;
-
-    const stalkMaterial = this.clay(0xffffff, 0.92);
-    const headMaterial = this.carvedMaterial();
-    const stalkMesh = new THREE.InstancedMesh(stalkGeometry, stalkMaterial, spots.length);
-    const headMesh = new THREE.InstancedMesh(headGeometry, headMaterial, spots.length);
-    stalkMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    headMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-
-    const palette = [0xe8be54, 0xf2ce6b, 0xd9a944];
-    for (let i = 0; i < spots.length; i++) {
-      this.tint.setHex(palette[Math.floor(this.rng() * palette.length)]);
-      stalkMesh.setColorAt(i, this.tint);
-      this.tint.setHex(palette[Math.floor(this.rng() * palette.length)]);
-      headMesh.setColorAt(i, this.tint);
-    }
-    if (stalkMesh.instanceColor) stalkMesh.instanceColor.needsUpdate = true;
-    if (headMesh.instanceColor) headMesh.instanceColor.needsUpdate = true;
-
-    this.wheatStalkMesh = stalkMesh;
-    this.wheatHeadMesh = headMesh;
-    this.instanced.push(stalkMesh, headMesh);
-    this.group.add(stalkMesh, headMesh);
-    this.updateWheat(0);
+  private wheatMaterial(): THREE.MeshStandardMaterial {
+    const material = this.clay(0xffffff, 0.84);
+    material.vertexColors = true;
+    material.onBeforeCompile = shader => {
+      Object.assign(shader.uniforms, this.grassUniforms);
+      shader.vertexShader = `
+        uniform float uTime;
+        uniform vec4 uSheepPositions[12];
+        uniform int uSheepCount;
+        varying float vGold;
+      ` + shader.vertexShader;
+      shader.vertexShader = shader.vertexShader.replace('#include <beginnormal_vertex>', `
+        #include <beginnormal_vertex>
+        ${FIELD_WIND}
+        float flex = smoothstep(0.05, 0.75, position.y);
+        float head = smoothstep(0.13, 0.24, position.x) * smoothstep(0.52, 0.57, position.y);
+        // The hanging spike moves with its attachment even below the stem tip.
+        flex = mix(flex, 1.0, head);
+        vec2 lean = bend * 0.38;
+        vec2 drift = lean * flex + windDir * head * sin(front * 3.1 + uTime * 4.2) * 0.009;
+        vec3 shift = vec3(drift.x, -0.12 * drop * flex, drift.y);
+        vGold = flex;
+      `).replace('#include <defaultnormal_vertex>', `
+        #include <defaultnormal_vertex>
+        vec3 slope = mat3(viewMatrix) * vec3(lean.x, 0., lean.y);
+        transformedNormal -= viewMatrix[1].xyz * dot(transformedNormal, slope) * (1.0 - head);
+      `).replace('#include <begin_vertex>', `
+        #include <begin_vertex>
+        transformed += transpose(mat3(placement)) * shift / dot(placement[0].xyz, placement[0].xyz);
+      `);
+      shader.fragmentShader = 'varying float vGold;\n' + shader.fragmentShader;
+      shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', `
+        #if NUM_DIR_LIGHTS > 0
+          float through = smoothstep(0.05, 0.95, dot(-normalize(vViewPosition), directionalLights[0].direction));
+          outgoingLight += vec3(0.35, 0.21, 0.045) * directionalLights[0].color * through * vGold * 0.25;
+        #endif
+        #include <opaque_fragment>
+      `);
+    };
+    return material;
   }
 
-  private updateWheat(elapsed: number): void {
-    const stalkMesh = this.wheatStalkMesh;
-    const headMesh = this.wheatHeadMesh;
-    if (!stalkMesh || !headMesh) return;
-
-    const dummy = this.dummy;
-    for (let i = 0; i < this.wheat.length; i++) {
-      const w = this.wheat[i];
-      const wave = Math.sin(elapsed * 1.6 + w.x * 0.7 + w.z * 0.5);
-      const tiltZ = wave * 0.13;
-      const tiltX = wave * 0.08;
-      const height = 0.55 * w.scale;
-
-      dummy.rotation.set(tiltX, w.yaw, tiltZ);
-      dummy.position.set(w.x, w.y, w.z);
-      dummy.scale.set(0.045 * w.scale, height, 0.045 * w.scale);
-      dummy.updateMatrix();
-      stalkMesh.setMatrixAt(i, dummy.matrix);
-
-      dummy.position.set(0, height, 0).applyQuaternion(dummy.quaternion);
-      dummy.position.x += w.x;
-      dummy.position.y += w.y;
-      dummy.position.z += w.z;
-      dummy.scale.set(0.1 * w.scale, 0.18 * w.scale, 0.1 * w.scale);
-      dummy.updateMatrix();
-      headMesh.setMatrixAt(i, dummy.matrix);
+  private buildWheat(): void {
+    const mesh = this.batch('Ripening wheat', this.wheatPlant(), this.wheatMaterial(), 500);
+    // GTAO's solid override has no wind deformation. Exclude these fine moving stems.
+    mesh.userData.skipAO = true;
+    mesh.frustumCulled = false;
+    let count = 0;
+    for (let attempt = 0; count < 500 && attempt < 30000; attempt++) {
+      const x = 1.8 + this.rng() * 5.2, z = 0.4 + this.rng() * 5;
+      if (this.field.getWheatMask(x, z) <= 0.25 || !this.clearGround(x, z, 0.15)) continue;
+      this.dummy.position.set(x, this.groundY(x, z), z);
+      this.dummy.rotation.set(0, this.rng() * TAU, 0);
+      this.dummy.scale.setScalar(0.78 + this.rng() * 0.43);
+      this.dummy.updateMatrix();
+      mesh.setMatrixAt(count++, this.dummy.matrix);
     }
-    stalkMesh.instanceMatrix.needsUpdate = true;
-    headMesh.instanceMatrix.needsUpdate = true;
+    mesh.count = count;
   }
 
   // ------------------------------------------------------------------ daisies
@@ -943,66 +1366,156 @@ export class PastureProps {
   // ------------------------------------------------------------- falling petals
 
   private buildPetals(): void {
-    const geometry = this.keep(new THREE.CircleGeometry(1, 6));
-    const material = this.clay(0xffd7e4, 0.9);
+    // Eight outline vertices around a raised midrib. The shorter vertex between
+    // the two rounded lobes cuts the characteristic notch into the distal edge.
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute([
+      0, 0.13, 0, 0, 0, -1, -0.46, 0.03, -0.45, -0.64, 0.10, 0.38,
+      -0.32, 0.17, 0.84, -0.04, 0.06, 0.63, 0.29, 0.13, 0.88,
+      0.63, 0.075, 0.43, 0.47, 0.025, -0.32,
+    ], 3));
+    const colors = [];
+    for (const color of [0xffe5ec, 0xf4b9ca, 0xffd3df, 0xffe5ec, 0xfff3f2,
+      0xffe4e9, 0xfff4f2, 0xffe7ed, 0xffd7e2]) {
+      this.tint.setHex(color);
+      colors.push(this.tint.r, this.tint.g, this.tint.b);
+    }
+    geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    const indices = [];
+    for (let i = 1; i <= 8; i++) indices.push(0, i, i % 8 + 1);
+    geometry.setIndex(indices);
+    geometry.computeVertexNormals();
+    const material = this.carvedMaterial();
     material.side = THREE.DoubleSide;
-    const count = 46;
-    const mesh = new THREE.InstancedMesh(geometry, material, count);
+    const mesh = this.batch('Falling cherry petals', geometry, material, 72);
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.userData.skipAO = true;
+    mesh.frustumCulled = false;
 
     const fallback: Canopy = { x: 0, y: 4, z: 0, r: 1 };
-    this.petals = [];
-    for (let i = 0; i < count; i++) {
-      const canopy = this.canopies.length
-        ? this.canopies[i % this.canopies.length]
-        : fallback;
-      const angle = this.rng() * TAU;
-      const radius = canopy.r * Math.sqrt(this.rng());
-      const ox = canopy.x + Math.cos(angle) * radius;
-      const oz = canopy.z + Math.sin(angle) * radius;
-      const oy = canopy.y + (this.rng() - 0.3) * 0.3;
-      this.petals.push({
-        x: ox,
-        y: oy,
-        z: oz,
-        originX: ox,
-        originY: oy,
-        originZ: oz,
-        groundY: this.field.getGroundHeight(ox, oz) + 0.04,
-        speed: 0.22 + this.rng() * 0.28,
-        phase: this.rng() * TAU,
-        spin: 0.7 + this.rng() * 1.4,
-        size: 0.045 + this.rng() * 0.035,
-        tumble: this.rng() * TAU,
-      });
+    for (let i = 0; i < mesh.count; i++) {
+      const petal: PetalState = {
+        state: 'falling', canopy: this.canopies[i % this.canopies.length] ?? fallback,
+        x: 0, y: 0, z: 0, localX: 0, localY: 0, localZ: 0, sheepIndex: -1, remaining: 0,
+        speed: 0.22 + this.rng() * 0.22, phase: this.rng() * TAU, spin: 0.7 + this.rng(),
+        size: 0.036 + this.rng() * 0.025, tumble: this.rng() * TAU,
+      };
+      this.respawnPetal(petal);
+      petal.y = THREE.MathUtils.lerp(petal.y, this.field.getGroundHeight(petal.x, petal.z) + 0.1, this.rng());
+      this.petals.push(petal);
+    }
+    this.petalMesh = mesh;
+    this.updatePetals(0, 0);
+  }
+
+  private respawnPetal(p: PetalState): void {
+    const angle = this.rng() * TAU, radius = p.canopy.r * Math.sqrt(this.rng());
+    p.x = p.canopy.x + Math.cos(angle) * radius;
+    p.z = p.canopy.z + Math.sin(angle) * radius;
+    p.y = p.canopy.y + (this.rng() - 0.25) * 0.32;
+    p.state = 'falling';
+    p.sheepIndex = -1;
+    p.remaining = 0;
+  }
+
+  private fallPetal(p: PetalState, dt: number, elapsed: number): void {
+    const orbit = elapsed * 0.86 + p.phase;
+    p.tumble += dt * p.spin;
+    p.x += dt * (0.14 + 0.24 * Math.cos(orbit));
+    p.z += dt * (0.045 + 0.19 * Math.sin(orbit));
+    // Slide off the fleece before resuming the normal descending spiral.
+    if (p.sheepIndex >= 0 && p.remaining > 0) {
+      const impulse = p.remaining / 0.65;
+      p.x += Math.cos(p.phase) * impulse * dt * 1.1;
+      p.z += Math.sin(p.phase) * impulse * dt * 1.1;
+      p.y += impulse * dt * 0.56;
+      p.remaining -= dt;
+    }
+    p.y -= dt * p.speed;
+
+    const slots = this.grassUniforms.uSheepPositions.value;
+    for (let i = 0; i < this.grassUniforms.uSheepCount.value; i++) {
+      const s = slots[i];
+      if (p.sheepIndex === i || s.w <= 0.5 || this.sheepShake[i]) continue;
+      const dx = p.x - s.x, dz = p.z - s.z, dy = p.y - this.sheepCenterY[i];
+      if (dx * dx + dz * dz >= 0.34 ** 2 || dy < 0.10 || dy > 0.44) continue;
+      const cos = Math.cos(this.sheepYaw[i]), sin = Math.sin(this.sheepYaw[i]);
+      const lx = cos * dx - sin * dz, lz = sin * dx + cos * dz;
+      const back = 1 - (lx / 0.235) ** 2 - ((lz + 0.04) / 0.31) ** 2;
+      const head = 1 - (lx / 0.14) ** 2 - ((lz - 0.22) / 0.14) ** 2;
+      const surface = Math.max(back > 0 ? 0.14 + 0.23 * Math.sqrt(back) : 0,
+        head > 0 ? 0.23 + 0.19 * Math.sqrt(head) : 0);
+      if (dy > surface) continue;
+      p.state = 'sheep';
+      p.sheepIndex = i;
+      p.localX = lx;
+      p.localY = surface;
+      p.localZ = lz;
+      p.y = this.sheepCenterY[i] + surface;
+      p.remaining = 4.5 + this.rng() * 3.5;
+      return;
     }
 
-    this.petalMesh = mesh;
-    this.instanced.push(mesh);
-    this.group.add(mesh);
-    this.updatePetals(0, 0);
+    const field = this.field;
+    const water = field.getStreamDistance(p.x, p.z) < field.streamHalfWidth * 0.95;
+    const surface = water ? field.waterLevel + 0.015 : field.getGroundHeight(p.x, p.z) + 0.025;
+    if (p.y > surface) return;
+    p.y = surface;
+    p.state = water ? 'water' : 'ground';
+    p.remaining = 3.5 + this.rng() * (water ? 2 : 2.5);
+    if (water) {
+      p.localX = p.x - field.getStreamCenterX(p.z);
+    } else {
+      // Sample the slope once on landing. localX/Z hold pitch and roll at rest.
+      p.localX = -Math.atan2(field.getGroundHeight(p.x, p.z + 0.05) + 0.025 - surface, 0.05);
+      p.localZ = Math.atan2(field.getGroundHeight(p.x + 0.05, p.z) + 0.025 - surface, 0.05);
+    }
   }
 
   private updatePetals(dt: number, elapsed: number): void {
     const mesh = this.petalMesh;
     if (!mesh) return;
-    const dummy = this.dummy;
+    const pose = this.dummy;
     for (let i = 0; i < this.petals.length; i++) {
-      const petal = this.petals[i];
-      petal.y -= petal.speed * dt;
-      petal.tumble += dt * petal.spin;
-      petal.x = petal.originX + Math.sin(elapsed * 0.8 + petal.phase) * 0.32;
-      petal.z = petal.originZ + Math.cos(elapsed * 0.62 + petal.phase * 1.3) * 0.24;
-      if (petal.y < petal.groundY) {
-        petal.y = petal.originY;
-        petal.x = petal.originX;
-        petal.z = petal.originZ;
+      const p = this.petals[i];
+      let size = p.size;
+      if (p.state === 'falling') this.fallPetal(p, dt, elapsed);
+      if (p.state === 'sheep') {
+        const index = p.sheepIndex;
+        if (index < this.grassUniforms.uSheepCount.value) {
+          const sheep = this.grassUniforms.uSheepPositions.value[index];
+          const yaw = this.sheepYaw[index], cos = Math.cos(yaw), sin = Math.sin(yaw);
+          p.x = sheep.x + cos * p.localX + sin * p.localZ;
+          p.y = this.sheepCenterY[index] + p.localY;
+          p.z = sheep.z - sin * p.localX + cos * p.localZ;
+          pose.rotation.set(0.08, p.phase + yaw, 0.04);
+        }
+        p.remaining -= dt;
+        if (index >= this.grassUniforms.uSheepCount.value || this.sheepShake[index] || p.remaining <= 0) {
+          // Keep the former host index until respawn so the wool cannot catch it again.
+          p.state = 'falling';
+          p.remaining = 0.65;
+          p.tumble = 0;
+        }
       }
-      dummy.position.set(petal.x, petal.y, petal.z);
-      dummy.rotation.set(petal.tumble, petal.tumble * 0.6, petal.tumble * 1.4);
-      dummy.scale.set(petal.size, petal.size * 1.35, 1);
-      dummy.updateMatrix();
-      mesh.setMatrixAt(i, dummy.matrix);
+      if (p.state === 'water' || p.state === 'ground') {
+        if (p.state === 'water') {
+          p.z += dt * (0.11 + p.speed * 0.24);
+          p.x = this.field.getStreamCenterX(p.z) + p.localX;
+          pose.rotation.set(0, p.phase + elapsed * 0.12, 0);
+        } else {
+          pose.rotation.set(p.localX + 0.028 * Math.sin(p.phase), 0, p.localZ);
+          pose.rotateY(p.phase);
+        }
+        p.remaining -= dt;
+        size *= THREE.MathUtils.smoothstep(p.remaining, 0, 0.85);
+        if (p.remaining <= 0) this.respawnPetal(p);
+      }
+      if (p.state === 'falling') pose.rotation.set(p.tumble, p.tumble * 0.62, p.tumble * 1.1);
+      pose.position.set(p.x, p.y, p.z);
+      pose.scale.setScalar(size);
+      pose.updateMatrix();
+      mesh.setMatrixAt(i, pose.matrix);
     }
     mesh.instanceMatrix.needsUpdate = true;
   }

@@ -228,6 +228,7 @@ function fleeceShells(cores: THREE.Mesh[], color: THREE.Color, furLength: { valu
   material.customProgramCacheKey = () => 'sheep-shell-fur';
   const mesh = new THREE.Mesh(geometry, material);
   mesh.name = 'fleeceShells';
+  mesh.userData.skipAO = true;
   mesh.receiveShadow = true;
   geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0.36, 0), 0.75);
   mesh.onBeforeRender = () => {

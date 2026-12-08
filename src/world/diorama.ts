@@ -423,18 +423,31 @@ function createWaterMaterial(time: THREE.IUniform<number>): THREE.ShaderMaterial
       uDeepBlue: { value: new THREE.Color(0x3b86c8) },
       uShallowBlue: { value: new THREE.Color(0x6abae8) },
       uFoam: { value: new THREE.Color(0xf5f5e2) },
+      uSkyColor: { value: new THREE.Color(0xd8e8f6) },
     },
     vertexShader: /* glsl */ `
       ${FIELD_VERTEX_INPUT}
+      varying vec3 vWaterWorldPos;
       void main() {
         ${FIELD_VERTEX_ASSIGN}
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        vec4 worldPos = modelMatrix * vec4(position, 1.0);
+        vWaterWorldPos = worldPos.xyz;
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
       }
     `,
     fragmentShader: /* glsl */ `
       ${FIELD_FRAGMENT}
       uniform float uTime;
-      uniform vec3 uDeepBlue, uShallowBlue, uFoam;
+      uniform vec3 uDeepBlue, uShallowBlue, uFoam, uSkyColor;
+      varying vec3 vWaterWorldPos;
+
+      // Small travelling ripples in world XZ; their slope drives both the normal and the glints.
+      float waterWave(vec2 xz) {
+        float flow = xz.y - uTime * 0.43;
+        float w = sin(9.6 * flow + 2.7 * sin(xz.x * 1.7 + uTime * 0.31));
+        w += 0.5 * sin(15.2 * flow - 3.1 * xz.x + uTime * 0.62);
+        return w * 0.5;
+      }
 
       void main() {
         vec2 p = vDioramaXZ;
@@ -445,20 +458,46 @@ function createWaterMaterial(time: THREE.IUniform<number>): THREE.ShaderMaterial
         vec2 along = vec2(side, flow);
         float curls = dioramaNoise(along * vec2(2.5, 1.7));
         float ripple = sin(10.8 * flow + 2.8 * side + 4.0 * curls);
-        float shallows = smoothstep(0.29, 0.96, channel);
+        float shallows = smoothstep(0.26, 0.98, channel);
+
+        // Fresnel: perturb a flat surface normal with the ripple slope. Grazing views
+        // reflect the sky strongly; top-down views stay transparent and reveal the bed.
+        float eps = 0.045;
+        float h0 = waterWave(p);
+        float hx = waterWave(p + vec2(eps, 0.0));
+        float hz = waterWave(p + vec2(0.0, eps));
+        vec2 slope = vec2(hx - h0, hz - h0) / eps;
+        vec3 N = normalize(vec3(-slope.x * 0.012, 1.0, -slope.y * 0.012));
+        vec3 V = normalize(cameraPosition - vWaterWorldPos);
+        float ndv = clamp(dot(N, V), 0.0, 1.0);
+        // Artistic remap of Schlick (exponent 2.2 + floor) keeps a readable sheen at 40°.
+        float fresnel = 0.08 + 0.92 * pow(1.0 - ndv, 2.2);
+
         vec3 water = mix(uDeepBlue, uShallowBlue, shallows);
-        water *= 0.94 + 0.08 * curls + 0.04 * ripple;
+        water *= 0.93 + 0.09 * curls + 0.04 * ripple;
+
+        float skyBand = 0.72 + 0.28 * smoothstep(-0.1, 0.85, reflect(-V, N).y);
+        water = mix(water, uSkyColor * skyBand, fresnel * 0.85);
+
+        // Broken sunlight flecks riding the steep wave crests.
+        float crest = smoothstep(2.6, 6.4, length(slope));
+        float flecks = smoothstep(0.62, 0.94,
+          dioramaNoise(along * vec2(8.0, 15.0) + vec2(uTime * 0.35, 0.0)));
+        float sparkle = crest * flecks * (0.35 + 0.65 * fresnel);
+        water += vec3(1.0, 0.95, 0.80) * sparkle * 0.85;
 
         float foamCenter = 0.9 + 0.035 * sin(4.2 * flow + 2.0 * side);
         float foam = (1.0 - smoothstep(0.008, 0.07, abs(channel - foamCenter)))
           * smoothstep(0.22, 0.76, curls);
         float glints = smoothstep(0.65, 0.89, dioramaDetail(along * vec2(5.3, 11.0) + 7.0))
           * smoothstep(0.4, 0.98, ripple);
-        water = mix(water, uFoam, 0.46 * foam + 0.37 * glints);
+        water = mix(water, uFoam, 0.42 * foam + 0.28 * glints * (1.0 - 0.5 * fresnel));
 
+        // Shallow banks fade toward transparency while grazing reflections lift opacity.
         float ford = 1.0 - smoothstep(0.12, 0.44, abs(vDioramaShape.w));
-        float opacity = (0.91 - 0.11 * shallows - 0.23 * ford + 0.09 * foam)
+        float opacity = (0.82 - 0.20 * shallows - 0.23 * ford + 0.08 * foam)
           * (1.0 - smoothstep(0.94, 1.0, channel)) * smoothstep(0.38, 0.95, island);
+        opacity = mix(opacity, min(0.98, opacity + 0.3), fresnel * 0.62);
         if (opacity < 0.005) discard;
         gl_FragColor = vec4(water, opacity);
         #include <colorspace_fragment>
