@@ -643,8 +643,9 @@ export class SheepMesh {
     this.rightEarPivot.rotation.z = -0.98 - flutter - 0.13 * pose.headRoll;
     this.tailPivot.rotation.y = Math.sin(t * 9 + this.phase) * (0.16 * speed + 0.42 * pose.tailWag);
     const tremble = clamp(pose.woolTremble ?? 0, 0, 1);
-    this.woolGroup.rotation.z = 0.023 * tremble * Math.sin(t * 39 + this.phase);
-    this.woolGroup.position.y = 0.335 + 0.003 * tremble * Math.sin(t * 33 + this.phase);
+    this.woolGroup.rotation.z = 0.068 * tremble * Math.sin(t * 28 + this.phase);
+    this.woolGroup.rotation.x = 0.036 * tremble * Math.cos(t * 23 + this.phase);
+    this.woolGroup.position.y = 0.335 + 0.011 * tremble * Math.sin(t * 26 + this.phase);
 
     const fade = 1 / (1 + 1.7 * lift);
     this.groundShadow.material.uniforms.opacity.value = 0.24 * fade;
@@ -666,7 +667,7 @@ export class SheepMesh {
       eye.smile.visible = closure > 0.015;
       eye.smile.scale.set(closure, this.happy + 0.30 * this.sleepy, closure);
       eye.cheek.visible = this.happy > 0.015;
-      (eye.cheek.material as THREE.MeshStandardMaterial).opacity = 0.46 * this.happy;
+      (eye.cheek.material as THREE.MeshStandardMaterial).opacity = 0.62 * this.happy;
     }
   }
 

@@ -7,6 +7,10 @@ import { PastureCamera } from './core/camera';
 import { PastureDiorama } from './world/diorama';
 import { PastureProps } from './world/props';
 import { SheepFlock } from './entities/sheepAI';
+import { WoolBallSystem } from './entities/woolBall';
+import { PasturePointerController } from './interaction/pointer';
+import { SheepToolbar } from './ui/sheepToolbar';
+import { TransientWoolHud } from './ui/transientHud';
 
 interface SheepDebug {
   setPowerSave(enabled: boolean): void;
@@ -14,6 +18,8 @@ interface SheepDebug {
   isPaused(): boolean;
   resetView(): void;
   setAllWoolGrowth(growth: number): void;
+  getWoolCount(): number;
+  spawnWoolBurst(): void;
 }
 
 declare global {
@@ -28,6 +34,7 @@ if (!app) {
 }
 
 const engine = new Engine({ container: app });
+let pointerController: PasturePointerController | null = null;
 const pastureCamera = new PastureCamera({
   domElement: engine.domElement,
   aspect: Math.max(1, app.clientWidth) / Math.max(1, app.clientHeight),
@@ -35,6 +42,7 @@ const pastureCamera = new PastureCamera({
   minDistance: 4.5,
   maxDistance: 28,
   panBounds: { minX: -7, maxX: 7, minZ: -5.5, maxZ: 5.5 },
+  canStartOrbit: (event) => pointerController?.canStartOrbit(event) ?? true,
 });
 
 // 柔和绘本风暖光照
@@ -68,12 +76,49 @@ engine.scene.add(props.group);
 const flock = new SheepFlock(diorama.field, 7);
 engine.scene.add(flock.group);
 
+const woolHud = new TransientWoolHud(app);
+const woolBalls = new WoolBallSystem({
+  field: diorama.field,
+  getTargetViewportPoint: () => woolHud.getTargetViewportPoint(),
+  onArrive: (amount) => woolHud.onWoolArrived(amount),
+});
+engine.scene.add(woolBalls.group);
+
+flock.setNaturalDropHandler((agent, origin) => {
+  woolBalls.spawnNaturalDrop(origin, agent.woolColor);
+});
+
+const sheepToolbar = new SheepToolbar({
+  container: app,
+  onPet: (agent) => pointerController?.petAgent(agent),
+  onShear: (agent) => {
+    pointerController?.shearAgent(agent);
+  },
+});
+
+pointerController = new PasturePointerController({
+  domElement: engine.domElement,
+  camera: pastureCamera.camera,
+  field: diorama.field,
+  flock,
+  woolBalls,
+  onSelectAgent: (agent) => sheepToolbar.show(agent),
+});
+
+window.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') sheepToolbar.hide();
+});
+
 engine.onResize((width, height) => pastureCamera.resize(width, height));
 engine.onUpdate((dt, elapsed) => {
   pastureCamera.update(dt);
   diorama.update(dt, elapsed);
   props.update(dt, elapsed);
   flock.update(dt, elapsed);
+  pointerController?.update(dt, elapsed);
+  woolBalls.update(dt, elapsed, pastureCamera.camera);
+  woolHud.update(dt);
+  sheepToolbar.update(dt, pastureCamera.camera);
 });
 engine.start(pastureCamera.camera);
 
@@ -84,4 +129,15 @@ window.__sheepDebug = {
   isPaused: () => engine.isPaused(),
   resetView: () => pastureCamera.resetView(),
   setAllWoolGrowth: (growth) => flock.setAllWoolGrowth(growth),
+  getWoolCount: () => woolHud.getCount(),
+  spawnWoolBurst: () => {
+    const first = flock.agents[0];
+    if (!first) return;
+    const origin = new THREE.Vector3(
+      first.x,
+      diorama.field.getGroundHeight(first.x, first.z) + 0.45,
+      first.z,
+    );
+    woolBalls.spawnBurst(origin, 4, first.woolColor);
+  },
 };

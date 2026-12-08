@@ -8,6 +8,7 @@ export type SheepAIState = 'idle' | 'graze' | 'walk' | 'wade' | 'hop';
 export interface SheepAgent {
   readonly id: number;
   readonly mesh: SheepMesh;
+  readonly woolColor: THREE.ColorRepresentation;
   x: number;
   z: number;
   yaw: number;
@@ -69,6 +70,8 @@ interface SheepRuntime {
   liftHeight: number;
   inAirKick: number;
   woolTremble: number;
+  fullWoolTimer: number;
+  nextDropAt: number;
   expression: SheepExpression;
   headPitch: Spring1D;
   headYaw: Spring1D;
@@ -84,6 +87,7 @@ export class SheepFlock {
   private readonly field: DioramaField;
   private readonly random = mulberry32(0x5eed);
   private readonly runtimes: SheepRuntime[] = [];
+  private naturalDropHandler: ((agent: SheepAgent, origin: THREE.Vector3) => void) | null = null;
 
   constructor(field: DioramaField, count = 7) {
     this.field = field;
@@ -95,10 +99,11 @@ export class SheepFlock {
       const point = this.findSpawn(placed, i < 2);
       placed.push(point);
 
+      const woolColor = WOOL_COLORS[Math.floor(this.random() * WOOL_COLORS.length)];
       const appearance: SheepAppearance = {
         seed: Math.floor(this.random() * 0xffffffff),
         scale: 0.93 + this.random() * 0.14,
-        woolColor: WOOL_COLORS[Math.floor(this.random() * WOOL_COLORS.length)],
+        woolColor,
         initialWoolGrowth: 0.35 + this.random() * 0.55,
       };
       const mesh = new SheepMesh(appearance);
@@ -109,6 +114,7 @@ export class SheepFlock {
       const agent: SheepAgent = {
         id: i,
         mesh,
+        woolColor,
         x: point.x,
         z: point.z,
         yaw: mesh.root.rotation.y,
@@ -133,6 +139,52 @@ export class SheepFlock {
       agent.woolGrowth = g;
       agent.mesh.setWoolGrowth(g);
     }
+  }
+
+  /** 绑定满毛久未剪时的自然掉毛回调。 */
+  setNaturalDropHandler(
+    handler: ((agent: SheepAgent, origin: THREE.Vector3) => void) | null,
+  ): void {
+    this.naturalDropHandler = handler;
+  }
+
+  /** 交互结束时顺滑归还 AI 控制权，衔接落地 Tactile Snap 回弹或开心余韵。 */
+  releaseExternalControl(
+    agent: SheepAgent,
+    options?: {
+      squashOnLand?: number;
+      expression?: SheepExpression;
+      idleSeconds?: number;
+    },
+  ): void {
+    const rt = this.runtimes.find((item) => item.agent === agent);
+    agent.externalControl = false;
+    if (!rt) return;
+
+    rt.targetX = agent.x;
+    rt.targetZ = agent.z;
+    rt.walkSpeed = 0;
+    rt.liftHeight = 0;
+    rt.inAirKick = 0;
+    rt.woolTremble = 0;
+    rt.earBounce = 0;
+    rt.tailWag = 0.2;
+
+    if (options?.squashOnLand !== undefined) {
+      rt.squashY.snapTo(options.squashOnLand);
+      rt.squashY.setTarget(1);
+    }
+
+    this.enterIdle(rt);
+    rt.stateDuration = options?.idleSeconds ?? 1.4;
+    rt.sleepy = false;
+    rt.expression = options?.expression ?? 'normal';
+
+    const groundY = Math.max(
+      this.field.getGroundHeight(agent.x, agent.z),
+      this.field.waterLevel - 0.14,
+    );
+    agent.mesh.root.position.set(agent.x, groundY, agent.z);
   }
 
   dispose(): void {
@@ -214,6 +266,8 @@ export class SheepFlock {
       liftHeight: 0,
       inAirKick: 0,
       woolTremble: 0,
+      fullWoolTimer: 0,
+      nextDropAt: 22 + this.random() * 18,
       expression: 'normal',
       headPitch: new Spring1D(0, TACTILE_SNAP_PRESETS.gentle),
       headYaw: new Spring1D(0, TACTILE_SNAP_PRESETS.gentle),
@@ -311,21 +365,29 @@ export class SheepFlock {
     const a = rt.agent;
 
     if (a.externalControl) {
-      // 交互接管：只让姿态柔和归位，不改位置、状态与毛量。
-      rt.walkSpeed = approach(rt.walkSpeed, 0, 8, dt);
-      rt.earBounce = approach(rt.earBounce, 0, 8, dt);
-      rt.tailWag = approach(rt.tailWag, 0, 8, dt);
-      rt.liftHeight = 0;
-      rt.inAirKick = 0;
-      rt.woolTremble = 0;
-      rt.expression = 'normal';
-      rt.headPitch.setTarget(0.02);
-      rt.headYaw.setTarget(0);
-      rt.headRoll.setTarget(0);
-      rt.squashY.setTarget(1);
-      this.stepSprings(rt, dt);
-      this.applyPose(rt, dt, elapsed);
+      // 交互接管期间完全交出位置与姿态控制权，由交互控制器驱动。
       return;
+    }
+
+    if (a.woolGrowth >= 0.95) {
+      rt.fullWoolTimer += dt;
+      if (rt.fullWoolTimer >= rt.nextDropAt) {
+        rt.fullWoolTimer = 0;
+        rt.nextDropAt = 24 + this.random() * 20;
+        a.woolGrowth = Math.max(0.84, a.woolGrowth - 0.1);
+        a.mesh.setWoolGrowth(a.woolGrowth);
+        if (this.naturalDropHandler) {
+          const side = this.random() < 0.5 ? 1 : -1;
+          const origin = new THREE.Vector3(
+            a.x + Math.cos(a.yaw) * 0.24 * side,
+            a.mesh.root.position.y + 0.36,
+            a.z - Math.sin(a.yaw) * 0.24 * side,
+          );
+          this.naturalDropHandler(a, origin);
+        }
+      }
+    } else {
+      rt.fullWoolTimer = 0;
     }
 
     rt.stateTime += dt;
