@@ -342,12 +342,12 @@ const FIELD_FRAGMENT = /* glsl */ `
 function createTerrainMaterial(paperColor: THREE.IUniform<THREE.Color>): THREE.MeshStandardMaterial {
   const material = new THREE.MeshStandardMaterial({ roughness: 0.92, metalness: 0 });
   const palette = {
-    uGrassShade: { value: new THREE.Color(0x84ae69) },
-    uGrassLight: { value: new THREE.Color(0xb9d78b) },
-    uSand: { value: new THREE.Color(0xe2cba2) },
-    uWheat: { value: new THREE.Color(0xdfb65a) },
-    uHedge: { value: new THREE.Color(0x5b8f50) },
-    uBed: { value: new THREE.Color(0xb9a986) },
+    uGrassShade: { value: new THREE.Color(0x4b7736) },
+    uGrassLight: { value: new THREE.Color(0x7aa34a) },
+    uSand: { value: new THREE.Color(0xd4bc90) },
+    uWheat: { value: new THREE.Color(0xc29743) },
+    uHedge: { value: new THREE.Color(0x355c2b) },
+    uBed: { value: new THREE.Color(0x8b7a5c) },
   };
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, palette, { uPaperColor: paperColor });
@@ -413,15 +413,17 @@ function createTerrainMaterial(paperColor: THREE.IUniform<THREE.Color>): THREE.M
   return material;
 }
 
-function createWaterMaterial(time: THREE.IUniform<number>): THREE.ShaderMaterial {
+function createWaterMaterial(time: THREE.IUniform<number>, sunDirection = new THREE.Vector3(0, 1, 0)): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
     toneMapped: false,
     uniforms: {
       uTime: time,
-      uDeepBlue: { value: new THREE.Color(0x3b86c8) },
-      uShallowBlue: { value: new THREE.Color(0x6abae8) },
+      uSunDir: { value: sunDirection },
+      uSunGlint: { value: new THREE.Color(0xffedd1).multiplyScalar(5) },
+      uDeepBlue: { value: new THREE.Color(0x2a6ea6) },
+      uShallowBlue: { value: new THREE.Color(0x52a0ce) },
       uFoam: { value: new THREE.Color(0xf5f5e2) },
       uSkyColor: { value: new THREE.Color(0xd8e8f6) },
     },
@@ -438,7 +440,7 @@ function createWaterMaterial(time: THREE.IUniform<number>): THREE.ShaderMaterial
     fragmentShader: /* glsl */ `
       ${FIELD_FRAGMENT}
       uniform float uTime;
-      uniform vec3 uDeepBlue, uShallowBlue, uFoam, uSkyColor;
+      uniform vec3 uDeepBlue, uShallowBlue, uFoam, uSkyColor, uSunDir, uSunGlint;
       varying vec3 vWaterWorldPos;
 
       // Small travelling ripples in world XZ; their slope drives both the normal and the glints.
@@ -484,7 +486,8 @@ function createWaterMaterial(time: THREE.IUniform<number>): THREE.ShaderMaterial
         float flecks = smoothstep(0.62, 0.94,
           dioramaNoise(along * vec2(8.0, 15.0) + vec2(uTime * 0.35, 0.0)));
         float sparkle = crest * flecks * (0.35 + 0.65 * fresnel);
-        water += vec3(1.0, 0.95, 0.80) * sparkle * 0.85;
+        float sunReflection = pow(max(dot(reflect(-V, N), uSunDir), 0.0), 36.0);
+        water += uSunGlint * crest * flecks * sunReflection + vec3(1.0, 0.95, 0.80) * sparkle * 0.85;
 
         float foamCenter = 0.9 + 0.035 * sin(4.2 * flow + 2.0 * side);
         float foam = (1.0 - smoothstep(0.008, 0.07, abs(channel - foamCenter)))
@@ -515,13 +518,13 @@ export class PastureDiorama {
   private readonly paperColor = { value: new THREE.Color(DEFAULT_PAPER) };
   private readonly time = { value: 0 };
 
-  constructor(options?: { paperColor?: THREE.ColorRepresentation }) {
+  constructor(options?: { paperColor?: THREE.ColorRepresentation; sunDirection?: THREE.Vector3 }) {
     if (options?.paperColor !== undefined) this.setPaperColor(options.paperColor);
     const { geometry, field } = buildTerrain();
     this.field = field;
     this.terrainMesh = new THREE.Mesh(geometry, createTerrainMaterial(this.paperColor));
     this.terrainMesh.receiveShadow = true;
-    this.waterMesh = new THREE.Mesh(buildWater(geometry), createWaterMaterial(this.time));
+    this.waterMesh = new THREE.Mesh(buildWater(geometry), createWaterMaterial(this.time, options?.sunDirection));
     this.group.name = 'Spring Blossom Creek Pasture';
     this.terrainMesh.name = 'Painted terrain';
     this.waterMesh.name = 'Flowing creek';

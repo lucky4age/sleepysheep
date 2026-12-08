@@ -22,11 +22,11 @@ const DEFAULT_MAX_PIXEL_RATIO = 2;
 const POWER_SAVE_MAX_PIXEL_RATIO = 1.5;
 const POWER_SAVE_FPS = 30;
 const MAX_FRAME_DT = 0.1;
-const BLOOM_STRENGTH = 0.26;
-const BLOOM_RADIUS = 0.32;
+const BLOOM_STRENGTH = 0.22;
+const BLOOM_RADIUS = 0.35;
 // 纸色为匹配 #F7F4EC 经 ACES 逆补偿后约为 2.78（线性 HDR）；阈值需高于它，避免整张画布泛光。
-const BLOOM_THRESHOLD = 3.2;
-const AO_BLEND_INTENSITY = 0.58;
+const BLOOM_THRESHOLD = 2.95;
+const AO_BLEND_INTENSITY = 0.60;
 
 function shouldSkipAO(object: THREE.Object3D): boolean {
   if (object.userData.skipAO) return true;
@@ -81,7 +81,7 @@ export class Engine {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.toneMappingExposure = 1.02;
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.setClearColor(backgroundColor, 1);

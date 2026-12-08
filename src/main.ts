@@ -16,6 +16,8 @@ import { TransientWoolHud } from './ui/transientHud';
 // 以下线性 HDR 颜色是目标屏幕色经 ACES 逆补偿后的值，确保纸色背景与
 // 沙盘羽化边缘经过色调映射后仍精确回到 #F7F4EC，不会出现接缝或色偏。
 const PAPER_LINEAR = new THREE.Vector3(2.7781, 2.1842, 1.2473);
+const SUN_POSITION = new THREE.Vector3(-13, 8.5, 6.5);
+const SUN_DIRECTION = SUN_POSITION.clone().normalize();
 const SKY_COOL_LINEAR = new THREE.Vector3(1.4634, 1.7968, 2.2423);
 const SKY_WARM_LINEAR = new THREE.Vector3(1.8756, 1.1884, 0.5486);
 
@@ -30,9 +32,10 @@ function createEnvironment(renderer: THREE.WebGLRenderer): THREE.WebGLRenderTarg
     side: THREE.BackSide,
     depthWrite: false,
     uniforms: {
-      uSky: { value: new THREE.Color(0xdfe9f5) },
-      uHorizon: { value: new THREE.Color(0xf7f4ec) },
-      uGround: { value: new THREE.Color(0x9fb583) },
+      uSky: { value: new THREE.Color(0xb2d4f0) },
+      uHorizon: { value: new THREE.Color(0xeee5d6) },
+      uGround: { value: new THREE.Color(0x4c6838) },
+      uSunDir: { value: SUN_DIRECTION },
       uSun: { value: new THREE.Color(0xffd6a5) },
     },
     vertexShader: /* glsl */ `
@@ -43,13 +46,13 @@ function createEnvironment(renderer: THREE.WebGLRenderer): THREE.WebGLRenderTarg
       }
     `,
     fragmentShader: /* glsl */ `
-      uniform vec3 uSky, uHorizon, uGround, uSun;
+      uniform vec3 uSky, uHorizon, uGround, uSun, uSunDir;
       varying vec3 vDir;
       void main() {
         vec3 d = normalize(vDir);
         vec3 col = mix(uHorizon, uSky, smoothstep(0.0, 0.75, d.y));
         col = mix(uGround, col, smoothstep(-0.5, 0.06, d.y));
-        float sun = pow(max(dot(d, normalize(vec3(-0.78, 0.36, 0.51))), 0.0), 42.0);
+        float sun = pow(max(dot(d, uSunDir), 0.0), 42.0);
         col += uSun * sun * 2.4;
         gl_FragColor = vec4(col, 1.0);
       }
@@ -73,6 +76,7 @@ function createSkyDome(): THREE.Mesh {
     depthWrite: false,
     depthTest: false,
     uniforms: {
+      uSunDir: { value: SUN_DIRECTION },
       uPaper: { value: PAPER_LINEAR },
       uCool: { value: SKY_COOL_LINEAR },
       uWarm: { value: SKY_WARM_LINEAR },
@@ -85,13 +89,15 @@ function createSkyDome(): THREE.Mesh {
       }
     `,
     fragmentShader: /* glsl */ `
-      uniform vec3 uPaper, uCool, uWarm;
+      uniform vec3 uPaper, uCool, uWarm, uSunDir;
       varying vec3 vDir;
       void main() {
         vec3 d = normalize(vDir);
         vec3 col = uPaper;
         col = mix(col, uCool, smoothstep(0.28, 0.78, d.y) * 0.7);
         col = mix(col, uWarm, smoothstep(0.45, 0.88, -d.y) * 0.4);
+        float halo = pow(max(dot(d, uSunDir), 0.0), 12.0) * smoothstep(0.0, 0.2, d.y);
+        col += vec3(0.18, 0.09, 0.025) * halo;
         gl_FragColor = vec4(col, 1.0);
       }
     `,
@@ -207,20 +213,20 @@ const pastureCamera = new PastureCamera({
 const paperColor = linearColor(PAPER_LINEAR);
 const environmentTarget = createEnvironment(engine.renderer);
 engine.scene.environment = environmentTarget.texture;
-engine.scene.environmentIntensity = 0.65;
+engine.scene.environmentIntensity = 0.36;
 engine.scene.background = paperColor;
-engine.scene.fog = new THREE.FogExp2(paperColor, 0.012);
+engine.scene.fog = new THREE.FogExp2(paperColor, 0.011);
 engine.scene.add(createSkyDome());
 const motesTime = { value: 0 };
 engine.scene.add(createSunMotes(motesTime));
 
 // 拉开主光与暗部反差：淡蓝天光 + 暖绿地面反射，强侧逆光勾勒草尖、树冠与羊毛边缘
-const hemisphere = new THREE.HemisphereLight(0xe6f0fb, 0xa8c28c, 0.48);
+const hemisphere = new THREE.HemisphereLight(0xc8dff5, 0x4c6838, 0.34);
 engine.scene.add(hemisphere);
 
-const sun = new THREE.DirectionalLight(0xffd9ad, 2.8);
+const sun = new THREE.DirectionalLight(0xffe0b2, 3.1);
 // 压低仰角形成侧逆光；仍高于浮云，让浮云也能在草甸上投下柔和阴影
-sun.position.set(-13, 8, 6);
+sun.position.copy(SUN_POSITION);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
 sun.shadow.camera.near = 1;
@@ -230,16 +236,16 @@ sun.shadow.camera.right = 16;
 sun.shadow.camera.top = 14;
 sun.shadow.camera.bottom = -14;
 sun.shadow.camera.updateProjectionMatrix();
-sun.shadow.bias = -0.0005;
-sun.shadow.normalBias = 0.02;
-sun.shadow.radius = 3;
+sun.shadow.bias = -0.0004;
+sun.shadow.normalBias = 0.022;
+sun.shadow.radius = 2.8;
 engine.scene.add(sun);
 engine.scene.add(sun.target);
 
-const diorama = new PastureDiorama({ paperColor });
+const diorama = new PastureDiorama({ paperColor, sunDirection: SUN_DIRECTION });
 engine.scene.add(diorama.group);
 
-const props = new PastureProps(diorama.field);
+const props = new PastureProps(diorama.field, environmentTarget.texture);
 props.setSunDirection(sun.position);
 engine.scene.add(props.group);
 
