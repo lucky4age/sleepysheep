@@ -23,3 +23,5 @@
 | 2026-12-08 | Visual Fix | 主会话 | Gemini 4 Neon | medium | 通过 | 修复 `GTAOPass` 覆写材质导致小羊 6 层短绒壳/花叶卡片/半透明云朵在物体外围产生灰暗半透明薄膜的问题（`src/core/engine.ts`、`src/entities/sheepMesh.ts`），覆写阶段自动跳过 `transparent`/`alphaTest`/`!depthWrite`/`skipAO` 网格并收紧保边去噪 |
 | 2026-12-08 | Visual P3a | Codex | gpt-6.2-astra | medium | 通过 | 物件写实升级（`src/world/props.ts`、`src/main.ts`）：重做 500 株弯茎拱叶饱满弯垂麦穗 + GPU 风浪与小羊拨麦（1 Draw Call）、72 片倒心形微卷樱瓣及落地停留/漂水/落羊背跟着走再抖落物理、2 种平滑青苔鹅卵河石（66k tokens），实机 0 报错 |
 | 2026-12-08 | Visual P3b | CodeBuddy | hy4flash-free | - | 通过 | 阶段 3 微表面纹理与水面升级（`src/world/props.ts`、`src/world/diorama.ts`、`src/main.ts`）：`Carving` 补充放样 UV + 512×512 程序化木纹 `Bump + Roughness` 贴图、溪流水面 Schlick 菲涅尔反射/岸边水深透明渐变/阳光碎斑高光，`tsc` 与 `vite build` 一次通过 |
+| 2026-12-08 | Visual Fix2 | 主会话 | Gemini 4 Neon | medium | 通过 | 修复木桥顶面端面 UV 折扇穿帮（`Carving.loft` 改为最长边对齐的正交平面投影 UV），并将桥头 4 块垫石收小压矮半埋入岸土（`src/world/props.ts`） |
+| 2026-12-08 | Visual P4/5 | Codex | gpt-6.2-astra | medium | 通过 | 对马岛风丝绒草海升级（`src/world/props.ts`）：38,000 个三叶交错弯簇（114,000 叶、1 Draw Call）、地表法线融合消除毛刷感、多尺度高低与丝绸风浪、精准补齐桥东北侧 953 簇草地空斑（47k tokens）；主会话同步放开相机低视角平视至 8° 防钻地并加入 110 颗纯 GPU 阳光光尘微粒（`src/core/camera.ts`、`src/main.ts`），实机 0 报错 |
