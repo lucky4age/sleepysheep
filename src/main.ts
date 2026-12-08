@@ -12,10 +12,103 @@ import { PasturePointerController } from './interaction/pointer';
 import { SheepToolbar } from './ui/sheepToolbar';
 import { TransientWoolHud } from './ui/transientHud';
 
+// 阶段 1 光影升级：后期管线在末尾统一做 ACESFilmic 色调映射，
+// 以下线性 HDR 颜色是目标屏幕色经 ACES 逆补偿后的值，确保纸色背景与
+// 沙盘羽化边缘经过色调映射后仍精确回到 #F7F4EC，不会出现接缝或色偏。
+const PAPER_LINEAR = new THREE.Vector3(2.7781, 2.1842, 1.2473);
+const SKY_COOL_LINEAR = new THREE.Vector3(1.4634, 1.7968, 2.2423);
+const SKY_WARM_LINEAR = new THREE.Vector3(1.8756, 1.1884, 0.5486);
+
+function linearColor(v: THREE.Vector3): THREE.Color {
+  return new THREE.Color().setRGB(v.x, v.y, v.z);
+}
+
+/** 程序化暖天光环境（IBL）：淡蓝天顶 + 米白地平线 + 暖绿地表 + 柔和太阳高光。 */
+function createEnvironment(renderer: THREE.WebGLRenderer): THREE.WebGLRenderTarget {
+  const geometry = new THREE.SphereGeometry(1, 32, 16);
+  const material = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    uniforms: {
+      uSky: { value: new THREE.Color(0xdfe9f5) },
+      uHorizon: { value: new THREE.Color(0xf7f4ec) },
+      uGround: { value: new THREE.Color(0x9fb583) },
+      uSun: { value: new THREE.Color(0xffd6a5) },
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vDir;
+      void main() {
+        vDir = position;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uSky, uHorizon, uGround, uSun;
+      varying vec3 vDir;
+      void main() {
+        vec3 d = normalize(vDir);
+        vec3 col = mix(uHorizon, uSky, smoothstep(0.0, 0.75, d.y));
+        col = mix(uGround, col, smoothstep(-0.5, 0.06, d.y));
+        float sun = pow(max(dot(d, normalize(vec3(-0.78, 0.36, 0.51))), 0.0), 42.0);
+        col += uSun * sun * 2.4;
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+
+  const scene = new THREE.Scene();
+  scene.add(new THREE.Mesh(geometry, material));
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const target = pmrem.fromScene(scene, 0.04);
+  pmrem.dispose();
+  geometry.dispose();
+  material.dispose();
+  return target;
+}
+
+/** 柔和暖天光渐变穹顶：中心锚定纸色，底部微微泛暖，与沙盘羽化边缘无缝衔接。 */
+function createSkyDome(): THREE.Mesh {
+  const material = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    depthTest: false,
+    uniforms: {
+      uPaper: { value: PAPER_LINEAR },
+      uCool: { value: SKY_COOL_LINEAR },
+      uWarm: { value: SKY_WARM_LINEAR },
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vDir;
+      void main() {
+        vDir = position;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform vec3 uPaper, uCool, uWarm;
+      varying vec3 vDir;
+      void main() {
+        vec3 d = normalize(vDir);
+        vec3 col = uPaper;
+        col = mix(col, uCool, smoothstep(0.28, 0.78, d.y) * 0.7);
+        col = mix(col, uWarm, smoothstep(0.45, 0.88, -d.y) * 0.4);
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+  const dome = new THREE.Mesh(new THREE.SphereGeometry(300, 32, 16), material);
+  dome.name = 'Warm sky dome';
+  dome.renderOrder = -1000;
+  dome.frustumCulled = false;
+  return dome;
+}
+
 interface SheepDebug {
   setPowerSave(enabled: boolean): void;
   isPowerSave(): boolean;
   isPaused(): boolean;
+  setPostProcessing(enabled: boolean): void;
+  isPostProcessing(): boolean;
   resetView(): void;
   setAllWoolGrowth(growth: number): void;
   getWoolCount(): number;
@@ -45,36 +138,50 @@ const pastureCamera = new PastureCamera({
   canStartOrbit: (event) => pointerController?.canStartOrbit(event) ?? true,
 });
 
-// 柔和绘本风暖光照
-const hemisphere = new THREE.HemisphereLight(0xfff6e8, 0xa8c28c, 1.25);
+// IBL 环境光：让所有 MeshStandardMaterial 获得暖天光 / 暖绿地的柔和反射与暗部色彩
+const paperColor = linearColor(PAPER_LINEAR);
+const environmentTarget = createEnvironment(engine.renderer);
+engine.scene.environment = environmentTarget.texture;
+engine.scene.environmentIntensity = 0.65;
+engine.scene.background = paperColor;
+engine.scene.fog = new THREE.FogExp2(paperColor, 0.012);
+engine.scene.add(createSkyDome());
+
+// 拉开主光与暗部反差：淡蓝天光 + 暖绿地面反射，强侧逆光勾勒草尖、树冠与羊毛边缘
+const hemisphere = new THREE.HemisphereLight(0xe6f0fb, 0xa8c28c, 0.48);
 engine.scene.add(hemisphere);
 
-const sun = new THREE.DirectionalLight(0xffe7c4, 1.9);
-// 高于浮云，让浮云也能在草甸上投下柔和阴影
-sun.position.set(-7, 14, 9);
+const sun = new THREE.DirectionalLight(0xffd9ad, 2.8);
+// 压低仰角形成侧逆光；仍高于浮云，让浮云也能在草甸上投下柔和阴影
+sun.position.set(-13, 8, 6);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
 sun.shadow.camera.near = 1;
-sun.shadow.camera.far = 40;
-sun.shadow.camera.left = -13;
-sun.shadow.camera.right = 13;
-sun.shadow.camera.top = 11;
-sun.shadow.camera.bottom = -11;
+sun.shadow.camera.far = 50;
+sun.shadow.camera.left = -16;
+sun.shadow.camera.right = 16;
+sun.shadow.camera.top = 14;
+sun.shadow.camera.bottom = -14;
 sun.shadow.camera.updateProjectionMatrix();
 sun.shadow.bias = -0.0005;
 sun.shadow.normalBias = 0.02;
-sun.shadow.radius = 3.5;
+sun.shadow.radius = 3;
 engine.scene.add(sun);
 engine.scene.add(sun.target);
 
-const diorama = new PastureDiorama();
+const diorama = new PastureDiorama({ paperColor });
 engine.scene.add(diorama.group);
 
 const props = new PastureProps(diorama.field);
+props.setSunDirection(sun.position);
 engine.scene.add(props.group);
 
 const flock = new SheepFlock(diorama.field, 7);
 engine.scene.add(flock.group);
+const grassContacts = flock.agents.slice(0, 12).map(() => ({
+  x: 0, y: 0, z: 0, weight: 0, centerY: 0, yaw: 0, shake: false,
+}));
+const sheepWorldPosition = new THREE.Vector3();
 
 const woolHud = new TransientWoolHud(app);
 const woolBalls = new WoolBallSystem({
@@ -113,9 +220,24 @@ engine.onResize((width, height) => pastureCamera.resize(width, height));
 engine.onUpdate((dt, elapsed) => {
   pastureCamera.update(dt);
   diorama.update(dt, elapsed);
-  props.update(dt, elapsed);
   flock.update(dt, elapsed);
   pointerController?.update(dt, elapsed);
+  for (let i = 0; i < grassContacts.length; i++) {
+    const agent = flock.agents[i];
+    agent.mesh.bodyGroup.getWorldPosition(sheepWorldPosition);
+    const { x, y, z } = sheepWorldPosition;
+    const contact = grassContacts[i];
+    contact.x = x;
+    contact.y = y;
+    contact.z = z;
+    // Grass uses the hoof-level origin. Petals measure their contact band from the lower torso.
+    contact.centerY = y + 0.20 * agent.mesh.bodyGroup.matrixWorld.elements[5];
+    contact.yaw = agent.yaw;
+    contact.shake = agent.state === 'hop' || agent.externalControl;
+    contact.weight = THREE.MathUtils.clamp(1 - (y - diorama.field.getGroundHeight(x, z)) / 0.65, 0, 1);
+  }
+  props.setSheepPositions(grassContacts);
+  props.update(dt, elapsed);
   woolBalls.update(dt, elapsed, pastureCamera.camera);
   woolHud.update(dt);
   sheepToolbar.update(dt, pastureCamera.camera);
@@ -124,9 +246,14 @@ engine.start(pastureCamera.camera);
 
 // 开发期控制台调试入口（0 HUD，不创建任何界面 DOM）
 window.__sheepDebug = {
-  setPowerSave: (enabled) => engine.setPowerSave(enabled),
+  setPowerSave: (enabled) => {
+    engine.setPowerSave(enabled);
+    props.setGrassDensityScale(enabled ? 0.55 : 1);
+  },
   isPowerSave: () => engine.isPowerSave(),
   isPaused: () => engine.isPaused(),
+  setPostProcessing: (enabled) => engine.setPostProcessing(enabled),
+  isPostProcessing: () => engine.isPostProcessingEnabled(),
   resetView: () => pastureCamera.resetView(),
   setAllWoolGrowth: (growth) => flock.setAllWoolGrowth(growth),
   getWoolCount: () => woolHud.getCount(),

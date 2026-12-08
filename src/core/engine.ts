@@ -1,10 +1,17 @@
 import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 
 export interface EngineOptions {
   container: HTMLElement;
   backgroundColor?: number;
   powerSave?: boolean;
   maxPixelRatio?: number;
+  /** 是否启用轻量后期管线（接触阴影 + 克制辉光）。默认开启。 */
+  postProcessing?: boolean;
 }
 
 type UpdateCallback = (dt: number, elapsed: number) => void;
@@ -15,6 +22,22 @@ const DEFAULT_MAX_PIXEL_RATIO = 2;
 const POWER_SAVE_MAX_PIXEL_RATIO = 1.5;
 const POWER_SAVE_FPS = 30;
 const MAX_FRAME_DT = 0.1;
+const BLOOM_STRENGTH = 0.26;
+const BLOOM_RADIUS = 0.32;
+// 纸色为匹配 #F7F4EC 经 ACES 逆补偿后约为 2.78（线性 HDR）；阈值需高于它，避免整张画布泛光。
+const BLOOM_THRESHOLD = 3.2;
+const AO_BLEND_INTENSITY = 0.58;
+
+function shouldSkipAO(object: THREE.Object3D): boolean {
+  if (object.userData.skipAO) return true;
+  const mesh = object as THREE.Mesh;
+  if (!mesh.isMesh) return false;
+  const material = mesh.material;
+  if (Array.isArray(material)) {
+    return material.some((m) => m.transparent || m.alphaTest > 0 || !m.depthWrite);
+  }
+  return Boolean(material && (material.transparent || material.alphaTest > 0 || !material.depthWrite));
+}
 
 /**
  * Three.js 渲染引擎：统一渲染循环、切后台自动暂停、30fps 省电模式与像素比上限。
@@ -36,6 +59,12 @@ export class Engine {
   private maxPixelRatio: number;
   private frameInterval = 0;
 
+  private postProcessingEnabled: boolean;
+  private composer: EffectComposer | null = null;
+  private renderPass: RenderPass | null = null;
+  private aoPass: GTAOPass | null = null;
+  private bloomPass: UnrealBloomPass | null = null;
+
   private rafId: number | null = null;
   private lastTime = 0;
   private lastFrameTime = 0;
@@ -45,6 +74,7 @@ export class Engine {
     this.container = options.container;
     this.maxPixelRatio = options.maxPixelRatio ?? DEFAULT_MAX_PIXEL_RATIO;
     this.powerSave = options.powerSave ?? false;
+    this.postProcessingEnabled = options.postProcessing ?? true;
 
     const backgroundColor = options.backgroundColor ?? DEFAULT_BACKGROUND_COLOR;
 
@@ -75,6 +105,7 @@ export class Engine {
       const width = Math.max(1, Math.floor(entry.contentRect.width));
       const height = Math.max(1, Math.floor(entry.contentRect.height));
       this.renderer.setSize(width, height);
+      if (this.composer) this.composer.setSize(width, height);
       for (const cb of this.resizeCallbacks) cb(width, height);
     });
     this.resizeObserver.observe(this.container);
@@ -100,8 +131,102 @@ export class Engine {
 
   start(camera: THREE.Camera): void {
     this.camera = camera;
+    this.ensureComposer(camera);
     this.started = true;
     this.syncLoop();
+  }
+
+  /** 是否启用后期管线（运行时切换立即生效）。 */
+  setPostProcessing(enabled: boolean): void {
+    if (this.postProcessingEnabled === enabled) return;
+    this.postProcessingEnabled = enabled;
+    if (enabled && this.camera) this.ensureComposer(this.camera);
+  }
+
+  isPostProcessingEnabled(): boolean {
+    return this.postProcessingEnabled;
+  }
+
+  private ensureComposer(camera: THREE.Camera): void {
+    if (!this.postProcessingEnabled) return;
+
+    if (this.composer) {
+      if (this.renderPass) this.renderPass.camera = camera;
+      if (this.aoPass) this.aoPass.camera = camera;
+      return;
+    }
+
+    const size = this.renderer.getSize(new THREE.Vector2());
+    const target = new THREE.WebGLRenderTarget(size.x, size.y, {
+      type: THREE.HalfFloatType,
+      samples: 4,
+    });
+    target.texture.name = 'Pasture.composer';
+
+    const composer = new EffectComposer(this.renderer, target);
+    this.composer = composer;
+
+    this.renderPass = new RenderPass(this.scene, camera);
+    composer.addPass(this.renderPass);
+
+    // 接触阴影：让蹄子、桥柱与石头稳稳贴地；省电模式下关闭。
+    this.aoPass = new GTAOPass(this.scene, camera, size.x, size.y);
+    // GTAOPass 使用实心 MeshNormalMaterial 全局覆写场景，会丢失自定义 discard / alphaTest 镂空，
+    // 导致短绒壳、花叶卡片、半透明云朵与天球在物体外围形成“半透明薄膜”假影；覆写阶段临时跳过它们。
+    const origRenderOverride = this.aoPass.renderOverride.bind(this.aoPass);
+    const hiddenForAO: THREE.Object3D[] = [];
+    this.aoPass.renderOverride = (renderer, overrideMaterial, renderTarget, clearColor, clearAlpha) => {
+      hiddenForAO.length = 0;
+      this.scene.traverse((obj) => {
+        if (obj.visible && shouldSkipAO(obj)) {
+          obj.visible = false;
+          hiddenForAO.push(obj);
+        }
+      });
+      try {
+        origRenderOverride(renderer, overrideMaterial, renderTarget, clearColor, clearAlpha);
+      } finally {
+        for (let i = 0; i < hiddenForAO.length; i++) hiddenForAO[i].visible = true;
+        hiddenForAO.length = 0;
+      }
+    };
+    this.aoPass.updateGtaoMaterial({
+      radius: 0.2,
+      distanceExponent: 1.7,
+      thickness: 0.85,
+      distanceFallOff: 1,
+      scale: 1.0,
+      samples: 12,
+      screenSpaceRadius: false,
+    });
+    this.aoPass.updatePdMaterial({
+      lumaPhi: 10,
+      depthPhi: 1.0,
+      normalPhi: 3.5,
+      radius: 3,
+      radiusExponent: 2,
+      rings: 2,
+      samples: 12,
+    });
+    this.aoPass.output = GTAOPass.OUTPUT.Default;
+    this.aoPass.blendIntensity = AO_BLEND_INTENSITY;
+    this.aoPass.enabled = !this.powerSave;
+    composer.addPass(this.aoPass);
+
+    // 克制辉光：只让阳光高光、水面反光与草尖透光柔和溢出。
+    this.bloomPass = new UnrealBloomPass(
+      new THREE.Vector2(size.x, size.y),
+      BLOOM_STRENGTH,
+      BLOOM_RADIUS,
+      BLOOM_THRESHOLD,
+    );
+    composer.addPass(this.bloomPass);
+
+    // ACESFilmicToneMapping 与 sRGB 输出统一在末尾完成，避免中间目标被重复色调映射。
+    composer.addPass(new OutputPass());
+
+    composer.setSize(size.x, size.y);
+    composer.setPixelRatio(this.renderer.getPixelRatio());
   }
 
   stop(): void {
@@ -130,6 +255,8 @@ export class Engine {
     this.powerSave = enabled;
     this.applyFrameInterval();
     this.applyPixelRatio();
+    // AO 需要额外渲染法线/深度与多级全屏 Pass，省电模式下让位给帧率。
+    if (this.aoPass) this.aoPass.enabled = !enabled;
     this.resetTiming();
   }
 
@@ -148,6 +275,11 @@ export class Engine {
     this.resizeObserver.disconnect();
     this.updateCallbacks.clear();
     this.resizeCallbacks.clear();
+    this.composer?.dispose();
+    this.composer = null;
+    this.renderPass = null;
+    this.aoPass = null;
+    this.bloomPass = null;
     this.renderer.dispose();
   }
 
@@ -193,6 +325,7 @@ export class Engine {
       ? Math.min(this.maxPixelRatio, POWER_SAVE_MAX_PIXEL_RATIO)
       : this.maxPixelRatio;
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, cap));
+    if (this.composer) this.composer.setPixelRatio(this.renderer.getPixelRatio());
   }
 
   private readonly handleVisibilityChange = (): void => {
@@ -219,7 +352,13 @@ export class Engine {
     this.elapsed += dt;
 
     for (const cb of this.updateCallbacks) cb(dt, this.elapsed);
-    if (this.camera) this.renderer.render(this.scene, this.camera);
+    if (this.camera) {
+      if (this.composer && this.postProcessingEnabled) {
+        this.composer.render(dt);
+      } else {
+        this.renderer.render(this.scene, this.camera);
+      }
+    }
 
     this.schedule();
   };
