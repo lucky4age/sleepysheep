@@ -110,6 +110,74 @@ function createSkyDome(): THREE.Mesh {
   return dome;
 }
 
+/** 极淡斜射暖阳光晕层：顺太阳方向轻洒在牧场上空，边缘与掠射角自动柔隐、不挡暖米白纸面。 */
+function createSunbeams(timeUniform: { value: number }): THREE.Group {
+  const group = new THREE.Group();
+  group.name = 'Warm sunbeams';
+  const material = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uTime: timeUniform,
+      uColor: { value: new THREE.Color(0xffe7bd) },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      varying float vViewFade;
+      void main() {
+        vUv = uv;
+        vec4 worldPos = modelMatrix * vec4(position, 1.0);
+        vec3 worldNormal = normalize(mat3(modelMatrix) * normal);
+        vec3 viewDir = normalize(cameraPosition - worldPos.xyz);
+        // Grazing angles fade out cleanly so beam cards never show hard edges while orbiting.
+        vViewFade = smoothstep(0.16, 0.72, abs(dot(worldNormal, viewDir)));
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform vec3 uColor;
+      varying vec2 vUv;
+      varying float vViewFade;
+      void main() {
+        float across = 1.0 - abs(vUv.x * 2.0 - 1.0);
+        across = smoothstep(0.0, 1.0, across);
+        across *= across;
+        float vertical = smoothstep(0.0, 0.28, vUv.y) * smoothstep(1.0, 0.35, vUv.y);
+        float streak = 0.72 + 0.28 * sin(vUv.x * 16.0 + uTime * 0.22);
+        float breath = 0.84 + 0.16 * sin(uTime * 0.42 + vUv.x * 3.1);
+        float alpha = across * vertical * streak * breath * vViewFade * 0.052;
+        if (alpha < 0.002) discard;
+        gl_FragColor = vec4(uColor * alpha, alpha);
+      }
+    `,
+  });
+
+  // Align shaft Y-axis with SUN_DIRECTION so rays slant naturally from the sun into the meadow.
+  const shaftQuat = new THREE.Quaternion().setFromUnitVectors(
+    new THREE.Vector3(0, 1, 0),
+    SUN_DIRECTION,
+  );
+  const geometry = new THREE.PlaneGeometry(4.8, 10.5);
+  const placements: Array<[number, number, number, number]> = [
+    [-2.4, 3.3, -1.2, 0.15],
+    [1.6, 3.5, 0.4, 0.95],
+    [-0.4, 3.1, 2.1, -0.65],
+  ];
+  for (const [x, y, z, spin] of placements) {
+    const shaft = new THREE.Mesh(geometry, material);
+    shaft.position.set(x, y, z);
+    shaft.quaternion.copy(shaftQuat);
+    shaft.rotateY(spin);
+    shaft.userData.skipAO = true;
+    shaft.renderOrder = 2;
+    group.add(shaft);
+  }
+  return group;
+}
+
 /** 极淡阳光光尘 / 花粉微粒：纯 GPU 缓慢漂浮，不写深度并自动跳过 GTAO。 */
 function createSunMotes(timeUniform: { value: number }): THREE.Points {
   const count = 110;
@@ -220,6 +288,7 @@ engine.scene.fog = new THREE.FogExp2(paperColor, 0.011);
 engine.scene.add(createSkyDome());
 const motesTime = { value: 0 };
 engine.scene.add(createSunMotes(motesTime));
+engine.scene.add(createSunbeams(motesTime));
 
 // 拉开主光与暗部反差：淡蓝天光 + 暖绿地面反射，强侧逆光勾勒草尖、树冠与羊毛边缘
 const hemisphere = new THREE.HemisphereLight(0xc8dff5, 0x4c6838, 0.34);
@@ -248,6 +317,7 @@ engine.scene.add(diorama.group);
 
 const props = new PastureProps(diorama.field, environmentTarget.texture);
 props.setSunDirection(sun.position);
+props.setWaterSplashHandler((x, z, strength) => diorama.addWaterRipple(x, z, strength));
 engine.scene.add(props.group);
 
 setSheepSunDirection(SUN_DIRECTION);
@@ -256,6 +326,8 @@ engine.scene.add(flock.group);
 const grassContacts = flock.agents.slice(0, 12).map(() => ({
   x: 0, y: 0, z: 0, weight: 0, centerY: 0, yaw: 0, shake: false,
 }));
+const wadeCooldown = new Float32Array(grassContacts.length);
+const lastSheepXZ = grassContacts.map(() => ({ x: 0, z: 0, ready: false }));
 const sheepWorldPosition = new THREE.Vector3();
 
 const woolHud = new TransientWoolHud(app);
@@ -285,6 +357,14 @@ pointerController = new PasturePointerController({
   flock,
   woolBalls,
   onSelectAgent: (agent) => sheepToolbar.show(agent),
+  onSheepLand: (x, z, biome) => {
+    if (biome === 'stream') diorama.addWaterRipple(x, z, 0.72);
+    else props.addGrassImpulse(x, z, 1.15);
+  },
+  onGroundTap: (x, z, biome) => {
+    if (biome === 'stream') diorama.addWaterRipple(x, z, 0.58);
+    else props.addGrassImpulse(x, z, 0.85);
+  },
 });
 
 window.addEventListener('keydown', (event) => {
@@ -311,6 +391,19 @@ engine.onUpdate((dt, elapsed) => {
     contact.yaw = agent.yaw;
     contact.shake = agent.state === 'hop' || agent.externalControl;
     contact.weight = THREE.MathUtils.clamp(1 - (y - diorama.field.getGroundHeight(x, z)) / 0.65, 0, 1);
+
+    // 小羊涉水跨溪时轻轻荡出克制单圈水纹（仅迈步时触发，避免站立堆叠过多圈）
+    const prev = lastSheepXZ[i];
+    const moved = prev.ready ? Math.hypot(x - prev.x, z - prev.z) : 0;
+    prev.x = x;
+    prev.z = z;
+    prev.ready = true;
+    wadeCooldown[i] = Math.max(0, wadeCooldown[i] - dt);
+    if (contact.weight > 0.72 && wadeCooldown[i] <= 0 && moved > 0.005
+      && diorama.field.getStreamDistance(x, z) < diorama.field.streamHalfWidth * 0.92) {
+      diorama.addWaterRipple(x, z, 0.42);
+      wadeCooldown[i] = 0.85;
+    }
   }
   props.setSheepPositions(grassContacts);
   props.update(dt, elapsed);

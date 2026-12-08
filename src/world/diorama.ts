@@ -260,6 +260,7 @@ function buildWater(terrain: THREE.PlaneGeometry): THREE.BufferGeometry {
   const sourceIndices = terrain.index!;
   const positions: number[] = [];
   const shapes: number[] = [];
+  const depths: number[] = [];
   const indices: number[] = [];
   const vertices = new Map<number, number>();
 
@@ -278,8 +279,10 @@ function buildWater(terrain: THREE.PlaneGeometry): THREE.BufferGeometry {
       if (index === undefined) {
         index = vertices.size;
         vertices.set(source, index);
+        const bedY = sourcePositions.getY(source);
         positions.push(sourcePositions.getX(source), WATER_LEVEL, sourcePositions.getZ(source));
         shapes.push(sourceShapes.getX(source), sourceShapes.getY(source), sourceShapes.getZ(source), sourceShapes.getW(source));
+        depths.push(Math.max(0, WATER_LEVEL - bedY));
       }
       indices.push(index);
     }
@@ -288,6 +291,7 @@ function buildWater(terrain: THREE.PlaneGeometry): THREE.BufferGeometry {
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
   geometry.setAttribute('dioramaShape', new THREE.Float32BufferAttribute(shapes, 4));
+  geometry.setAttribute('aWaterDepth', new THREE.Float32BufferAttribute(depths, 1));
   geometry.setIndex(indices);
   geometry.computeBoundingSphere();
   return geometry;
@@ -339,7 +343,9 @@ const FIELD_FRAGMENT = /* glsl */ `
   }
 `;
 
-function createTerrainMaterial(paperColor: THREE.IUniform<THREE.Color>): THREE.MeshStandardMaterial {
+function createTerrainMaterial(
+  paperColor: THREE.IUniform<THREE.Color>,
+): THREE.MeshStandardMaterial {
   const material = new THREE.MeshStandardMaterial({ roughness: 0.92, metalness: 0 });
   const palette = {
     uGrassShade: { value: new THREE.Color(0x4b7736) },
@@ -347,7 +353,8 @@ function createTerrainMaterial(paperColor: THREE.IUniform<THREE.Color>): THREE.M
     uSand: { value: new THREE.Color(0xd4bc90) },
     uWheat: { value: new THREE.Color(0xc29743) },
     uHedge: { value: new THREE.Color(0x355c2b) },
-    uBed: { value: new THREE.Color(0x8b7a5c) },
+    uBed: { value: new THREE.Color(0x9a8969) },
+    uBedDeep: { value: new THREE.Color(0x4f7578) },
   };
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, palette, { uPaperColor: paperColor });
@@ -370,7 +377,7 @@ function createTerrainMaterial(paperColor: THREE.IUniform<THREE.Color>): THREE.M
         ${FIELD_FRAGMENT}
         varying vec2 vDioramaBiome;
         uniform vec3 uPaperColor;
-        uniform vec3 uGrassShade, uGrassLight, uSand, uWheat, uHedge, uBed;
+        uniform vec3 uGrassShade, uGrassLight, uSand, uWheat, uHedge, uBed, uBedDeep;
       `)
       .replace('#include <color_fragment>', `
         #include <color_fragment>
@@ -397,9 +404,25 @@ function createTerrainMaterial(paperColor: THREE.IUniform<THREE.Color>): THREE.M
         vec3 sand = uSand * (0.86 + 0.14 * washes + 0.14 * grains);
         float channel = abs(vDioramaShape.y) / vDioramaShape.z;
         float wetBank = 1.0 - smoothstep(1.02, 1.43, channel);
-        vec3 bed = uBed * (0.83 + 0.13 * washes + 0.2 * grains);
+        float deepCenter = 1.0 - smoothstep(0.15, 0.95, channel);
+        // Rounded submerged river pebbles visible right through the clear water.
+        vec2 pebUV = p * 7.8;
+        vec2 pebCell = floor(pebUV);
+        vec2 pebF = fract(pebUV) - 0.5;
+        float pebHash = dioramaHash(pebCell);
+        vec2 pebJitter = vec2(pebHash - 0.5, dioramaHash(pebCell + 19.0) - 0.5) * 0.36;
+        float pebDist = length(pebF - pebJitter);
+        float pebFade = 1.0 - smoothstep(0.55, 1.65, max(length(dFdx(pebUV)), length(dFdy(pebUV))));
+        float pebble = (1.0 - smoothstep(0.24, 0.44, pebDist)) * pebFade;
+        vec3 pebbleTint = mix(vec3(0.86, 0.80, 0.68), vec3(0.66, 0.69, 0.66), step(0.52, pebHash));
+        vec3 bed = mix(uBed, uBedDeep, deepCenter * 0.48) * (0.85 + 0.13 * washes + 0.16 * grains);
+        bed = mix(bed, bed * pebbleTint * 1.18, pebble * 0.55);
+
+        // Damp darkened rim right where the bank meets the water.
+        float dampRim = (1.0 - smoothstep(0.95, 1.24, channel)) * smoothstep(0.82, 1.0, channel);
+        terrain *= 1.0 - dampRim * 0.14;
         terrain = mix(terrain, bed, wetBank);
-        terrain = mix(terrain, sand * mix(1.0, 0.77, wetBank), path);
+        terrain = mix(terrain, sand * mix(1.0, 0.78, wetBank), path);
         diffuseColor.rgb *= terrain;
       `)
       .replace('#include <dithering_fragment>', `
@@ -413,25 +436,35 @@ function createTerrainMaterial(paperColor: THREE.IUniform<THREE.Color>): THREE.M
   return material;
 }
 
-function createWaterMaterial(time: THREE.IUniform<number>, sunDirection = new THREE.Vector3(0, 1, 0)): THREE.ShaderMaterial {
+const MAX_WATER_RIPPLES = 8;
+
+function createWaterMaterial(
+  time: THREE.IUniform<number>,
+  ripples: THREE.IUniform<THREE.Vector4[]>,
+  sunDirection = new THREE.Vector3(0, 1, 0),
+): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
     toneMapped: false,
     uniforms: {
       uTime: time,
+      uRipples: ripples,
       uSunDir: { value: sunDirection },
-      uSunGlint: { value: new THREE.Color(0xffedd1).multiplyScalar(5) },
-      uDeepBlue: { value: new THREE.Color(0x2a6ea6) },
-      uShallowBlue: { value: new THREE.Color(0x52a0ce) },
-      uFoam: { value: new THREE.Color(0xf5f5e2) },
-      uSkyColor: { value: new THREE.Color(0xd8e8f6) },
+      uSunGlint: { value: new THREE.Color(0xffefd6).multiplyScalar(4.2) },
+      uDeepBlue: { value: new THREE.Color(0x1b6d96) },
+      uShallowBlue: { value: new THREE.Color(0x5ec2cf) },
+      uFoam: { value: new THREE.Color(0xfcfaf2) },
+      uSkyColor: { value: new THREE.Color(0xdcf0ff) },
     },
     vertexShader: /* glsl */ `
       ${FIELD_VERTEX_INPUT}
+      attribute float aWaterDepth;
       varying vec3 vWaterWorldPos;
+      varying float vWaterDepth;
       void main() {
         ${FIELD_VERTEX_ASSIGN}
+        vWaterDepth = aWaterDepth;
         vec4 worldPos = modelMatrix * vec4(position, 1.0);
         vWaterWorldPos = worldPos.xyz;
         gl_Position = projectionMatrix * viewMatrix * worldPos;
@@ -440,15 +473,38 @@ function createWaterMaterial(time: THREE.IUniform<number>, sunDirection = new TH
     fragmentShader: /* glsl */ `
       ${FIELD_FRAGMENT}
       uniform float uTime;
+      uniform vec4 uRipples[${MAX_WATER_RIPPLES}];
       uniform vec3 uDeepBlue, uShallowBlue, uFoam, uSkyColor, uSunDir, uSunGlint;
       varying vec3 vWaterWorldPos;
+      varying float vWaterDepth;
+
+      // Dynamic expanding rings from wading sheep, splashes, taps, and fallen petals.
+      float rippleField(vec2 xz, out float crestGlow) {
+        float sum = 0.0;
+        crestGlow = 0.0;
+        for (int i = 0; i < ${MAX_WATER_RIPPLES}; i++) {
+          vec4 r = uRipples[i];
+          if (r.w <= 0.001) continue;
+          float age = uTime - r.z;
+          if (age <= 0.0 || age > 1.85) continue;
+          float dist = length(xz - r.xy);
+          float radius = 0.06 + age * (0.48 + 0.14 * r.w);
+          float band = dist - radius;
+          float fade = (1.0 - smoothstep(0.20, 1.80, age)) * smoothstep(0.0, 0.07, age);
+          float env = exp(-band * band * 24.0) * fade * r.w;
+          float wave = sin(band * 24.0 - age * 4.5);
+          sum += wave * env * 2.4;
+          crestGlow += smoothstep(0.15, 0.95, wave) * env;
+        }
+        return sum;
+      }
 
       // Small travelling ripples in world XZ; their slope drives both the normal and the glints.
-      float waterWave(vec2 xz) {
+      float waterWave(vec2 xz, out float rippleCrest) {
         float flow = xz.y - uTime * 0.43;
         float w = sin(9.6 * flow + 2.7 * sin(xz.x * 1.7 + uTime * 0.31));
         w += 0.5 * sin(15.2 * flow - 3.1 * xz.x + uTime * 0.62);
-        return w * 0.5;
+        return w * 0.5 + rippleField(xz, rippleCrest);
       }
 
       void main() {
@@ -460,50 +516,51 @@ function createWaterMaterial(time: THREE.IUniform<number>, sunDirection = new TH
         vec2 along = vec2(side, flow);
         float curls = dioramaNoise(along * vec2(2.5, 1.7));
         float ripple = sin(10.8 * flow + 2.8 * side + 4.0 * curls);
-        float shallows = smoothstep(0.26, 0.98, channel);
+        float shallows = smoothstep(0.24, 0.98, channel);
 
         // Fresnel: perturb a flat surface normal with the ripple slope. Grazing views
-        // reflect the sky strongly; top-down views stay transparent and reveal the bed.
+        // mirror the sky cleanly; steeper views stay crystal clear and reveal the pebbled bed.
         float eps = 0.045;
-        float h0 = waterWave(p);
-        float hx = waterWave(p + vec2(eps, 0.0));
-        float hz = waterWave(p + vec2(0.0, eps));
+        float rippleCrest = 0.0;
+        float unusedCrest = 0.0;
+        float h0 = waterWave(p, rippleCrest);
+        float hx = waterWave(p + vec2(eps, 0.0), unusedCrest);
+        float hz = waterWave(p + vec2(0.0, eps), unusedCrest);
         vec2 slope = vec2(hx - h0, hz - h0) / eps;
-        vec3 N = normalize(vec3(-slope.x * 0.012, 1.0, -slope.y * 0.012));
+        vec3 N = normalize(vec3(-slope.x * 0.016, 1.0, -slope.y * 0.016));
         vec3 V = normalize(cameraPosition - vWaterWorldPos);
         float ndv = clamp(dot(N, V), 0.0, 1.0);
-        // Artistic remap of Schlick (exponent 2.2 + floor) keeps a readable sheen at 40°.
-        float fresnel = 0.08 + 0.92 * pow(1.0 - ndv, 2.2);
+        // True liquid Schlick Fresnel (F0 = 0.03, exponent 3.4): clear from above, glassy at grazing angles.
+        float fresnel = 0.03 + 0.97 * pow(1.0 - ndv, 3.4);
 
-        vec3 water = mix(uDeepBlue, uShallowBlue, shallows);
-        water *= 0.93 + 0.09 * curls + 0.04 * ripple;
+        // Beer-Lambert depth absorption: shallow margins are glass-clear, deeper center turns rich aqua-cobalt.
+        float depthOptical = 1.0 - exp(-vWaterDepth * 6.2);
+        vec3 water = mix(uShallowBlue, uDeepBlue, smoothstep(0.08, 0.72, depthOptical));
+        water *= 0.94 + 0.08 * curls + 0.04 * ripple;
 
-        float skyBand = 0.72 + 0.28 * smoothstep(-0.1, 0.85, reflect(-V, N).y);
-        water = mix(water, uSkyColor * skyBand, fresnel * 0.85);
+        float skyBand = 0.78 + 0.22 * smoothstep(-0.1, 0.85, reflect(-V, N).y);
+        water = mix(water, uSkyColor * skyBand, fresnel * 0.82);
 
-        // Broken sunlight flecks riding the steep wave crests.
-        float crest = smoothstep(2.6, 6.4, length(slope));
-        float flecks = smoothstep(0.62, 0.94,
-          dioramaNoise(along * vec2(8.0, 15.0) + vec2(uTime * 0.35, 0.0)));
-        float sparkle = crest * flecks * (0.35 + 0.65 * fresnel);
-        float sunReflection = pow(max(dot(reflect(-V, N), uSunDir), 0.0), 36.0);
-        water += uSunGlint * crest * flecks * sunReflection + vec3(1.0, 0.95, 0.80) * sparkle * 0.85;
+        // Crisp physical liquid specular highlights (no blocky low-freq white noise patches).
+        vec3 H = normalize(uSunDir + V);
+        float sunSpec = pow(max(dot(N, H), 0.0), 180.0);
+        float sunReflection = pow(max(dot(reflect(-V, N), uSunDir), 0.0), 64.0);
+        vec3 specGlow = uSunGlint * (sunSpec * 0.72 + sunReflection * 0.28);
+        water += specGlow;
 
-        float foamCenter = 0.9 + 0.035 * sin(4.2 * flow + 2.0 * side);
-        float foam = (1.0 - smoothstep(0.008, 0.07, abs(channel - foamCenter)))
-          * smoothstep(0.22, 0.76, curls);
-        float glints = smoothstep(0.65, 0.89, dioramaDetail(along * vec2(5.3, 11.0) + 7.0))
-          * smoothstep(0.4, 0.98, ripple);
-        water = mix(water, uFoam, 0.42 * foam + 0.28 * glints * (1.0 - 0.5 * fresnel));
-
-        // Shallow banks fade toward transparency while grazing reflections lift opacity.
+        // Subtle bright rim only on active interactive ripple rings (wading/taps).
         float ford = 1.0 - smoothstep(0.12, 0.44, abs(vDioramaShape.w));
-        float opacity = (0.82 - 0.20 * shallows - 0.23 * ford + 0.08 * foam)
-          * (1.0 - smoothstep(0.94, 1.0, channel)) * smoothstep(0.38, 0.95, island);
-        opacity = mix(opacity, min(0.98, opacity + 0.3), fresnel * 0.62);
+        float rippleRim = clamp(rippleCrest * 0.20, 0.0, 0.24);
+        water = mix(water, uFoam, rippleRim);
+
+        // Crystal-clear translucent alpha: fades seamlessly into the damp shore with no hard white edge.
+        float edgeMask = (1.0 - smoothstep(0.76, 1.0, channel)) * smoothstep(0.38, 0.95, island);
+        float baseAlpha = 0.06 + 0.40 * depthOptical * (1.0 - 0.25 * ford);
+        float highlightAlpha = clamp(rippleRim * 0.45 + length(specGlow) * 0.25, 0.0, 0.65);
+        float opacity = clamp(baseAlpha + highlightAlpha + fresnel * 0.46, 0.0, 0.88) * edgeMask;
         if (opacity < 0.005) discard;
+        // Stay in linear HDR space: OutputPass handles final ACES tone mapping & sRGB encoding.
         gl_FragColor = vec4(water, opacity);
-        #include <colorspace_fragment>
       }
     `,
   });
@@ -517,6 +574,10 @@ export class PastureDiorama {
 
   private readonly paperColor = { value: new THREE.Color(DEFAULT_PAPER) };
   private readonly time = { value: 0 };
+  private readonly waterRipples = {
+    value: Array.from({ length: MAX_WATER_RIPPLES }, () => new THREE.Vector4(0, 0, -10, 0)),
+  };
+  private rippleCursor = 0;
 
   constructor(options?: { paperColor?: THREE.ColorRepresentation; sunDirection?: THREE.Vector3 }) {
     if (options?.paperColor !== undefined) this.setPaperColor(options.paperColor);
@@ -524,7 +585,11 @@ export class PastureDiorama {
     this.field = field;
     this.terrainMesh = new THREE.Mesh(geometry, createTerrainMaterial(this.paperColor));
     this.terrainMesh.receiveShadow = true;
-    this.waterMesh = new THREE.Mesh(buildWater(geometry), createWaterMaterial(this.time, options?.sunDirection));
+    this.waterMesh = new THREE.Mesh(
+      buildWater(geometry),
+      createWaterMaterial(this.time, this.waterRipples, options?.sunDirection),
+    );
+    this.waterMesh.userData.skipAO = true;
     this.group.name = 'Spring Blossom Creek Pasture';
     this.terrainMesh.name = 'Painted terrain';
     this.waterMesh.name = 'Flowing creek';
@@ -533,6 +598,14 @@ export class PastureDiorama {
 
   update(_dt: number, elapsed: number): void {
     this.time.value = elapsed;
+  }
+
+  /** 在小溪附近触发一圈柔和扩散的水面涟漪/涉水尾流。 */
+  addWaterRipple(x: number, z: number, strength = 1.0): void {
+    if (this.field.getStreamDistance(x, z) > this.field.streamHalfWidth + 0.85) return;
+    const slot = this.waterRipples.value[this.rippleCursor];
+    slot.set(x, z, this.time.value, THREE.MathUtils.clamp(strength, 0.15, 1.5));
+    this.rippleCursor = (this.rippleCursor + 1) % MAX_WATER_RIPPLES;
   }
 
   /** Pass the same color to the scene background when changing the paper. */
