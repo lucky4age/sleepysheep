@@ -513,6 +513,8 @@ const flock = new SheepFlock(
 );
 engine.scene.add(flock.group);
 flock.setBridgeHeightSampler((x, z) => props.getBridgeSurfaceHeight(x, z));
+flock.setBridgeWaypointsProvider(() => props.getBridgeWaypoints());
+flock.setObstacleProvider(() => [...decorations.getSolidObstacles(), ...props.getSheepStaticObstacles()]);
 const syncEnvironmentSpots = () => {
   flock.setEnvironmentSpots({
     sakura: getAllSakuraSpots(),
@@ -611,7 +613,7 @@ const placementController = new DecorationPlacementController({
   scene: engine.scene,
   field: diorama.field,
   decorations,
-  getFixedObstacles: () => [],
+  getFixedObstacles: () => props.getPlacementObstacles(),
   onTapExisting: (handle) => {
     sheepToolbar.hide();
     decorations.triggerTapBounce(handle.id);
@@ -699,6 +701,8 @@ pointerController = new PasturePointerController({
   isExternalBusy: () => placementController.isBusy(),
   tryExternalPointerDown: (event, ray) => placementController.tryBeginExistingPointerDown(event, ray),
   hasExternalHover: (ray) => placementController.hitDecorationAtRay(ray) !== null,
+  getBridgeSurfaceHeight: (x, z) => props.getBridgeSurfaceHeight(x, z),
+  getSolidObstacles: () => [...decorations.getSolidObstacles(), ...props.getSheepStaticObstacles()],
 });
 
 const applyExpansionStage = (nextStage: ExpansionStage, instant = false): void => {

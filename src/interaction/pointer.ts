@@ -24,6 +24,10 @@ export interface PasturePointerOptions {
   isExternalBusy?: () => boolean;
   tryExternalPointerDown?: (event: PointerEvent, ray: THREE.Raycaster) => boolean;
   hasExternalHover?: (ray: THREE.Raycaster) => boolean;
+  /** 桥面高度查询；返回非空表示该点位于木桥上，拎起小羊时会稳稳浮在桥板上。 */
+  getBridgeSurfaceHeight?: (x: number, z: number) => number | null;
+  /** 实体硬障碍圆（树干 / 石头 / 看板 / 推车 / 桥栏），用于小羊落点与安全推离。 */
+  getSolidObstacles?: () => ReadonlyArray<{ x: number; z: number; radius: number }>;
 }
 
 interface Motion {
@@ -289,7 +293,7 @@ export class PasturePointerController {
       this.plane.constant = -s.groundY;
       if (this.ray.ray.intersectPlane(this.plane, this.point)) {
         const x = this.point.x + s.offsetX, z = this.point.z + s.offsetZ;
-        this.liftRawInside = this.options.field.isInsidePasture(x, z, SHEEP_DROP_MARGIN);
+        this.liftRawInside = this.isValidSheepDrop(x, z);
         const safe = this.clampToPasture(x, z, s.agent.x, s.agent.z);
         s.follow.setTarget(safe.x, safe.z);
       }
@@ -318,12 +322,31 @@ export class PasturePointerController {
     this.options.domElement.style.cursor = 'grabbing';
   }
 
+  /** 优先取桥面高度，否则回落到地形高度。 */
+  private getGroundOrBridgeY(x: number, z: number): number {
+    return this.options.getBridgeSurfaceHeight?.(x, z) ?? this.options.field.getGroundHeight(x, z);
+  }
+
+  /** 小羊落点是否安全：桥面永远合法；其余需在牧场安全区内且不与实体硬障碍重叠。 */
+  private isValidSheepDrop(x: number, z: number): boolean {
+    const bridge = this.options.getBridgeSurfaceHeight;
+    if (bridge && bridge(x, z) !== null) return true;
+    if (!this.options.field.isInsidePasture(x, z, SHEEP_DROP_MARGIN)) return false;
+    const obstacles = this.options.getSolidObstacles?.();
+    if (obstacles) {
+      for (const o of obstacles) {
+        if (Math.hypot(x - o.x, z - o.z) < o.radius + 0.32) return false;
+      }
+    }
+    return true;
+  }
+
   private showLiftGizmo(x: number, z: number): void {
     const scene = this.options.scene;
     if (!scene) return;
     this.clearLiftGizmo();
     const gizmo = new SoftClayGizmo(0.56, 'valid');
-    const y = this.options.field.getGroundHeight(x, z);
+    const y = this.getGroundOrBridgeY(x, z);
     gizmo.setPosition(x, y, z);
     gizmo.setMode('valid');
     scene.add(gizmo.group);
@@ -344,20 +367,48 @@ export class PasturePointerController {
 
   private clampToPasture(x: number, z: number, fallbackX: number, fallbackZ: number): { x: number; z: number } {
     const { field } = this.options;
-    if (field.isInsidePasture(x, z, SHEEP_DROP_MARGIN)) return { x, z };
+    const bridge = this.options.getBridgeSurfaceHeight;
+    // 桥面永远是可安全落脚的合法面，不做边界回拉。
+    if (bridge && bridge(x, z) !== null) return { x, z };
+
+    // 先把落点沿远离硬障碍方向柔和推到最近合法空地，绝不把小羊卡进树干或石头。
+    let px = x;
+    let pz = z;
+    const obstacles = this.options.getSolidObstacles?.();
+    if (obstacles && obstacles.length > 0) {
+      for (let pass = 0; pass < 2; pass++) {
+        for (const o of obstacles) {
+          const dx = px - o.x;
+          const dz = pz - o.z;
+          const min = o.radius + 0.34;
+          const d = Math.hypot(dx, dz);
+          if (d >= min) continue;
+          if (d > 1e-4) {
+            px = o.x + (dx / d) * min;
+            pz = o.z + (dz / d) * min;
+          } else {
+            px = o.x + min;
+            pz = o.z;
+          }
+        }
+      }
+      if (bridge && bridge(px, pz) !== null) return { x: px, z: pz };
+    }
+
+    if (field.isInsidePasture(px, pz, SHEEP_DROP_MARGIN)) return { x: px, z: pz };
     const anchorX = field.isInsidePasture(fallbackX, fallbackZ, SHEEP_DROP_MARGIN) ? fallbackX : 2.4;
     const anchorZ = field.isInsidePasture(fallbackX, fallbackZ, SHEEP_DROP_MARGIN) ? fallbackZ : -2.4;
     let lo = 0, hi = 1;
     for (let i = 0; i < 16; i++) {
       const mid = (lo + hi) * 0.5;
-      const mx = THREE.MathUtils.lerp(anchorX, x, mid);
-      const mz = THREE.MathUtils.lerp(anchorZ, z, mid);
+      const mx = THREE.MathUtils.lerp(anchorX, px, mid);
+      const mz = THREE.MathUtils.lerp(anchorZ, pz, mid);
       if (field.isInsidePasture(mx, mz, SHEEP_DROP_MARGIN)) lo = mid;
       else hi = mid;
     }
     return {
-      x: THREE.MathUtils.lerp(anchorX, x, lo),
-      z: THREE.MathUtils.lerp(anchorZ, z, lo),
+      x: THREE.MathUtils.lerp(anchorX, px, lo),
+      z: THREE.MathUtils.lerp(anchorZ, pz, lo),
     };
   }
 
@@ -481,7 +532,7 @@ export class PasturePointerController {
       const safe = this.clampToPasture(s.follow.x, s.follow.y, a.x, a.z);
       a.x = safe.x;
       a.z = safe.z;
-      const groundY = this.options.field.getGroundHeight(a.x, a.z);
+      const groundY = this.getGroundOrBridgeY(a.x, a.z);
       a.mesh.root.position.set(a.x, groundY, a.z);
       if (this.liftGizmo) {
         this.liftGizmo.setPosition(a.x, groundY, a.z);

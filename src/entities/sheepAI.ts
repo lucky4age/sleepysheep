@@ -24,6 +24,21 @@ import {
 
 export type SheepAIState = 'idle' | 'graze' | 'walk' | 'wade' | 'hop';
 
+/** 圆形实体障碍：小羊行走时用于选点避让与柔和推出。 */
+export interface CircleObstacle {
+  x: number;
+  z: number;
+  radius: number;
+}
+
+/** 过桥导航路点结构（与 PastureProps.getBridgeWaypoints 同构，避免循环依赖）。 */
+interface BridgeWaypointsLike {
+  ready: boolean;
+  east: { x: number; z: number };
+  center: { x: number; z: number };
+  west: { x: number; z: number };
+}
+
 export interface SheepEnvironmentSpots {
   sakura?: ReadonlyArray<{ x: number; z: number }>;
   daisy?: ReadonlyArray<{ x: number; z: number }>;
@@ -96,6 +111,8 @@ interface SheepRuntime {
   lookRoll: number;
   targetX: number;
   targetZ: number;
+  /** 过桥时剩余的路点队列；为空表示普通直接目标。 */
+  waypoints: Array<{ x: number; z: number }>;
   wasOutside: boolean;
   sleepy: boolean;
   hopLanded: boolean;
@@ -141,6 +158,10 @@ export class SheepFlock {
   private breedMatureHandler: ((agent: SheepAgent, breedId: SheepBreedId) => void) | null = null;
   /** 桥面高度采样器；返回非空表示该点位于桥上，走桥不涉水。 */
   private bridgeHeightSampler: ((x: number, z: number) => number | null) | null = null;
+  /** 过桥导航路点提供器；桥搭好后引导小羊沿东桥头 → 桥心 → 西桥头过溪。 */
+  private bridgeWaypointsProvider: (() => BridgeWaypointsLike) | null = null;
+  /** 实体障碍提供器；用于散步选点避让与每帧柔和推出。 */
+  private obstacleProvider: (() => ReadonlyArray<CircleObstacle>) | null = null;
 
   constructor(field: DioramaField, count = 7, initialSheep?: readonly SavedSheep[]) {
     this.field = field;
@@ -370,6 +391,16 @@ export class SheepFlock {
     this.bridgeHeightSampler = sampler;
   }
 
+  /** 绑定过桥路点提供器：跨溪散步会自动改走桥面。 */
+  setBridgeWaypointsProvider(provider: (() => BridgeWaypointsLike) | null): void {
+    this.bridgeWaypointsProvider = provider;
+  }
+
+  /** 绑定实体障碍提供器：散步选点避开树干、石头与桥栏，行走时柔和推出。 */
+  setObstacleProvider(provider: (() => ReadonlyArray<CircleObstacle>) | null): void {
+    this.obstacleProvider = provider;
+  }
+
   /** 幼年小羊羔长大定型时触发，供图鉴记录已发现品种。 */
   setBreedMatureHandler(
     handler: ((agent: SheepAgent, breedId: SheepBreedId) => void) | null,
@@ -560,6 +591,7 @@ export class SheepFlock {
 
     rt.targetX = agent.x;
     rt.targetZ = agent.z;
+    rt.waypoints.length = 0;
     rt.walkSpeed = 0;
     rt.liftHeight = 0;
     rt.inAirKick = 0;
@@ -577,10 +609,10 @@ export class SheepFlock {
     rt.sleepy = false;
     rt.expression = options?.expression ?? 'normal';
 
-    const groundY = Math.max(
-      this.field.getGroundHeight(agent.x, agent.z),
-      this.field.waterLevel - 0.14,
-    );
+    const bridgeY = this.bridgeHeightSampler ? this.bridgeHeightSampler(agent.x, agent.z) : null;
+    const groundY = bridgeY !== null
+      ? bridgeY
+      : Math.max(this.field.getGroundHeight(agent.x, agent.z), this.field.waterLevel - 0.14);
     agent.mesh.root.position.set(agent.x, groundY, agent.z);
   }
 
@@ -653,6 +685,7 @@ export class SheepFlock {
       lookRoll: 0,
       targetX: agent.x,
       targetZ: agent.z,
+      waypoints: [],
       wasOutside: false,
       sleepy: false,
       hopLanded: false,
@@ -746,6 +779,44 @@ export class SheepFlock {
     else this.enterWalk(rt);
   }
 
+  /** 若目标点与任一实体障碍重叠（半径 + pad），则跳过该候选点。 */
+  private isBlockedByObstacle(x: number, z: number, pad = 0.34): boolean {
+    const obstacles = this.obstacleProvider?.();
+    if (!obstacles || obstacles.length === 0) return false;
+    for (const o of obstacles) {
+      if (Math.hypot(x - o.x, z - o.z) < o.radius + pad) return true;
+    }
+    return false;
+  }
+
+  /**
+   * 设置散步目标：明确跨溪且桥已就绪时，自动拆成
+   * 东/西桥头 → 桥心 → 对岸桥头 → 最终目标的路点队列。
+   */
+  private setWalkTarget(rt: SheepRuntime, tx: number, tz: number, allowDirectWade = false): void {
+    rt.waypoints.length = 0;
+    const a = rt.agent;
+    const bridge = this.bridgeWaypointsProvider?.();
+    if (bridge?.ready) {
+      const startSide = a.x - this.field.getStreamCenterX(a.z);
+      const endSide = tx - this.field.getStreamCenterX(tz);
+      if (!allowDirectWade && startSide * endSide < -0.15) {
+        const route = startSide > 0
+          ? [bridge.east, bridge.center, bridge.west]
+          : [bridge.west, bridge.center, bridge.east];
+        for (const p of route) rt.waypoints.push({ x: p.x, z: p.z });
+        rt.waypoints.push({ x: tx, z: tz });
+        const first = rt.waypoints.shift()!;
+        rt.targetX = first.x;
+        rt.targetZ = first.z;
+        rt.stateDuration = Math.max(rt.stateDuration, 12);
+        return;
+      }
+    }
+    rt.targetX = tx;
+    rt.targetZ = tz;
+  }
+
   /** 选 2.2~5.5 外且避开树篱的散步目标；夜晚优先湊向暖光路灯，性格契合时偏向偏好区域。 */
   private planWalkTarget(rt: SheepRuntime): void {
     const a = rt.agent;
@@ -758,12 +829,11 @@ export class SheepFlock {
       const tz = a.z + Math.sin(angle) * dist;
       if (!this.field.isInsidePasture(tx, tz, 1.2)) continue;
       if (this.field.getHedgeMask(tx, tz) >= 0.45) continue;
-      rt.targetX = tx;
-      rt.targetZ = tz;
+      if (this.isBlockedByObstacle(tx, tz)) continue;
+      this.setWalkTarget(rt, tx, tz);
       return;
     }
-    rt.targetX = a.x * 0.35;
-    rt.targetZ = a.z * 0.35;
+    this.setWalkTarget(rt, a.x * 0.35, a.z * 0.35);
   }
 
   /** 按天生性格，45% 概率朝偏好区域选点；成功返回 true。 */
@@ -806,8 +876,8 @@ export class SheepFlock {
       if (!this.field.isInsidePasture(tx, tz, 1.2)) continue;
       if (this.field.getHedgeMask(tx, tz) >= 0.45) continue;
       if (this.field.getStreamDistance(tx, tz) <= 0.8) continue;
-      rt.targetX = tx;
-      rt.targetZ = tz;
+      if (this.isBlockedByObstacle(tx, tz)) continue;
+      this.setWalkTarget(rt, tx, tz);
       return true;
     }
     return false;
@@ -828,8 +898,8 @@ export class SheepFlock {
       if (this.field.getHedgeMask(tx, tz) >= 0.45) continue;
       if (this.field.getStreamDistance(tx, tz) <= 0.8) continue;
       if (!predicate(tx, tz)) continue;
-      rt.targetX = tx;
-      rt.targetZ = tz;
+      if (this.isBlockedByObstacle(tx, tz)) continue;
+      this.setWalkTarget(rt, tx, tz);
       return true;
     }
     return false;
@@ -854,8 +924,8 @@ export class SheepFlock {
       if (!this.field.isInsidePasture(tx, tz, 1.2)) continue;
       if (this.field.getHedgeMask(tx, tz) >= 0.45) continue;
       if (this.field.getStreamDistance(tx, tz) <= 0.85) continue;
-      rt.targetX = tx;
-      rt.targetZ = tz;
+      if (this.isBlockedByObstacle(tx, tz)) continue;
+      this.setWalkTarget(rt, tx, tz);
       return true;
     }
     return false;
@@ -1003,6 +1073,8 @@ export class SheepFlock {
     let tremble = 0;
     let kick = 0;
     let lift = 0;
+    // 当前是否踩在桥面上：用于跳过涉水、放宽边界回拉与实体障碍推出。
+    const bridgeYBefore = this.bridgeHeightSampler ? this.bridgeHeightSampler(a.x, a.z) : null;
 
     switch (a.state) {
       case 'idle': {
@@ -1043,8 +1115,7 @@ export class SheepFlock {
       }
       case 'walk':
       case 'wade': {
-        const bridgeY = this.bridgeHeightSampler ? this.bridgeHeightSampler(a.x, a.z) : null;
-        const inStream = bridgeY === null && this.field.getBiomeAt(a.x, a.z) === 'stream';
+        const inStream = bridgeYBefore === null && this.field.getBiomeAt(a.x, a.z) === 'stream';
         if (a.state === 'walk' && inStream) this.enterWade(rt);
         else if (a.state === 'wade' && !inStream) a.state = 'walk';
 
@@ -1070,7 +1141,16 @@ export class SheepFlock {
         }
         rt.walkCycle += dt * speed * 6.8 * (wading ? 0.8 : 1);
 
-        if (rt.stateTime >= rt.stateDuration || dist < 0.28) this.chooseNext(rt);
+        if (dist < 0.32 && rt.waypoints.length > 0) {
+          // 平滑衔接下一个过桥路点，不在桥中央停下或改道。
+          const next = rt.waypoints.shift()!;
+          rt.targetX = next.x;
+          rt.targetZ = next.z;
+          rt.stateTime = 0;
+          rt.stateDuration = Math.max(rt.stateDuration, 12);
+        } else if (rt.stateTime >= rt.stateDuration || dist < 0.28) {
+          this.chooseNext(rt);
+        }
         break;
       }
       case 'hop': {
@@ -1134,9 +1214,10 @@ export class SheepFlock {
     }
 
     // 靠近岛屿边缘时向中心(0,0)温和回拉，并重新规划散步目标。
+    // 踩在桥面时不回拉，让小羊沿桥中心线平稳过溪而不被推下桥。
     let pullX = 0;
     let pullZ = 0;
-    if (!this.field.isInsidePasture(a.x, a.z, 1.05)) {
+    if (bridgeYBefore === null && !this.field.isInsidePasture(a.x, a.z, 1.05)) {
       const d = Math.max(0.001, Math.hypot(a.x, a.z));
       pullX = (-a.x / d) * 1.35;
       pullZ = (-a.z / d) * 1.35;
@@ -1148,6 +1229,30 @@ export class SheepFlock {
 
     a.x += (moveX + sepX + pullX) * dt;
     a.z += (moveZ + sepZ + pullZ) * dt;
+
+    // 实体障碍柔顺推离：绝不穿模树干、石头、看板、推车与桥栏。
+    // 在桥面上时跳过，避免护栏采样圆把桥心通道挤窄。
+    if (bridgeYBefore === null) {
+      const obstacles = this.obstacleProvider?.();
+      if (obstacles && obstacles.length > 0) {
+        const push = 1 - Math.exp(-10 * dt);
+        for (const o of obstacles) {
+          const dx = a.x - o.x;
+          const dz = a.z - o.z;
+          const d = Math.hypot(dx, dz);
+          const min = o.radius + 0.34;
+          if (d >= min) continue;
+          if (d > 1e-4) {
+            const nx = o.x + (dx / d) * min;
+            const nz = o.z + (dz / d) * min;
+            a.x += (nx - a.x) * push;
+            a.z += (nz - a.z) * push;
+          } else {
+            a.x = o.x + min;
+          }
+        }
+      }
+    }
 
     rt.walkSpeed = approach(rt.walkSpeed, poseWalkSpeed, 7, dt);
     rt.earBounce = approach(rt.earBounce, earBounceTarget, 9, dt);

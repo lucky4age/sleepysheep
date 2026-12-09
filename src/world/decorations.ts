@@ -264,7 +264,7 @@ export class PastureDecorations {
       let pz = saved.z;
       const inBounds = this.field.isInPlaceableZone(px, pz, {
         radius: 0.35,
-        allowWheat: true,
+        allowWheat: false,
         useFullIsland: true,
       });
       if (!inBounds) {
@@ -274,7 +274,7 @@ export class PastureDecorations {
           const t = step / 24;
           const cx = THREE.MathUtils.lerp(px, 3.0, t);
           const cz = THREE.MathUtils.lerp(pz, 1.5, t);
-          if (this.field.isInPlaceableZone(cx, cz, { radius: 0.45, allowWheat: true, useFullIsland: true })) {
+          if (this.field.isInPlaceableZone(cx, cz, { radius: 0.45, allowWheat: false, useFullIsland: true })) {
             px = cx;
             pz = cz;
             pulled = true;
@@ -398,6 +398,41 @@ export class PastureDecorations {
     const out: PlacedDecorationHandle[] = [];
     for (const d of this.items.values()) {
       if (d.isVisible) out.push(d);
+    }
+    return out;
+  }
+
+  /**
+   * 导出当前可见实体的实体碰撞圆，供小羊行走时柔和避让。
+   * 花丛是柔软可踩踏的，直接跳过；其余按实际物件的物理底层收紧取值。
+   */
+  getSolidObstacles(): Array<{ x: number; z: number; radius: number }> {
+    const out: Array<{ x: number; z: number; radius: number }> = [];
+    for (const d of this.getVisibleAll()) {
+      let radius = 0;
+      switch (d.type) {
+        case 'sakura_tree':
+        case 'green_tree':
+          radius = 0.38;
+          break;
+        case 'warm_lantern':
+        case 'stone_lantern':
+          radius = 0.30;
+          break;
+        case 'river_stone':
+          radius = 0.46;
+          break;
+        case 'windmill':
+          radius = 0.78;
+          break;
+        case 'wish_board':
+        case 'garden_cart':
+          radius = 0.62;
+          break;
+        case 'flower_patch':
+          break;
+      }
+      if (radius > 0) out.push({ x: d.x, z: d.z, radius });
     }
     return out;
   }
