@@ -5,27 +5,19 @@ import * as THREE from 'three';
 import { Engine } from './core/engine';
 import { PastureCamera } from './core/camera';
 import { PastureDiorama } from './world/diorama';
+import { DayNightSystem, type DayNightFrame, type TimeMode } from './world/dayNight';
+import { PastureLanterns } from './world/lanterns';
 import { PastureProps } from './world/props';
 import { WindTrails } from './world/windTrails';
 import { SheepFlock } from './entities/sheepAI';
 import { setSheepSunDirection } from './entities/sheepMesh';
 import { WoolBallSystem } from './entities/woolBall';
 import { PasturePointerController } from './interaction/pointer';
+import { CornerControls } from './ui/cornerControls';
 import { SheepToolbar } from './ui/sheepToolbar';
 import { TransientWoolHud } from './ui/transientHud';
 
-// 阶段 1 光影升级：后期管线在末尾统一做 ACESFilmic 色调映射，
-// 以下线性 HDR 颜色是目标屏幕色经 ACES 逆补偿后的值，确保纸色背景与
-// 沙盘羽化边缘经过色调映射后仍精确回到 #F7F4EC，不会出现接缝或色偏。
-const PAPER_LINEAR = new THREE.Vector3(2.7781, 2.1842, 1.2473);
-const SUN_POSITION = new THREE.Vector3(-13, 8.5, 6.5);
-const SUN_DIRECTION = SUN_POSITION.clone().normalize();
-const SKY_COOL_LINEAR = new THREE.Vector3(1.4634, 1.7968, 2.2423);
-const SKY_WARM_LINEAR = new THREE.Vector3(1.8756, 1.1884, 0.5486);
-
-function linearColor(v: THREE.Vector3): THREE.Color {
-  return new THREE.Color().setRGB(v.x, v.y, v.z);
-}
+const DEFAULT_SUN_DIRECTION = new THREE.Vector3(-13, 8.5, 6.5).normalize();
 
 /** 程序化暖天光环境（IBL）：淡蓝天顶 + 米白地平线 + 暖绿地表 + 柔和太阳高光。 */
 function createEnvironment(renderer: THREE.WebGLRenderer): THREE.WebGLRenderTarget {
@@ -37,7 +29,7 @@ function createEnvironment(renderer: THREE.WebGLRenderer): THREE.WebGLRenderTarg
       uSky: { value: new THREE.Color(0xb2d4f0) },
       uHorizon: { value: new THREE.Color(0xeee5d6) },
       uGround: { value: new THREE.Color(0x4c6838) },
-      uSunDir: { value: SUN_DIRECTION },
+      uSunDir: { value: DEFAULT_SUN_DIRECTION },
       uSun: { value: new THREE.Color(0xffd6a5) },
     },
     vertexShader: /* glsl */ `
@@ -71,48 +63,8 @@ function createEnvironment(renderer: THREE.WebGLRenderer): THREE.WebGLRenderTarg
   return target;
 }
 
-/** 柔和暖天光渐变穹顶：中心锚定纸色，底部微微泛暖，与沙盘羽化边缘无缝衔接。 */
-function createSkyDome(): THREE.Mesh {
-  const material = new THREE.ShaderMaterial({
-    side: THREE.BackSide,
-    depthWrite: false,
-    depthTest: false,
-    uniforms: {
-      uSunDir: { value: SUN_DIRECTION },
-      uPaper: { value: PAPER_LINEAR },
-      uCool: { value: SKY_COOL_LINEAR },
-      uWarm: { value: SKY_WARM_LINEAR },
-    },
-    vertexShader: /* glsl */ `
-      varying vec3 vDir;
-      void main() {
-        vDir = position;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-      }
-    `,
-    fragmentShader: /* glsl */ `
-      uniform vec3 uPaper, uCool, uWarm, uSunDir;
-      varying vec3 vDir;
-      void main() {
-        vec3 d = normalize(vDir);
-        vec3 col = uPaper;
-        col = mix(col, uCool, smoothstep(0.28, 0.78, d.y) * 0.7);
-        col = mix(col, uWarm, smoothstep(0.45, 0.88, -d.y) * 0.4);
-        float halo = pow(max(dot(d, uSunDir), 0.0), 12.0) * smoothstep(0.0, 0.2, d.y);
-        col += vec3(0.18, 0.09, 0.025) * halo;
-        gl_FragColor = vec4(col, 1.0);
-      }
-    `,
-  });
-  const dome = new THREE.Mesh(new THREE.SphereGeometry(300, 32, 16), material);
-  dome.name = 'Warm sky dome';
-  dome.renderOrder = -1000;
-  dome.frustumCulled = false;
-  return dome;
-}
-
-/** 极淡斜射暖阳光晕层：顺太阳方向轻洒在牧场上空，边缘与掠射角自动柔隐、不挡暖米白纸面。 */
-function createSunbeams(timeUniform: { value: number }): THREE.Group {
+/** 极淡斜射暖阳光晕层：顺太阳方向轻洒在牧场上空，边缘与掠射角自动柔隐、夜晚平滑隐去。 */
+function createSunbeams(timeUniform: { value: number }) {
   const group = new THREE.Group();
   group.name = 'Warm sunbeams';
   const material = new THREE.ShaderMaterial({
@@ -123,6 +75,7 @@ function createSunbeams(timeUniform: { value: number }): THREE.Group {
     uniforms: {
       uTime: timeUniform,
       uColor: { value: new THREE.Color(0xffe7bd) },
+      uOpacity: { value: 1.0 },
     },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
@@ -139,6 +92,7 @@ function createSunbeams(timeUniform: { value: number }): THREE.Group {
     `,
     fragmentShader: /* glsl */ `
       uniform float uTime;
+      uniform float uOpacity;
       uniform vec3 uColor;
       varying vec2 vUv;
       varying float vViewFade;
@@ -149,38 +103,50 @@ function createSunbeams(timeUniform: { value: number }): THREE.Group {
         float vertical = smoothstep(0.0, 0.28, vUv.y) * smoothstep(1.0, 0.35, vUv.y);
         float streak = 0.72 + 0.28 * sin(vUv.x * 16.0 + uTime * 0.22);
         float breath = 0.84 + 0.16 * sin(uTime * 0.42 + vUv.x * 3.1);
-        float alpha = across * vertical * streak * breath * vViewFade * 0.052;
+        float alpha = across * vertical * streak * breath * vViewFade * 0.052 * uOpacity;
         if (alpha < 0.002) discard;
         gl_FragColor = vec4(uColor * alpha, alpha);
       }
     `,
   });
 
-  // Align shaft Y-axis with SUN_DIRECTION so rays slant naturally from the sun into the meadow.
-  const shaftQuat = new THREE.Quaternion().setFromUnitVectors(
-    new THREE.Vector3(0, 1, 0),
-    SUN_DIRECTION,
-  );
+  const up = new THREE.Vector3(0, 1, 0);
+  const shaftQuat = new THREE.Quaternion();
+  const spinQuat = new THREE.Quaternion();
   const geometry = new THREE.PlaneGeometry(4.8, 10.5);
   const placements: Array<[number, number, number, number]> = [
     [-2.4, 3.3, -1.2, 0.15],
     [1.6, 3.5, 0.4, 0.95],
     [-0.4, 3.1, 2.1, -0.65],
   ];
+  const shafts: Array<{ mesh: THREE.Mesh; spin: number }> = [];
   for (const [x, y, z, spin] of placements) {
     const shaft = new THREE.Mesh(geometry, material);
     shaft.position.set(x, y, z);
-    shaft.quaternion.copy(shaftQuat);
-    shaft.rotateY(spin);
     shaft.userData.skipAO = true;
     shaft.renderOrder = 2;
     group.add(shaft);
+    shafts.push({ mesh: shaft, spin });
   }
-  return group;
+
+  const setLighting = (dir: THREE.Vector3, color: THREE.Color, opacity: number) => {
+    material.uniforms.uColor.value.copy(color);
+    material.uniforms.uOpacity.value = opacity;
+    group.visible = opacity > 0.01;
+    if (!group.visible) return;
+    shaftQuat.setFromUnitVectors(up, dir);
+    for (const { mesh, spin } of shafts) {
+      spinQuat.setFromAxisAngle(up, spin);
+      mesh.quaternion.copy(shaftQuat).multiply(spinQuat);
+    }
+  };
+  setLighting(DEFAULT_SUN_DIRECTION, new THREE.Color(0xffe7bd), 1);
+
+  return { group, setLighting };
 }
 
-/** 极淡阳光光尘 / 花粉微粒：纯 GPU 缓慢漂浮，不写深度并自动跳过 GTAO。 */
-function createSunMotes(timeUniform: { value: number }): THREE.Points {
+/** 阳光光尘 / 夜间萤火虫微粒：纯 GPU 缓慢漂浮，不写深度并自动跳过 GTAO。 */
+function createSunMotes(timeUniform: { value: number }) {
   const count = 110;
   const positions = new Float32Array(count * 3);
   const seeds = new Float32Array(count * 3);
@@ -208,7 +174,11 @@ function createSunMotes(timeUniform: { value: number }): THREE.Points {
     transparent: true,
     depthWrite: false,
     blending: THREE.NormalBlending,
-    uniforms: { uTime: timeUniform },
+    uniforms: {
+      uTime: timeUniform,
+      uColor: { value: new THREE.Color(1, 0.96, 0.82) },
+      uIntensity: { value: 1.0 },
+    },
     vertexShader: /* glsl */ `
       attribute vec3 aSeed;
       uniform float uTime;
@@ -226,21 +196,36 @@ function createSunMotes(timeUniform: { value: number }): THREE.Points {
       }
     `,
     fragmentShader: /* glsl */ `
+      uniform vec3 uColor;
+      uniform float uIntensity;
       varying float vAlpha;
       void main() {
         vec2 d = gl_PointCoord - vec2(0.5);
         float r2 = dot(d, d);
         if (r2 > 0.25) discard;
         float glow = exp(-r2 * 14.0);
-        gl_FragColor = vec4(vec3(1.0, 0.96, 0.82), glow * vAlpha);
+        gl_FragColor = vec4(uColor * uIntensity, clamp(glow * vAlpha * min(uIntensity, 1.35), 0.0, 0.95));
       }
     `,
   });
-  const motes = new THREE.Points(geometry, material);
-  motes.name = 'Sunlight pollen motes';
-  motes.userData.skipAO = true;
-  motes.frustumCulled = false;
-  return motes;
+  const points = new THREE.Points(geometry, material);
+  points.name = 'Sunlight pollen motes';
+  points.userData.skipAO = true;
+  points.frustumCulled = false;
+  return {
+    points,
+    setAppearance: (color: THREE.Color, intensity: number) => {
+      material.uniforms.uColor.value.copy(color);
+      material.uniforms.uIntensity.value = intensity;
+    },
+  };
+}
+
+function formatScreenshotFilename(date = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const stamp = `${date.getFullYear()}${pad(date.getMonth() + 1)}${pad(date.getDate())}`
+    + `-${pad(date.getHours())}${pad(date.getMinutes())}${pad(date.getSeconds())}`;
+  return `108-sheep-pasture-${stamp}.png`;
 }
 
 interface SheepDebug {
@@ -253,6 +238,11 @@ interface SheepDebug {
   setAllWoolGrowth(growth: number): void;
   getWoolCount(): number;
   spawnWoolBurst(): void;
+  setTimeMode(mode: TimeMode): void;
+  getTimeMode(): TimeMode;
+  setHour(hour: number | null): void;
+  getHour(): number;
+  captureScreenshot(): string | null;
 }
 
 declare global {
@@ -279,25 +269,33 @@ const pastureCamera = new PastureCamera({
   canStartOrbit: (event) => pointerController?.canStartOrbit(event) ?? true,
 });
 
-// IBL 环境光：让所有 MeshStandardMaterial 获得暖天光 / 暖绿地的柔和反射与暗部色彩
-const paperColor = linearColor(PAPER_LINEAR);
+// IBL 环境光 + 同步系统时间的昼夜系统（默认跟随本机时间）
+const dayNight = new DayNightSystem('auto');
+const initialFrame = dayNight.frame;
+const backgroundColor = initialFrame.paperColor.clone();
+const fog = new THREE.FogExp2(backgroundColor, initialFrame.fogDensity);
 const environmentTarget = createEnvironment(engine.renderer);
 engine.scene.environment = environmentTarget.texture;
-engine.scene.environmentIntensity = 0.36;
-engine.scene.background = paperColor;
-engine.scene.fog = new THREE.FogExp2(paperColor, 0.011);
-engine.scene.add(createSkyDome());
+engine.scene.environmentIntensity = initialFrame.environmentIntensity;
+engine.scene.background = backgroundColor;
+engine.scene.fog = fog;
+engine.scene.add(dayNight.group);
 const motesTime = { value: 0 };
-engine.scene.add(createSunMotes(motesTime));
-engine.scene.add(createSunbeams(motesTime));
+const sunMotes = createSunMotes(motesTime);
+const sunbeams = createSunbeams(motesTime);
+engine.scene.add(sunMotes.points);
+engine.scene.add(sunbeams.group);
 
-// 拉开主光与暗部反差：淡蓝天光 + 暖绿地面反射，强侧逆光勾勒草尖、树冠与羊毛边缘
-const hemisphere = new THREE.HemisphereLight(0xc8dff5, 0x4c6838, 0.34);
+// 拉开主光与暗部反差：昼夜系统动态驱动天光、地面反射与太阳/月光主光
+const hemisphere = new THREE.HemisphereLight(
+  initialFrame.hemiSkyColor.getHex(),
+  initialFrame.hemiGroundColor.getHex(),
+  initialFrame.hemiIntensity,
+);
 engine.scene.add(hemisphere);
 
-const sun = new THREE.DirectionalLight(0xffe0b2, 3.1);
-// 压低仰角形成侧逆光；仍高于浮云，让浮云也能在草甸上投下柔和阴影
-sun.position.copy(SUN_POSITION);
+const sun = new THREE.DirectionalLight(initialFrame.sunColor.getHex(), initialFrame.sunIntensity);
+sun.position.copy(initialFrame.lightPosition);
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
 sun.shadow.camera.near = 1;
@@ -313,19 +311,25 @@ sun.shadow.radius = 2.8;
 engine.scene.add(sun);
 engine.scene.add(sun.target);
 
-const diorama = new PastureDiorama({ paperColor, sunDirection: SUN_DIRECTION });
+const diorama = new PastureDiorama({
+  paperColor: initialFrame.paperColor,
+  sunDirection: initialFrame.lightDirection,
+});
 engine.scene.add(diorama.group);
 
 const props = new PastureProps(diorama.field, environmentTarget.texture);
-props.setSunDirection(sun.position);
+props.setSunDirection(initialFrame.lightDirection);
 diorama.setCloudShadows(props.getCloudShadows());
 props.setWaterSplashHandler((x, z, strength) => diorama.addWaterRipple(x, z, strength));
 engine.scene.add(props.group);
 
+const lanterns = new PastureLanterns(diorama.field);
+engine.scene.add(lanterns.group);
+
 const windTrails = new WindTrails(diorama.field);
 engine.scene.add(windTrails.group);
 
-setSheepSunDirection(SUN_DIRECTION);
+setSheepSunDirection(initialFrame.lightDirection);
 const flock = new SheepFlock(diorama.field, 7);
 engine.scene.add(flock.group);
 const grassContacts = flock.agents.slice(0, 12).map(() => ({
@@ -372,6 +376,94 @@ pointerController = new PasturePointerController({
   },
 });
 
+const applyPowerSave = (enabled: boolean) => {
+  engine.setPowerSave(enabled);
+  props.setGrassDensityScale(enabled ? 0.55 : 1);
+  windTrails.setPowerSave(enabled);
+  cornerControls.setPowerSave(enabled);
+};
+
+const captureCleanScreenshot = (): string | null => {
+  sheepToolbar.hide();
+  cornerControls.setHiddenForCapture(true);
+  const dataUrl = engine.captureScreenshot();
+  cornerControls.setHiddenForCapture(false);
+  return dataUrl;
+};
+
+const cornerControls = new CornerControls({
+  container: app,
+  initialTimeMode: dayNight.getMode(),
+  initialPowerSave: engine.isPowerSave(),
+  onTimeModeChange: (mode) => {
+    dayNight.setCustomHour(null);
+    dayNight.setMode(mode);
+  },
+  onPowerSaveChange: (enabled) => applyPowerSave(enabled),
+  onCaptureScreenshot: () => {
+    const dataUrl = captureCleanScreenshot();
+    if (!dataUrl) return;
+    const link = document.createElement('a');
+    link.href = dataUrl;
+    link.download = formatScreenshotFilename();
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  },
+});
+
+const lanternSpots = lanterns.getLanternSpots();
+const waterLightingPayload = {
+  sunDirection: initialFrame.lightDirection,
+  skyColor: initialFrame.waterSkyColor,
+  sunGlint: initialFrame.waterSunGlint,
+  deepBlue: initialFrame.waterDeepBlue,
+  shallowBlue: initialFrame.waterShallowBlue,
+};
+const cloudPalettePayload = {
+  lit: initialFrame.cloudLit,
+  shade: initialFrame.cloudShade,
+  rim: initialFrame.cloudRim,
+};
+
+const applyDayNightFrame = (frame: DayNightFrame) => {
+  backgroundColor.copy(frame.paperColor);
+  fog.color.copy(frame.paperColor);
+  fog.density = frame.fogDensity;
+
+  sun.position.copy(frame.lightPosition);
+  sun.color.copy(frame.sunColor);
+  sun.intensity = frame.sunIntensity;
+
+  hemisphere.color.copy(frame.hemiSkyColor);
+  hemisphere.groundColor.copy(frame.hemiGroundColor);
+  hemisphere.intensity = frame.hemiIntensity;
+
+  engine.scene.environmentIntensity = frame.environmentIntensity;
+  engine.setBloomThreshold(frame.bloomThreshold);
+
+  diorama.setPaperColor(frame.paperColor);
+  diorama.setCloudShadowTint(frame.cloudShadowTint);
+  waterLightingPayload.sunDirection = frame.lightDirection;
+  waterLightingPayload.skyColor = frame.waterSkyColor;
+  waterLightingPayload.sunGlint = frame.waterSunGlint;
+  waterLightingPayload.deepBlue = frame.waterDeepBlue;
+  waterLightingPayload.shallowBlue = frame.waterShallowBlue;
+  diorama.setWaterLighting(waterLightingPayload);
+
+  props.setSunDirection(frame.lightDirection);
+  cloudPalettePayload.lit = frame.cloudLit;
+  cloudPalettePayload.shade = frame.cloudShade;
+  cloudPalettePayload.rim = frame.cloudRim;
+  props.setCloudPalette(cloudPalettePayload);
+
+  setSheepSunDirection(frame.lightDirection);
+  sunbeams.setLighting(frame.lightDirection, frame.sunbeamColor, frame.sunbeamOpacity);
+  sunMotes.setAppearance(frame.moteColor, frame.moteIntensity);
+  flock.setNightContext(frame.nightFactor, lanternSpots);
+  cornerControls.setNightTheme(frame.nightFactor > 0.45);
+};
+
 window.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') sheepToolbar.hide();
 });
@@ -379,6 +471,10 @@ window.addEventListener('keydown', (event) => {
 engine.onResize((width, height) => pastureCamera.resize(width, height));
 engine.onUpdate((dt, elapsed) => {
   motesTime.value = elapsed;
+  const dnFrame = dayNight.update(dt, elapsed);
+  applyDayNightFrame(dnFrame);
+  lanterns.update(dt, elapsed, dnFrame.lampGlow);
+
   pastureCamera.update(dt);
   diorama.update(dt, elapsed);
   flock.update(dt, elapsed);
@@ -419,14 +515,12 @@ engine.onUpdate((dt, elapsed) => {
   sheepToolbar.update(dt, pastureCamera.camera);
 });
 engine.start(pastureCamera.camera);
+applyDayNightFrame(initialFrame);
+lanterns.update(0, 0, initialFrame.lampGlow);
 
 // 开发期控制台调试入口（0 HUD，不创建任何界面 DOM）
 window.__sheepDebug = {
-  setPowerSave: (enabled) => {
-    engine.setPowerSave(enabled);
-    props.setGrassDensityScale(enabled ? 0.55 : 1);
-    windTrails.setPowerSave(enabled);
-  },
+  setPowerSave: (enabled) => applyPowerSave(enabled),
   isPowerSave: () => engine.isPowerSave(),
   isPaused: () => engine.isPaused(),
   setPostProcessing: (enabled) => engine.setPostProcessing(enabled),
@@ -444,4 +538,13 @@ window.__sheepDebug = {
     );
     woolBalls.spawnBurst(origin, 4, first.woolColor);
   },
+  setTimeMode: (mode) => {
+    dayNight.setCustomHour(null);
+    dayNight.setMode(mode);
+    cornerControls.setTimeMode(mode);
+  },
+  getTimeMode: () => dayNight.getMode(),
+  setHour: (hour) => dayNight.setCustomHour(hour),
+  getHour: () => dayNight.frame.hour,
+  captureScreenshot: () => captureCleanScreenshot(),
 };

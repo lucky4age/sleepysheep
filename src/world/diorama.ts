@@ -1,5 +1,13 @@
 import * as THREE from 'three';
 
+export interface WaterLighting {
+  sunDirection?: THREE.Vector3;
+  skyColor?: THREE.ColorRepresentation;
+  sunGlint?: THREE.ColorRepresentation;
+  deepBlue?: THREE.ColorRepresentation;
+  shallowBlue?: THREE.ColorRepresentation;
+}
+
 export type BiomeType = 'meadow' | 'stream' | 'path' | 'wheat' | 'hedge' | 'outside';
 
 /** Coordinates and margins are in diorama-local units, with north at negative Z. */
@@ -471,7 +479,7 @@ function createWaterMaterial(
     uniforms: {
       uTime: time,
       uRipples: ripples,
-      uSunDir: { value: sunDirection },
+      uSunDir: { value: sunDirection.clone() },
       uSunGlint: { value: new THREE.Color(0xffefd6).multiplyScalar(4.2) },
       uDeepBlue: { value: new THREE.Color(0x1b6d96) },
       uShallowBlue: { value: new THREE.Color(0x5ec2cf) },
@@ -639,6 +647,15 @@ export class PastureDiorama {
   /** Pass the same color to the scene background when changing the paper. */
   setPaperColor(color: THREE.ColorRepresentation): void {
     this.paperColor.value.set(color);
+  }
+
+  setWaterLighting(lighting: WaterLighting): void {
+    const u = this.waterMesh.material.uniforms;
+    if (lighting.sunDirection) u.uSunDir.value.copy(lighting.sunDirection).normalize();
+    if (lighting.skyColor !== undefined) u.uSkyColor.value.set(lighting.skyColor);
+    if (lighting.sunGlint !== undefined) u.uSunGlint.value.set(lighting.sunGlint);
+    if (lighting.deepBlue !== undefined) u.uDeepBlue.value.set(lighting.deepBlue);
+    if (lighting.shallowBlue !== undefined) u.uShallowBlue.value.set(lighting.shallowBlue);
   }
 
   /** 原地写入地面云影槽位（x, z, radius, fadeOpacity），不产生每帧垃圾。 */
