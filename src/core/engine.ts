@@ -4,6 +4,7 @@ import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { STAGE_ENVELOPE_GLSL } from '../world/diorama';
 
 export interface EngineOptions {
   container: HTMLElement;
@@ -60,6 +61,7 @@ export class Engine {
   private frameInterval = 0;
 
   private postProcessingEnabled: boolean;
+  private stageClipUniform: THREE.IUniform<number> = { value: 3 };
   private composer: EffectComposer | null = null;
   private renderPass: RenderPass | null = null;
   private aoPass: GTAOPass | null = null;
@@ -136,6 +138,11 @@ export class Engine {
     this.syncLoop();
   }
 
+  /** 绑定牧场 3 阶扩张进度 uniform，让 GTAO 覆写通道同步裁剪未开放区域，避免画纸出现半透明鬼影。 */
+  setStageClipUniform(uniform: THREE.IUniform<number>): void {
+    this.stageClipUniform = uniform;
+  }
+
   /** 是否启用后期管线（运行时切换立即生效）。 */
   setPostProcessing(enabled: boolean): void {
     if (this.postProcessingEnabled === enabled) return;
@@ -190,6 +197,40 @@ export class Engine {
 
     // 接触阴影：让蹄子、桥柱与石头稳稳贴地；省电模式下关闭。
     this.aoPass = new GTAOPass(this.scene, camera, size.x, size.y);
+    const applyAoStageClip = (mat: THREE.Material | undefined) => {
+      if (!mat) return;
+      const prevCompile = mat.onBeforeCompile;
+      mat.onBeforeCompile = (shader, renderer) => {
+        prevCompile?.call(mat, shader, renderer);
+        shader.uniforms.uExpansionProgress = this.stageClipUniform;
+        shader.vertexShader = 'varying vec2 vStageXZ;\n' + shader.vertexShader;
+        shader.vertexShader = shader.vertexShader.replace('#include <project_vertex>', `
+          vec4 stageWorldPos = vec4(transformed, 1.0);
+          #ifdef USE_INSTANCING
+            stageWorldPos = instanceMatrix * stageWorldPos;
+          #endif
+          stageWorldPos = modelMatrix * stageWorldPos;
+          vStageXZ = stageWorldPos.xz;
+          #include <project_vertex>
+        `);
+        shader.fragmentShader = `
+          uniform float uExpansionProgress;
+          varying vec2 vStageXZ;
+          ${STAGE_ENVELOPE_GLSL}
+        ` + shader.fragmentShader;
+        shader.fragmentShader = shader.fragmentShader.replace('#include <clipping_planes_fragment>', `
+          #include <clipping_planes_fragment>
+          if (uExpansionProgress < 2.999 && dioramaStageEnvelope(vStageXZ, uExpansionProgress) < 0.04) discard;
+        `);
+      };
+      mat.needsUpdate = true;
+    };
+    const aoInternal = this.aoPass as unknown as {
+      normalMaterial?: THREE.Material;
+      depthMaterial?: THREE.Material;
+    };
+    applyAoStageClip(aoInternal.normalMaterial);
+    applyAoStageClip(aoInternal.depthMaterial);
     // GTAOPass 使用实心 MeshNormalMaterial 全局覆写场景，会丢失自定义 discard / alphaTest 镂空，
     // 导致短绒壳、花叶卡片、半透明云朵与天球在物体外围形成“半透明薄膜”假影；覆写阶段临时跳过它们。
     const origRenderOverride = this.aoPass.renderOverride.bind(this.aoPass);

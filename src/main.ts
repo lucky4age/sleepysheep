@@ -405,6 +405,7 @@ const diorama = new PastureDiorama({
   sunDirection: initialFrame.lightDirection,
   initialStage: expansionStage,
 });
+engine.setStageClipUniform(diorama.getExpansionProgressUniform());
 engine.scene.add(diorama.group);
 
 const props = new PastureProps(
@@ -412,6 +413,7 @@ const props = new PastureProps(
   environmentTarget.texture,
   diorama.getExpansionProgressUniform(),
 );
+props.setPaperColor(initialFrame.paperColor);
 props.setSunDirection(initialFrame.lightDirection);
 if (initialPowerSave) props.setGrassDensityScale(0.55);
 diorama.setCloudShadows(props.getCloudShadows());
@@ -863,6 +865,7 @@ const applyDayNightFrame = (frame: DayNightFrame) => {
   waterLightingPayload.shallowBlue = frame.waterShallowBlue;
   diorama.setWaterLighting(waterLightingPayload);
 
+  props.setPaperColor(frame.paperColor);
   props.setSunDirection(frame.lightDirection);
   cloudPalettePayload.lit = frame.cloudLit;
   cloudPalettePayload.shade = frame.cloudShade;
@@ -922,6 +925,7 @@ debugConsole = new DebugConsole({
       powerSave: engine.isPowerSave(),
       postProcessing: engine.isPostProcessingEnabled(),
       avgPlantGrowth,
+      placingType: placementController.getPlacingType(),
     };
   },
   onSetPlantGrowth: (progress) => {
@@ -934,30 +938,42 @@ debugConsole = new DebugConsole({
     syncEnvironmentSpots();
     scheduleSave();
   },
-  onQuickSpawnDecoration: (type) => {
-    const spot = findDebugSpotForDecoration(type);
-    if (!spot) return '当前草地空位不足，可先切到更高阶段再试';
-    const seed = createDecorationSeed();
-    const growthProgress = isPlantDecorationType(type) ? 0 : 1;
-    const yaw = Math.random() * Math.PI * 2;
-    decorations.addDecoration({
-      id: createDecorationId(type),
-      type,
-      x: spot.x,
-      z: spot.z,
-      yaw,
-      seed,
-      growthProgress,
-      removable: true,
-    }, true);
-    props.addGrassImpulse(spot.x, spot.z, 1.0);
-    syncEnvironmentSpots();
-    worldPanels?.refresh();
-    scheduleSave();
+  onTogglePlaceDecoration: (type) => {
+    if (placementController.getPlacingType() === type) {
+      placementController.cancelPlacement();
+      return '已退出测试摆放模式';
+    }
+    sheepToolbar.hide();
+    codexPanel?.close();
+    worldPanels?.close();
     const item = getDecorationCatalogItem(type);
-    return isPlantDecorationType(type)
-      ? `已种下「${item.name}」幼苗 (seed ${seed % 10000})`
-      : `已摆放「${item.name}」`;
+    placementController.startPlacement(type, {
+      continuous: true,
+      hintText: `摆放「${item.name}」· 左键点击草地连续放置 · 右键或 Esc 退出`,
+      onPlace: (placedType, x, z, yaw) => {
+        const seed = createDecorationSeed();
+        const growthProgress = isPlantDecorationType(placedType) ? 0 : 1;
+        decorations.addDecoration({
+          id: createDecorationId(placedType),
+          type: placedType,
+          x,
+          z,
+          yaw,
+          seed,
+          growthProgress,
+          removable: true,
+        }, true);
+        props.addGrassImpulse(x, z, 1.0);
+        syncEnvironmentSpots();
+        worldPanels?.refresh();
+        debugConsole?.refresh();
+        scheduleSave();
+      },
+      onEnd: () => {
+        debugConsole?.refresh();
+      },
+    });
+    return `摆放中：${item.name}（在左侧草地点击即可放置，右键或 Esc 退出）`;
   },
   onSpawnThreeSakuraSaplings: () => {
     const placed: Array<{ x: number; z: number; minGap: number }> = [];

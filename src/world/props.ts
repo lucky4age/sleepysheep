@@ -481,6 +481,7 @@ export class PastureProps {
   private readonly sheepShake = new Uint8Array(12);
 
   private readonly expansionProgress: THREE.IUniform<number>;
+  private readonly stagePaperColor = { value: new THREE.Color(0xf7f4ec) };
 
   constructor(
     field: DioramaField,
@@ -557,6 +558,11 @@ export class PastureProps {
     this.cloudSunDir.value.copy(dir).normalize();
   }
 
+  /** 同步昼夜画纸底色，让未开放边界处的草木平滑渐隐融入背景纸面。 */
+  setPaperColor(color: THREE.ColorRepresentation): void {
+    this.stagePaperColor.value.set(color);
+  }
+
   /** 覆盖云朵的线性 HDR 配色（lit / shade / rim），供昼夜流转使用。 */
   setCloudPalette(palette: CloudPalette): void {
     if (palette.lit !== undefined) this.cloudLitColor.value.set(palette.lit);
@@ -631,8 +637,9 @@ export class PastureProps {
     return geometry;
   }
 
-  private applyStageClip(shader: THREE.WebGLProgramParametersWithUniforms): void {
+  private applyStageClip(shader: THREE.WebGLProgramParametersWithUniforms, clipOnly = false): void {
     shader.uniforms.uExpansionProgress = this.expansionProgress;
+    shader.uniforms.uStagePaperColor = this.stagePaperColor;
     shader.vertexShader = 'varying vec2 vStageXZ;\n' + shader.vertexShader;
     shader.vertexShader = shader.vertexShader.replace('#include <project_vertex>', `
       vec4 stageWorldPos = vec4(transformed, 1.0);
@@ -645,13 +652,25 @@ export class PastureProps {
     `);
     shader.fragmentShader = `
       uniform float uExpansionProgress;
+      uniform vec3 uStagePaperColor;
       varying vec2 vStageXZ;
       ${STAGE_ENVELOPE_GLSL}
     ` + shader.fragmentShader;
     shader.fragmentShader = shader.fragmentShader.replace('#include <clipping_planes_fragment>', `
       #include <clipping_planes_fragment>
-      if (uExpansionProgress < 2.999 && dioramaStageEnvelope(vStageXZ, uExpansionProgress) < -0.14) discard;
+      if (uExpansionProgress < 2.999 && dioramaStageEnvelope(vStageXZ, uExpansionProgress) < 0.02) discard;
     `);
+    if (!clipOnly) {
+      shader.fragmentShader = shader.fragmentShader.replace('#include <dithering_fragment>', `
+        #include <dithering_fragment>
+        if (uExpansionProgress < 2.999) {
+          float stageEnv = dioramaStageEnvelope(vStageXZ, uExpansionProgress);
+          float stageFade = smoothstep(0.02, 0.88, stageEnv);
+          vec3 stagePaper = linearToOutputTexel(vec4(uStagePaperColor, 1.0)).rgb;
+          gl_FragColor.rgb = mix(stagePaper, gl_FragColor.rgb, stageFade);
+        }
+      `);
+    }
   }
 
   private clay(color: THREE.ColorRepresentation, roughness = 0.92, envMapIntensity?: number): THREE.MeshStandardMaterial {
@@ -998,7 +1017,10 @@ export class PastureProps {
     // r172 GTAO uses a shared scene.overrideMaterial. Draw this one mesh with the
     // matching deformed normal material, then skip its undeformed override draw.
     const normalMaterial = new THREE.MeshNormalMaterial({ side: THREE.DoubleSide });
-    normalMaterial.onBeforeCompile = shader => this.applyGrassDeformation(shader);
+    normalMaterial.onBeforeCompile = shader => {
+      this.applyGrassDeformation(shader);
+      this.applyStageClip(shader, true);
+    };
     this.materials.add(normalMaterial);
     let normalPassCount = 0;
     mesh.onBeforeRender = (renderer, scene, camera, geom, override, group) => {
