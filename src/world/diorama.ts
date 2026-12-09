@@ -30,6 +30,7 @@ const PATH_CORE = 0.25;
 const PATH_EDGE = 0.46;
 const PATH_BOUNDARY = (PATH_CORE + PATH_EDGE) / 2;
 const DEFAULT_PAPER = 0xf7f4ec;
+const MAX_CLOUD_SHADOWS = 6;
 
 const ISLAND = 0;
 const STREAM = 1;
@@ -345,6 +346,8 @@ const FIELD_FRAGMENT = /* glsl */ `
 
 function createTerrainMaterial(
   paperColor: THREE.IUniform<THREE.Color>,
+  cloudShadows: THREE.IUniform<THREE.Vector4[]>,
+  cloudShadowTint: THREE.IUniform<THREE.Color> = { value: new THREE.Color(0x889ab3) },
 ): THREE.MeshStandardMaterial {
   const material = new THREE.MeshStandardMaterial({ roughness: 0.92, metalness: 0 });
   const palette = {
@@ -357,7 +360,11 @@ function createTerrainMaterial(
     uBedDeep: { value: new THREE.Color(0x4f7578) },
   };
   material.onBeforeCompile = (shader) => {
-    Object.assign(shader.uniforms, palette, { uPaperColor: paperColor });
+    Object.assign(shader.uniforms, palette, {
+      uPaperColor: paperColor,
+      uCloudShadows: cloudShadows,
+      uCloudShadowTint: cloudShadowTint,
+    });
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `
         #include <common>
@@ -378,6 +385,8 @@ function createTerrainMaterial(
         varying vec2 vDioramaBiome;
         uniform vec3 uPaperColor;
         uniform vec3 uGrassShade, uGrassLight, uSand, uWheat, uHedge, uBed, uBedDeep;
+        uniform vec4 uCloudShadows[${MAX_CLOUD_SHADOWS}];
+        uniform vec3 uCloudShadowTint;
       `)
       .replace('#include <color_fragment>', `
         #include <color_fragment>
@@ -424,6 +433,18 @@ function createTerrainMaterial(
         terrain = mix(terrain, bed, wetBank);
         terrain = mix(terrain, sand * mix(1.0, 0.78, wetBank), path);
         diffuseColor.rgb *= terrain;
+
+        // 有机柔边云影：沿太阳斜射投到地面，用噪声轻扰边界，随云朵滑过草甸。
+        float cloudShade = 0.0;
+        for (int i = 0; i < ${MAX_CLOUD_SHADOWS}; i++) {
+          vec4 cs = uCloudShadows[i];
+          if (cs.w <= 0.001) continue;
+          vec2 cd = (p - cs.xy) / vec2(cs.z * 1.35, cs.z * 0.90);
+          float cWarp = (dioramaNoise(p * 0.55 + cs.xy * 0.18) - 0.5) * 0.24;
+          float csVal = 1.0 - smoothstep(0.22, 1.08, length(cd) + cWarp);
+          cloudShade = max(cloudShade, csVal * cs.w);
+        }
+        diffuseColor.rgb *= mix(vec3(1.0), uCloudShadowTint, cloudShade * 0.42);
       `)
       .replace('#include <dithering_fragment>', `
         #include <dithering_fragment>
@@ -577,13 +598,20 @@ export class PastureDiorama {
   private readonly waterRipples = {
     value: Array.from({ length: MAX_WATER_RIPPLES }, () => new THREE.Vector4(0, 0, -10, 0)),
   };
+  private readonly cloudShadows = {
+    value: Array.from({ length: MAX_CLOUD_SHADOWS }, () => new THREE.Vector4(0, 0, 1, 0)),
+  };
+  private readonly cloudShadowTint = { value: new THREE.Color(0x889ab3) };
   private rippleCursor = 0;
 
   constructor(options?: { paperColor?: THREE.ColorRepresentation; sunDirection?: THREE.Vector3 }) {
     if (options?.paperColor !== undefined) this.setPaperColor(options.paperColor);
     const { geometry, field } = buildTerrain();
     this.field = field;
-    this.terrainMesh = new THREE.Mesh(geometry, createTerrainMaterial(this.paperColor));
+    this.terrainMesh = new THREE.Mesh(
+      geometry,
+      createTerrainMaterial(this.paperColor, this.cloudShadows, this.cloudShadowTint),
+    );
     this.terrainMesh.receiveShadow = true;
     this.waterMesh = new THREE.Mesh(
       buildWater(geometry),
@@ -611,6 +639,18 @@ export class PastureDiorama {
   /** Pass the same color to the scene background when changing the paper. */
   setPaperColor(color: THREE.ColorRepresentation): void {
     this.paperColor.value.set(color);
+  }
+
+  /** 原地写入地面云影槽位（x, z, radius, fadeOpacity），不产生每帧垃圾。 */
+  setCloudShadows(shadows: ReadonlyArray<THREE.Vector4>): void {
+    const count = Math.min(this.cloudShadows.value.length, shadows.length);
+    for (let i = 0; i < count; i++) this.cloudShadows.value[i].copy(shadows[i]);
+    for (let i = count; i < this.cloudShadows.value.length; i++) this.cloudShadows.value[i].w = 0;
+  }
+
+  /** 覆盖云影色调（预留昼夜流转）。 */
+  setCloudShadowTint(color: THREE.ColorRepresentation): void {
+    this.cloudShadowTint.value.set(color);
   }
 
   dispose(): void {

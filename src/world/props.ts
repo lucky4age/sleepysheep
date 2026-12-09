@@ -8,6 +8,18 @@ const V = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
 // One wood texture repeat per ~0.42 world units; grain runs along the loft axis.
 const WOOD_UV_REPEAT = 0.42;
 
+/** 地面云影槽位上限；与地形 Shader 中的 uCloudShadows 数组长度保持一致。 */
+export const MAX_CLOUD_SHADOWS = 6;
+
+/** 云朵明暗配色，预留昼夜流转接口（线性 HDR 空间）。 */
+export interface CloudPalette {
+  lit?: THREE.ColorRepresentation;
+  shade?: THREE.ColorRepresentation;
+  rim?: THREE.ColorRepresentation;
+}
+
+const CLOUD_BOUND = 15.5;
+
 /** Closed ring lofts with per-face normals. Rings run counterclockwise about the spine. */
 class Carving {
   private positions: number[] = [];
@@ -279,6 +291,10 @@ interface DaisyState {
 interface CloudState {
   group: THREE.Group;
   speed: number;
+  baseY: number;
+  baseScale: number;
+  shadowRadius: number;
+  phase: number;
 }
 
 // Paint several small sprigs into each stamp so the silhouette has gaps even at close range.
@@ -445,6 +461,13 @@ export class PastureProps {
   private readonly lobes: Record<FoliageKind, CrownLobe[]> = { cherry: [], green: [], hedge: [] };
   private readonly canopies: Canopy[] = [];
   private readonly clouds: CloudState[] = [];
+  private readonly cloudSunDir = { value: new THREE.Vector3(-13, 8.5, 6.5).normalize() };
+  private readonly cloudLitColor = { value: new THREE.Color().setRGB(2.48, 2.32, 2.06) };
+  private readonly cloudShadeColor = { value: new THREE.Color().setRGB(1.16, 1.26, 1.44) };
+  private readonly cloudRimColor = { value: new THREE.Color().setRGB(2.82, 2.54, 2.08) };
+  private readonly cloudShadows: THREE.Vector4[] = Array.from(
+    { length: MAX_CLOUD_SHADOWS }, () => new THREE.Vector4(0, 0, 1, 0),
+  );
   private readonly dummy = new THREE.Object3D();
   private readonly tint = new THREE.Color();
 
@@ -485,10 +508,32 @@ export class PastureProps {
 
     this.updatePetals(dt, elapsed);
 
-
     for (const cloud of this.clouds) {
       cloud.group.position.x += cloud.speed * dt;
-      if (cloud.group.position.x > 13.5) cloud.group.position.x = -13.5;
+      if (cloud.group.position.x > CLOUD_BOUND) cloud.group.position.x = -CLOUD_BOUND;
+    }
+    this.syncClouds(elapsed);
+  }
+
+  /** 云朵漂浮、边界平滑缩放与地面云影同步；buildClouds 末尾同样调用一次以覆盖首帧。 */
+  private syncClouds(elapsed: number): void {
+    const sun = this.cloudSunDir.value;
+    const projFactor = 0.52 / Math.max(sun.y, 0.35);
+    for (let i = 0; i < this.clouds.length; i++) {
+      const cloud = this.clouds[i];
+      cloud.group.position.y = cloud.baseY + Math.sin(elapsed * 0.45 + cloud.phase) * 0.14;
+      // 仅在左右极远处边界平滑缩放进出，避免瞬移；全程保持可见不随视角消失。
+      const edgeDist = CLOUD_BOUND - Math.abs(cloud.group.position.x);
+      const edgeFade = THREE.MathUtils.smoothstep(edgeDist, 0.0, 3.4);
+      cloud.group.scale.setScalar(Math.max(0.001, cloud.baseScale * edgeFade));
+      cloud.group.visible = edgeFade > 0.004;
+      // 地面柔和流动云影始终沿太阳斜射方向滑过草甸。
+      const sx = cloud.group.position.x - cloud.group.position.y * sun.x * projFactor;
+      const sz = cloud.group.position.z - cloud.group.position.y * sun.z * projFactor;
+      this.cloudShadows[i].set(sx, sz, cloud.shadowRadius, edgeFade);
+    }
+    for (let i = this.clouds.length; i < this.cloudShadows.length; i++) {
+      this.cloudShadows[i].w = 0;
     }
   }
 
@@ -500,6 +545,19 @@ export class PastureProps {
 
   setSunDirection(dir: THREE.Vector3): void {
     this.grassUniforms.uSunDir.value.copy(dir).normalize();
+    this.cloudSunDir.value.copy(dir).normalize();
+  }
+
+  /** 覆盖云朵的线性 HDR 配色（lit / shade / rim），供昼夜流转使用。 */
+  setCloudPalette(palette: CloudPalette): void {
+    if (palette.lit !== undefined) this.cloudLitColor.value.set(palette.lit);
+    if (palette.shade !== undefined) this.cloudShadeColor.value.set(palette.shade);
+    if (palette.rim !== undefined) this.cloudRimColor.value.set(palette.rim);
+  }
+
+  /** 返回逐帧原地更新的云影槽位（x, z, radius, fadeOpacity）。 */
+  getCloudShadows(): ReadonlyArray<THREE.Vector4> {
+    return this.cloudShadows;
   }
 
   /** 触发一圈从 (x, z) 向外扩散的温柔草浪/麦浪压痕波纹。 */
@@ -1590,96 +1648,208 @@ export class PastureProps {
   // -------------------------------------------------------------------- clouds
 
   private buildClouds(): void {
-    const sphere = this.keep(new THREE.SphereGeometry(1, 32, 22));
-    const noise = `
-      float cloudHash(vec3 p) {
-        p = fract(p * 0.1031);
-        p += dot(p, p.yxz + 33.33);
-        return fract((p.x + p.y) * p.z);
-      }
-      float cloudNoise(vec3 p) {
-        vec3 i = floor(p), f = fract(p);
-        f = f*f*(3.0-2.0*f);
-        vec4 a = vec4(cloudHash(i), cloudHash(i+vec3(1,0,0)),
-                      cloudHash(i+vec3(0,1,0)), cloudHash(i+vec3(1,1,0)));
-        i.z += 1.0;
-        vec4 b = vec4(cloudHash(i), cloudHash(i+vec3(1,0,0)),
-                      cloudHash(i+vec3(0,1,0)), cloudHash(i+vec3(1,1,0)));
-        vec4 v = mix(a,b,f.z);
-        return mix(mix(v.x,v.y,f.x), mix(v.z,v.w,f.x), f.y);
-      }
-      varying vec3 vFiber;
-      varying vec3 vCloudNormal;
-      varying vec3 vEye;
-      varying float vHeight;
-    `;
-    const material = new THREE.ShaderMaterial({
-      transparent: true,
-      depthWrite: false,
-      uniforms: {
-        milk: { value: new THREE.Color('#FFFDF9') },
-        shade: { value: new THREE.Color('#E8E3DC') },
-      },
-      vertexShader: noise + `
-        void main() {
-          vFiber = position * 2.1 + instanceMatrix[3].xyz * 1.3;
-          float billow = cloudNoise(vFiber) + 0.32 * cloudNoise(vFiber * 2.2);
-          vec4 puff = instanceMatrix * vec4(position * (0.9 + 0.19 * billow), 1.0);
-          vHeight = puff.y;
-          vec4 mv = modelViewMatrix * puff;
-          vEye = -mv.xyz;
-          vCloudNormal = normalMatrix * (transpose(inverse(mat3(instanceMatrix))) * normal);
-          gl_Position = projectionMatrix * mv;
-        }
-      `,
-      fragmentShader: noise + `
-        uniform vec3 milk, shade;
-        void main() {
-          float fiber = cloudNoise(vFiber * 1.3) * 0.74 + cloudNoise(vFiber * 3.1) * 0.26;
-          float eyeDist = length(vEye);
-          float camFade = smoothstep(2.8, 6.4, eyeDist);
-          float facing = max(dot(normalize(vEye), normalize(vCloudNormal)), 0.0);
-          float density = smoothstep(0.06, 0.76, facing + (fiber - 0.5) * 0.26) * camFade;
-          float sunlight = smoothstep(-0.55, 0.40, vHeight + (fiber - 0.5) * 0.52);
-          // Stay in linear HDR space so OutputPass applies ACES & sRGB once cleanly.
-          gl_FragColor = vec4(mix(shade, milk, sunlight) * 1.12, density * 0.94);
-        }
-      `,
-    });
-    // r172 uses a separate depth material in the directional-light shadow pass.
-    const shadowOnly = new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false });
-    this.materials.add(material).add(shadowOnly);
-    for (let c = 0; c < 4; c++) {
+    // 局部包围盒轻量 3D 体积云 Raymarching：
+    // 多个云团在 3D 空间 Smooth-Union 平滑融合 + 3 层 FBM 绒絮噪点 + Beer-Lambert 阳光透射吸收，
+    // 呈现出真正的半透明绒状蓬松云朵——无几何球缝、无碎纸片、俯视平视皆具柔和立体体积感。
+    const boxHalf = new THREE.Vector3(2.2, 1.25, 1.55);
+    const boxGeom = this.keep(new THREE.BoxGeometry(boxHalf.x * 2, boxHalf.y * 2, boxHalf.z * 2));
+
+    const createVolumeCloudMaterial = (seed: number, flipX: number) => {
+      const mat = new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite: false,
+        depthTest: true,
+        side: THREE.BackSide,
+        uniforms: {
+          uTime: this.time,
+          uSunDir: this.cloudSunDir,
+          uLit: this.cloudLitColor,
+          uShade: this.cloudShadeColor,
+          uRim: this.cloudRimColor,
+          uBoxHalf: { value: boxHalf },
+          uSeed: { value: seed },
+          uFlipX: { value: flipX },
+        },
+        vertexShader: /* glsl */ `
+          varying vec3 vLocalPos;
+          varying vec3 vCamLocal;
+          varying float vEyeDist;
+          void main() {
+            vLocalPos = position;
+            vec4 worldPos = modelMatrix * vec4(position, 1.0);
+            vEyeDist = length(cameraPosition - worldPos.xyz);
+            vCamLocal = (inverse(modelMatrix) * vec4(cameraPosition, 1.0)).xyz;
+            gl_Position = projectionMatrix * viewMatrix * worldPos;
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform float uTime, uSeed, uFlipX;
+          uniform vec3 uSunDir, uLit, uShade, uRim, uBoxHalf;
+          varying vec3 vLocalPos;
+          varying vec3 vCamLocal;
+          varying float vEyeDist;
+
+          float cHash(vec3 p) {
+            p = fract(p * 0.1031);
+            p += dot(p, p.yzx + 33.33);
+            return fract((p.x + p.y) * p.z);
+          }
+
+          float cNoise(vec3 p) {
+            vec3 i = floor(p), f = fract(p);
+            f = f * f * (3.0 - 2.0 * f);
+            vec4 a = vec4(cHash(i), cHash(i + vec3(1, 0, 0)),
+                          cHash(i + vec3(0, 1, 0)), cHash(i + vec3(1, 1, 0)));
+            i.z += 1.0;
+            vec4 b = vec4(cHash(i), cHash(i + vec3(1, 0, 0)),
+                          cHash(i + vec3(0, 1, 0)), cHash(i + vec3(1, 1, 0)));
+            vec4 v = mix(a, b, f.z);
+            return mix(mix(v.x, v.y, f.x), mix(v.z, v.w, f.x), f.y);
+          }
+
+          // 3 层 3D FBM：大绒块 + 中棉絮 + 细腻毛绒边缘。
+          float cFbm(vec3 p) {
+            float v = 0.56 * cNoise(p);
+            v += 0.29 * cNoise(p * 2.13 + vec3(13.1, 7.4, 5.2));
+            v += 0.15 * cNoise(p * 4.45 + vec3(2.7, 19.3, 11.8));
+            return v;
+          }
+
+          float smin(float a, float b, float k) {
+            float h = clamp(0.5 + 0.5 * (b - a) / k, 0.0, 1.0);
+            return mix(b, a, h) - k * h * (1.0 - h);
+          }
+
+          float ellipSdf(vec3 p, vec3 c, vec3 r) {
+            vec3 q = (p - c) / r;
+            return (length(q) - 1.0) * min(r.x, min(r.y, r.z));
+          }
+
+          // 局部 3D 云密度：不规则平滑融合积云骨架 + 细腻绒絮边缘侵蚀。
+          float sampleDensity(vec3 p) {
+            vec3 q = vec3(p.x * uFlipX, p.y, p.z);
+            // 7 个错落云团平滑融合，呈平底蓬顶、带小云尾的自然轮廓。
+            float d = ellipSdf(q, vec3(-0.08, 0.14, 0.02), vec3(0.84, 0.62, 0.72));
+            d = smin(d, ellipSdf(q, vec3(0.66, 0.04, -0.06), vec3(0.68, 0.48, 0.58)), 0.36);
+            d = smin(d, ellipSdf(q, vec3(-0.74, -0.02, 0.10), vec3(0.66, 0.44, 0.56)), 0.36);
+            d = smin(d, ellipSdf(q, vec3(0.18, 0.02, 0.44), vec3(0.58, 0.42, 0.48)), 0.32);
+            d = smin(d, ellipSdf(q, vec3(-0.22, 0.00, -0.42), vec3(0.56, 0.40, 0.48)), 0.32);
+            d = smin(d, ellipSdf(q, vec3(-0.34, 0.38, -0.04), vec3(0.48, 0.38, 0.44)), 0.30);
+            d = smin(d, ellipSdf(q, vec3(1.26, -0.04, 0.14), vec3(0.36, 0.26, 0.32)), 0.26);
+            // 底部略微收平，更有真实积云感。
+            float flatBottom = -(q.y + 0.42);
+            d = max(d, flatBottom - 0.18);
+
+            // 3D FBM 雕琢出撕松的绒状棉絮质感与缓慢翻涌。
+            vec3 drift = vec3(uTime * 0.11, -uTime * 0.04, uTime * 0.05) + vec3(uSeed * 7.3, uSeed * 3.1, uSeed * 5.7);
+            float fbm = cFbm(p * 1.85 + drift);
+            float wisp = cNoise(p * 5.2 - drift * 1.4);
+            float shape = -d - (0.34 - fbm * 0.52) - (0.5 - wisp) * 0.11;
+
+            // 包围盒边缘平滑归零，绝不裁出硬边。
+            vec3 edge = smoothstep(uBoxHalf, uBoxHalf * 0.72, abs(p));
+            float boxFade = edge.x * edge.y * edge.z;
+            return max(0.0, shape) * boxFade * 2.15;
+          }
+
+          vec2 rayBox(vec3 ro, vec3 rd, vec3 bHalf) {
+            vec3 invD = 1.0 / rd;
+            vec3 t0 = (-bHalf - ro) * invD;
+            vec3 t1 = (bHalf - ro) * invD;
+            vec3 tmin = min(t0, t1);
+            vec3 tmax = max(t0, t1);
+            float nearT = max(max(tmin.x, tmin.y), tmin.z);
+            float farT = min(min(tmax.x, tmax.y), tmax.z);
+            return vec2(max(nearT, 0.0), farT);
+          }
+
+          void main() {
+            vec3 ro = vCamLocal;
+            vec3 rd = normalize(vLocalPos - vCamLocal);
+            vec2 hit = rayBox(ro, rd, uBoxHalf);
+            if (hit.y <= hit.x) discard;
+
+            const int STEPS = 22;
+            float marchLen = hit.y - hit.x;
+            float stepSize = marchLen / float(STEPS);
+            // 轻量蓝噪式抖动消除分层条纹。
+            float jitter = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233)) + uSeed * 19.1) * 43758.5453);
+            float t = hit.x + jitter * stepSize;
+
+            vec3 sunDir = normalize(uSunDir);
+            float cosTheta = dot(rd, sunDir);
+            float forwardScatter = pow(max(cosTheta, 0.0), 4.0) * 0.42;
+
+            vec3 accumColor = vec3(0.0);
+            float transmittance = 1.0;
+
+            for (int i = 0; i < STEPS; i++) {
+              vec3 pos = ro + rd * t;
+              float dens = sampleDensity(pos);
+              if (dens > 0.01) {
+                // 沿太阳方向 2 步光路吸收，形成饱满立体的顶亮底柔明暗层次。
+                float d1 = sampleDensity(pos + sunDir * 0.26);
+                float d2 = sampleDensity(pos + sunDir * 0.62);
+                float lightDepth = (d1 * 0.28 + d2 * 0.42);
+                float sunTrans = exp(-lightDepth * 1.45);
+                // 柔和高度天光与棉花糖柔光散射（Powder 效应）。
+                float heightLight = smoothstep(-0.48, 0.55, pos.y);
+                float lightMix = clamp(sunTrans * 0.78 + heightLight * 0.28, 0.0, 1.0);
+                vec3 scatterCol = mix(uShade, uLit, lightMix);
+                scatterCol += uRim * (forwardScatter * sunTrans * 0.55);
+
+                float stepAlpha = 1.0 - exp(-dens * stepSize * 1.55);
+                accumColor += transmittance * scatterCol * stepAlpha;
+                transmittance *= (1.0 - stepAlpha);
+                if (transmittance < 0.03) break;
+              }
+              t += stepSize;
+            }
+
+            float camFade = smoothstep(2.6, 6.8, vEyeDist);
+            float alpha = clamp((1.0 - transmittance) * 0.90 * camFade, 0.0, 0.92);
+            if (alpha < 0.006) discard;
+            // 解除预乘后交给 NormalBlending，线性 HDR 由 OutputPass 统一 ACES + sRGB。
+            vec3 finalCol = accumColor / max(1.0 - transmittance, 0.001);
+            gl_FragColor = vec4(finalCol, alpha);
+          }
+        `,
+      });
+      this.materials.add(mat);
+      return mat;
+    };
+
+    // 预设 5 条错落航道：高低大小错落，全程可见不消失。
+    const tracks: Array<{ x: number; y: number; z: number; scale: number; speed: number }> = [
+      { x: -11.2, y: 6.2, z: -7.4, scale: 1.08, speed: 0.18 },
+      { x: -3.4, y: 5.6, z: 2.0, scale: 0.88, speed: 0.21 },
+      { x: 2.6, y: 6.8, z: -4.8, scale: 1.12, speed: 0.15 },
+      { x: 8.6, y: 5.4, z: 5.6, scale: 0.84, speed: 0.19 },
+      { x: -7.6, y: 5.9, z: -1.8, scale: 0.94, speed: 0.17 },
+    ];
+
+    tracks.forEach((track, idx) => {
       const group = new THREE.Group();
-      group.position.set(
-        -10 + c * 6.5 + (this.rng() - 0.5) * 2,
-        6.2 + this.rng() * 1.2,
-        -5 + this.rng() * 10,
-      );
-      const puffs = 4 + Math.floor(this.rng() * 3);
-      const tufts = new THREE.InstancedMesh(sphere, material, puffs);
-      tufts.userData.skipAO = true;
-      const pose = new THREE.Object3D();
-      for (let p = 0; p < puffs; p++) {
-        const angle = (p / puffs) * TAU + this.rng() * 0.6;
-        const spread = 0.5 + this.rng() * 0.9;
-        pose.position.set(
-          Math.cos(angle) * spread * 0.83,
-          (this.rng() - 0.4) * 0.35,
-          Math.sin(angle) * spread * 0.43,
-        );
-        const radius = 0.42 + this.rng() * 0.38;
-        pose.scale.set(radius * 1.65, radius * 0.94, radius * 1.18);
-        pose.updateMatrix();
-        tufts.setMatrixAt(p, pose.matrix);
-      }
-      const proxy = new THREE.Mesh(sphere, shadowOnly);
-      proxy.scale.set(1.04, 0.32, 0.58);
-      proxy.castShadow = true;
-      group.add(tufts, proxy);
-      this.instanced.push(tufts);
+      group.position.set(track.x, track.y, track.z);
+      const flipX = idx % 2 === 0 ? 1 : -1;
+      const mat = createVolumeCloudMaterial(idx * 1.37 + 0.5, flipX);
+      const volumeMesh = new THREE.Mesh(boxGeom, mat);
+      volumeMesh.name = 'Volumetric fluffy cloud';
+      volumeMesh.userData.skipAO = true;
+      volumeMesh.castShadow = false;
+      volumeMesh.receiveShadow = false;
+      volumeMesh.renderOrder = 22 + idx;
+      group.add(volumeMesh);
       this.group.add(group);
-      this.clouds.push({ group, speed: 0.16 + this.rng() * 0.12 });
-    }
+      this.clouds.push({
+        group,
+        speed: track.speed,
+        baseY: track.y,
+        baseScale: track.scale,
+        shadowRadius: 2.25 * track.scale,
+        phase: this.rng() * TAU,
+      });
+    });
+    this.syncClouds(0);
   }
 }

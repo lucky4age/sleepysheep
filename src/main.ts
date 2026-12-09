@@ -318,6 +318,7 @@ engine.scene.add(diorama.group);
 
 const props = new PastureProps(diorama.field, environmentTarget.texture);
 props.setSunDirection(sun.position);
+diorama.setCloudShadows(props.getCloudShadows());
 props.setWaterSplashHandler((x, z, strength) => diorama.addWaterRipple(x, z, strength));
 engine.scene.add(props.group);
 
@@ -411,6 +412,7 @@ engine.onUpdate((dt, elapsed) => {
   }
   props.setSheepPositions(grassContacts);
   props.update(dt, elapsed);
+  diorama.setCloudShadows(props.getCloudShadows());
   windTrails.update(dt, elapsed);
   woolBalls.update(dt, elapsed, pastureCamera.camera);
   woolHud.update(dt);
