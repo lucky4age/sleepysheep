@@ -550,7 +550,7 @@ function createTerrainMaterial(
         #include <dithering_fragment>
         // The solid scene background bypasses tone mapping in r172.
         vec3 paper = linearToOutputTexel(vec4(uPaperColor, 1.0)).rgb;
-        float paperBlend = edgeAlpha * smoothstep(0.005, 0.028, edgeAlpha);
+        float paperBlend = smoothstep(0.08, 0.92, edgeAlpha);
         gl_FragColor.rgb = mix(paper, gl_FragColor.rgb, paperBlend);
       `);
   };

@@ -12,6 +12,7 @@ export interface DebugConsoleSnapshot {
   powerSave: boolean;
   postProcessing: boolean;
   avgPlantGrowth: number | null;
+  placingType: DecorationType | null;
 }
 
 export interface DebugConsoleOptions {
@@ -19,7 +20,7 @@ export interface DebugConsoleOptions {
   getSnapshot: () => DebugConsoleSnapshot;
   onSetPlantGrowth: (progress: number) => void;
   onAdvancePlantGrowth: (seconds: number) => void;
-  onQuickSpawnDecoration: (type: DecorationType) => string;
+  onTogglePlaceDecoration: (type: DecorationType) => string;
   onSpawnThreeSakuraSaplings: () => string;
   onSetExpansionStage: (stage: ExpansionStage) => void;
   onAddWool: (amount: number) => void;
@@ -357,6 +358,7 @@ export class DebugConsole {
   private readonly hourVal: HTMLSpanElement;
   private readonly stageButtons = new Map<ExpansionStage, HTMLButtonElement>();
   private readonly timeButtons = new Map<TimeMode, HTMLButtonElement>();
+  private readonly placeButtons = new Map<DecorationType, HTMLButtonElement>();
   private readonly postBtn: HTMLButtonElement;
   private readonly powerBtn: HTMLButtonElement;
   private readonly resetBtn: HTMLButtonElement;
@@ -485,11 +487,13 @@ export class DebugConsole {
       ['windmill', '木风车'],
     ];
     for (const [type, label] of decoList) {
-      decoGrid.append(this.button(label, () => {
-        const msg = this.options.onQuickSpawnDecoration(type);
+      const btn = this.button(label, () => {
+        const msg = this.options.onTogglePlaceDecoration(type);
         this.refresh();
         this.setStatus(msg);
-      }));
+      });
+      this.placeButtons.set(type, btn);
+      decoGrid.append(btn);
     }
     plantSec.append(decoGrid);
     body.append(plantSec);
@@ -738,6 +742,11 @@ export class DebugConsole {
     }
     for (const [mode, btn] of this.timeButtons) {
       btn.classList.toggle('dc-btn--active', mode === snap.timeMode);
+    }
+    for (const [type, btn] of this.placeButtons) {
+      const active = type === snap.placingType;
+      btn.classList.toggle('dc-btn--active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
     this.postBtn.classList.toggle('dc-btn--active', snap.postProcessing);
     this.powerBtn.classList.toggle('dc-btn--active', snap.powerSave);

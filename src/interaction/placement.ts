@@ -42,6 +42,17 @@ interface ActiveDrag {
   returnElapsed: number;
 }
 
+export interface StartPlacementOptions {
+  /** 连续摆放模式：左键落位后继续留在场景内摆放下一个，直到右键或 Esc 退出 */
+  continuous?: boolean;
+  /** 覆盖默认落位回调（例如调试台免费测试摆放，不扣库存） */
+  onPlace?: (type: DecorationType, x: number, z: number, yaw: number) => void;
+  /** 摆放结束或取消时回调（用于同步调试按钮高亮态） */
+  onEnd?: () => void;
+  /** 自定义底部提示胶囊文案 */
+  hintText?: string;
+}
+
 interface PlacementState {
   type: DecorationType;
   preview: DecorationPreview;
@@ -49,6 +60,9 @@ interface PlacementState {
   x: number;
   z: number;
   valid: boolean;
+  continuous: boolean;
+  onPlace?: (type: DecorationType, x: number, z: number, yaw: number) => void;
+  onEnd?: () => void;
 }
 
 const HOLD_SECONDS = 0.5;
@@ -158,8 +172,8 @@ export class DecorationPlacementController {
     return true;
   }
 
-  /** 从园艺小推车进入新摆放模式，显示底部克制提示胶囊与半透明预览。 */
-  startPlacement(type: DecorationType): void {
+  /** 从园艺小推车或调试台进入新摆放模式，显示底部克制提示胶囊与半透明预览。 */
+  startPlacement(type: DecorationType, opts: StartPlacementOptions = {}): void {
     if (this.disposed || this.drag) return;
     this.clearPlacement(false);
 
@@ -171,14 +185,23 @@ export class DecorationPlacementController {
       x: 0,
       z: 0,
       valid: false,
+      continuous: opts.continuous === true,
+      onPlace: opts.onPlace,
+      onEnd: opts.onEnd,
     };
     this.placement = placement;
     preview.group.name = `DecorationPlacement:${type}`;
     this.options.scene.add(preview.group);
 
-    this.showPill();
+    this.showPill(opts.hintText ?? (placement.continuous
+      ? '测试摆放中 · 左键点击草地连续放置 · 右键或 Esc 退出'
+      : '点击草地摆放 · 右键或 Esc 取消'));
     this.options.domElement.style.cursor = 'crosshair';
     this.refreshPlacementAim(this.lastClientX, this.lastClientY);
+  }
+
+  getPlacingType(): DecorationType | null {
+    return this.placement?.type ?? null;
   }
 
   isPlacing(): boolean {
@@ -325,9 +348,14 @@ export class DecorationPlacementController {
     this.refreshPlacementAim(clientX, clientY);
     if (!placement.valid) return;
 
-    const { type, x, z, yaw } = placement;
+    const { type, x, z, yaw, continuous, onPlace } = placement;
+    if (continuous) {
+      (onPlace ?? this.options.onPlaceNew)(type, x, z, yaw);
+      this.refreshPlacementAim(clientX, clientY);
+      return;
+    }
     this.clearPlacement(false);
-    this.options.onPlaceNew(type, x, z, yaw);
+    (onPlace ?? this.options.onPlaceNew)(type, x, z, yaw);
   }
 
   private clearPlacement(notify: boolean): void {
@@ -337,14 +365,18 @@ export class DecorationPlacementController {
     placement.preview.dispose();
     this.hidePill();
     this.options.domElement.style.cursor = '';
+    placement.onEnd?.();
     if (notify) this.options.onCancelPlacement?.();
   }
 
-  private showPill(): void {
-    if (this.pill) return;
+  private showPill(text: string): void {
+    if (this.pill) {
+      this.pill.textContent = text;
+      return;
+    }
     const pill = document.createElement('div');
     pill.id = PILL_ID;
-    pill.textContent = '点击草地摆放 · 右键或 Esc 取消';
+    pill.textContent = text;
     pill.setAttribute('aria-hidden', 'true');
     document.body.appendChild(pill);
     this.pill = pill;

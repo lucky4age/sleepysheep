@@ -520,7 +520,7 @@ export class PropFactory {
     const offset = new THREE.Vector3();
     const radial = new THREE.Vector3();
     const pose = new THREE.Object3D();
-    const innerCount = 16 + Math.floor(random()*5), outerCount = 24 + Math.floor(random()*11);
+    const innerCount = 28 + Math.floor(random()*5), outerCount = 58 + Math.floor(random()*10);
     const perLobe = innerCount + outerCount;
     const geometry = new THREE.PlaneGeometry(1, 1);
     const cards = new THREE.InstancedMesh(geometry, this.foliage[kind], lobes.length * perLobe);
@@ -539,12 +539,12 @@ export class PropFactory {
         offset.set(Math.cos(angle) * ring, y, Math.sin(angle) * ring)
           .multiply(lobe.radii).applyAxisAngle(up, lobe.yaw);
         radial.copy(offset).normalize();
-        const radiusScale = isInner ? (0.42 + random() * 0.30) : (0.84 + random() * 0.18);
+        const radiusScale = isInner ? (0.36 + random() * 0.32) : (0.82 + random() * 0.18);
         pose.position.copy(lobe.center).addScaledVector(offset, radiusScale);
         pose.quaternion.setFromUnitVectors(front, radial);
         pose.rotateZ(random() * TAU);
-        pose.rotateX((random() - 0.5) * 1.15);
-        const size = lobe.radii.z * (isInner ? (0.68 + 0.24 * random()) : (0.56 + 0.24 * random()));
+        pose.rotateX((random() - 0.5) * 0.92);
+        const size = lobe.radii.z * (isInner ? (0.78 + 0.24 * random()) : (0.62 + 0.24 * random()));
         pose.scale.set(size, size * (0.85 + random() * 0.25), size);
         pose.updateMatrix();
         cards.setMatrixAt(index, pose.matrix);
