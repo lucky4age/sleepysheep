@@ -423,12 +423,26 @@ engine.scene.add(props.group);
 const propFactory = new PropFactory({ environment: environmentTarget.texture });
 
 // 首次开局或旧存档升级时，将原生樱花树/绿树/路灯/河石/雏菊/心愿看板/园艺推车统一实体化入库。
-const initialDecorations: SavedDecoration[] = loadedSave?.worldPropsSeeded
-  ? (loadedSave.decorations ?? [])
-  : [
+const initialDecorations: SavedDecoration[] = (() => {
+  if (!loadedSave?.worldPropsSeeded) {
+    return [
       ...createDefaultWorldProps(diorama.field),
       ...(loadedSave?.decorations ?? []),
     ];
+  }
+  const savedList = loadedSave.decorations ?? [];
+  // 1:1:2 西岸樱花丘陵扩建迁移：仅刷新西岸原生植物/河石（保留东岸布局与玩家全部自购装饰）。
+  if (!savedList.some((d) => d.id === 'native-sakura-10')) {
+    const freshDefaults = createDefaultWorldProps(diorama.field);
+    const keepSaved = savedList.filter((d) => !(d.id.startsWith('native-') && d.x < -4.2));
+    const existingIds = new Set(keepSaved.map((d) => d.id));
+    const freshWest = freshDefaults.filter(
+      (d) => d.id.startsWith('native-') && d.x < -4.2 && !existingIds.has(d.id),
+    );
+    return [...keepSaved, ...freshWest];
+  }
+  return savedList;
+})();
 
 const decorations = new PastureDecorations(diorama.field, propFactory, initialDecorations);
 engine.scene.add(decorations.group);
@@ -680,7 +694,7 @@ const applyExpansionStage = (nextStage: ExpansionStage, instant = false): void =
       woolHud.showNotice('东南麦田谷地已苏醒 · 牧场上限提升至 8 只小羊');
     } else if (nextStage === 3) {
       const bc = props.getBridgeCenter();
-      pastureCamera.focusOn(bc.x - 1.6, bc.z - 0.6, 13.6);
+      pastureCamera.focusOn(bc.x - 3.2, bc.z - 0.4, 14.8);
       woolHud.showNotice('小木桥已落成 · 西北樱花丘陵开放 · 上限 12 只小羊');
     }
   }

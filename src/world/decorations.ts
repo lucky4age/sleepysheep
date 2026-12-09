@@ -169,10 +169,11 @@ export function createDefaultWorldProps(field: DioramaField): SavedDecoration[] 
     return true;
   };
 
-  // 3. 西岸樱花丘陵（Stage 3，紧凑簇拥在溪畔）+ 中央北坡点缀樱花树
+  // 3. 西岸 1:1:2 宽阔樱花丘陵与西南花谷（疏密错落，中间留出阳光草坪）+ 中央北坡樱花树
   const sakuraAnchors: Array<[number, number]> = [
-    [-6.6, -2.2], [-5.8, -0.8], [-8.4, -1.6], [-7.4, -4.4],
-    [-9.6, -3.4], [-10.2, -1.2], [-8.8, -5.2], [-6.2, -5.0],
+    [-7.2, -3.8], [-9.2, -5.6], [-11.6, -4.6], [-13.8, -5.8],
+    [-15.2, -2.8], [-12.4, -1.6], [-15.6, 1.4], [-13.6, 4.6],
+    [-10.8, 6.4], [-8.0, 5.4],
     [0.4, -5.4],
   ];
   sakuraAnchors.forEach(([ax, az], idx) => {
@@ -183,11 +184,11 @@ export function createDefaultWorldProps(field: DioramaField): SavedDecoration[] 
     }
   });
 
-  // 4. 各区原生田园大绿树（1 阶北坡、2 阶中南/东南谷地边缘、3 阶西岸草坡）
+  // 4. 各区原生田园大绿树（1 阶北坡、2 阶中南/东南谷地边缘、3 阶西岸交错点缀）
   const greenAnchors: Array<[number, number]> = [
     [4.0, -5.6], [6.0, -4.6], [2.0, -5.6], [7.2, -2.8],
-    [9.4, 3.2], [8.2, 7.0], [2.4, 7.2], [-1.0, 5.8],
-    [-6.2, 2.8], [-8.0, 4.4],
+    [9.0, 3.2], [8.0, 7.0], [2.2, 7.2], [-1.0, 5.8],
+    [-6.4, 2.8], [-9.6, -1.2], [-14.2, 6.2],
   ];
   greenAnchors.forEach(([ax, az], idx) => {
     const x = ax + (rng() - 0.5) * 0.25;
@@ -199,9 +200,9 @@ export function createDefaultWorldProps(field: DioramaField): SavedDecoration[] 
 
   // 5. 原生鹅黄雏菊花丛（分布在 1 阶大草甸、2 阶东南谷地与 3 阶西北丘陵）
   const daisyZones: Array<{ cx: number; cz: number; rx: number; rz: number; count: number }> = [
-    { cx: 2.6, cz: -2.0, rx: 4.6, rz: 3.4, count: 8 },   // 1 阶中央大草甸
-    { cx: 3.6, cz: 4.8, rx: 5.4, rz: 3.2, count: 5 },    // 2 阶中南与东南谷地
-    { cx: -7.2, cz: 0.4, rx: 3.8, rz: 4.6, count: 4 },   // 3 阶西岸樱花丘陵与溪畔
+    { cx: 2.4, cz: -2.2, rx: 4.4, rz: 3.4, count: 8 },    // 1 阶中央大草甸
+    { cx: 3.6, cz: 4.8, rx: 5.2, rz: 3.2, count: 5 },     // 2 阶中南与东南谷地
+    { cx: -11.0, cz: 0.2, rx: 5.8, rz: 6.4, count: 7 },   // 3 阶西岸宽阔樱花丘陵与花谷
   ];
   let daisySeq = 1;
   for (const zone of daisyZones) {
@@ -220,7 +221,8 @@ export function createDefaultWorldProps(field: DioramaField): SavedDecoration[] 
   // 6. 手雕青苔河石（点缀草坡与路边）
   const stoneAnchors: Array<[number, number]> = [
     [0.2, 0.8], [5.4, 1.0], [5.2, -3.6], [1.2, -3.8],
-    [8.6, 5.2], [2.6, 6.2], [-0.8, 4.8], [-6.2, -0.4], [-8.4, 2.8],
+    [8.2, 5.2], [2.4, 6.2], [-0.8, 4.8],
+    [-6.8, -0.8], [-12.6, 1.6], [-9.4, 4.4], [-14.4, -0.4],
   ];
   stoneAnchors.forEach(([ax, az], idx) => {
     const x = ax + (rng() - 0.5) * 0.35;

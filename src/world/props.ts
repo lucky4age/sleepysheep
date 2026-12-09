@@ -1050,7 +1050,7 @@ export class PastureProps {
 
   /** 东北村口「通往溪谷村庄」木指路牌：立在东北小路旁，作为村庄来访与远行的叙事路标。 */
   private buildVillageSignpost(wood: Carving): void {
-    const x = 8.2;
+    const x = 7.3;
     const roadCenter = this.roadZ(x);
     const z = roadCenter - 0.78;
     const y = this.groundY(x, z);
