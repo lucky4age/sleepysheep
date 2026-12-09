@@ -19,6 +19,7 @@ import { PasturePointerController } from './interaction/pointer';
 import { DecorationPlacementController } from './interaction/placement';
 import { CornerControls } from './ui/cornerControls';
 import { BreedCodexPanel } from './ui/breedCodex';
+import { DebugConsole } from './ui/debugConsole';
 import { SheepToolbar } from './ui/sheepToolbar';
 import { TransientWoolHud } from './ui/transientHud';
 import { WorldPanels, type WorldPanelKind } from './ui/worldPanels';
@@ -345,6 +346,7 @@ const engine = new Engine({ container: app, powerSave: initialPowerSave });
 let pointerController: PasturePointerController | null = null;
 let codexPanel: BreedCodexPanel | null = null;
 let worldPanels: WorldPanels | null = null;
+let debugConsole: DebugConsole | null = null;
 const pastureCamera = new PastureCamera({
   domElement: engine.domElement,
   aspect: Math.max(1, app.clientWidth) / Math.max(1, app.clientHeight),
@@ -656,8 +658,10 @@ const captureCleanScreenshot = (): string | null => {
   worldPanels?.close();
   placementController.cancelPlacement();
   cornerControls.setHiddenForCapture(true);
+  debugConsole?.setHiddenForCapture(true);
   const dataUrl = engine.captureScreenshot();
   cornerControls.setHiddenForCapture(false);
+  debugConsole?.setHiddenForCapture(false);
   return dataUrl;
 };
 
@@ -668,10 +672,12 @@ const cornerControls = new CornerControls({
   onTimeModeChange: (mode) => {
     dayNight.setCustomHour(null);
     dayNight.setMode(mode);
+    debugConsole?.refresh();
     scheduleSave();
   },
   onPowerSaveChange: (enabled) => {
     applyPowerSave(enabled);
+    debugConsole?.refresh();
     scheduleSave();
   },
   onCaptureScreenshot: () => {
@@ -685,6 +691,7 @@ const cornerControls = new CornerControls({
     link.remove();
   },
   onOpenCodex: () => codexPanel?.open('codex'),
+  onToggleDebug: () => debugConsole?.toggle(),
 });
 
 codexPanel = new BreedCodexPanel({
@@ -870,12 +877,203 @@ const applyDayNightFrame = (frame: DayNightFrame) => {
   cornerControls.setNightTheme(frame.nightFactor > 0.45);
   codexPanel?.setNightTheme(frame.nightFactor > 0.45);
   worldPanels?.setNightTheme(frame.nightFactor > 0.45);
+  debugConsole?.setNightTheme(frame.nightFactor > 0.45);
 };
 
+const findDebugSpotForDecoration = (
+  type: DecorationType,
+  avoid: ReadonlyArray<{ x: number; z: number; minGap: number }> = [],
+): { x: number; z: number } | null => {
+  const radius = expansionStage === 1 ? 3.8 : expansionStage === 2 ? 5.6 : 6.8;
+  for (let attempt = 0; attempt < 180; attempt++) {
+    const angle = Math.random() * Math.PI * 2;
+    const r = Math.sqrt(Math.random()) * radius;
+    const x = Math.cos(angle) * r;
+    const z = Math.sin(angle) * r * 0.85;
+    if (!placementController.isValidPlacement(type, x, z)) continue;
+    let ok = true;
+    for (const a of avoid) {
+      if (Math.hypot(x - a.x, z - a.z) < a.minGap) {
+        ok = false;
+        break;
+      }
+    }
+    if (ok) return { x, z };
+  }
+  return null;
+};
+
+debugConsole = new DebugConsole({
+  container: app,
+  getSnapshot: () => {
+    const allDecos = decorations.getAll();
+    const plants = allDecos.filter((d) => isPlantDecorationType(d.type));
+    const avgPlantGrowth = plants.length > 0
+      ? plants.reduce((sum, p) => sum + p.growthProgress, 0) / plants.length
+      : null;
+    return {
+      woolCount: woolHud.getCount(),
+      coins,
+      expansionStage,
+      placedDecorationCount: allDecos.length,
+      sheepCount: flock.agents.length,
+      timeMode: dayNight.getMode(),
+      hour: dayNight.frame.hour,
+      powerSave: engine.isPowerSave(),
+      postProcessing: engine.isPostProcessingEnabled(),
+      avgPlantGrowth,
+    };
+  },
+  onSetPlantGrowth: (progress) => {
+    decorations.setAllPlantGrowth(progress);
+    syncEnvironmentSpots();
+    scheduleSave();
+  },
+  onAdvancePlantGrowth: (seconds) => {
+    decorations.advancePlantGrowth(seconds);
+    syncEnvironmentSpots();
+    scheduleSave();
+  },
+  onQuickSpawnDecoration: (type) => {
+    const spot = findDebugSpotForDecoration(type);
+    if (!spot) return '当前草地空位不足，可先切到更高阶段再试';
+    const seed = createDecorationSeed();
+    const growthProgress = isPlantDecorationType(type) ? 0 : 1;
+    const yaw = Math.random() * Math.PI * 2;
+    decorations.addDecoration({
+      id: createDecorationId(type),
+      type,
+      x: spot.x,
+      z: spot.z,
+      yaw,
+      seed,
+      growthProgress,
+      removable: true,
+    }, true);
+    props.addGrassImpulse(spot.x, spot.z, 1.0);
+    syncEnvironmentSpots();
+    worldPanels?.refresh();
+    scheduleSave();
+    const item = getDecorationCatalogItem(type);
+    return isPlantDecorationType(type)
+      ? `已种下「${item.name}」幼苗 (seed ${seed % 10000})`
+      : `已摆放「${item.name}」`;
+  },
+  onSpawnThreeSakuraSaplings: () => {
+    const placed: Array<{ x: number; z: number; minGap: number }> = [];
+    for (let i = 0; i < 3; i++) {
+      const spot = findDebugSpotForDecoration('sakura_tree', placed)
+        ?? findDebugSpotForDecoration('sakura_tree', placed.map((p) => ({ ...p, minGap: 1.05 })));
+      if (!spot) break;
+      placed.push({ x: spot.x, z: spot.z, minGap: 1.55 });
+      decorations.addDecoration({
+        id: createDecorationId('sakura_tree'),
+        type: 'sakura_tree',
+        x: spot.x,
+        z: spot.z,
+        yaw: Math.random() * Math.PI * 2,
+        seed: createDecorationSeed(),
+        growthProgress: 0,
+        removable: true,
+      }, true);
+      props.addGrassImpulse(spot.x, spot.z, 1.0);
+    }
+    syncEnvironmentSpots();
+    worldPanels?.refresh();
+    scheduleSave();
+    return placed.length > 0
+      ? `已种下 ${placed.length} 棵不同种子的樱花树苗，拖滑块可看成长与形态差异`
+      : '当前草地空间不足，请先切到 2 阶或 3 阶再试';
+  },
+  onSetExpansionStage: (stage) => {
+    applyExpansionStage(stage, false);
+    scheduleSave();
+  },
+  onAddWool: (amount) => {
+    woolHud.onWoolArrived(amount);
+    worldPanels?.refresh();
+    scheduleSave();
+  },
+  onAddCoins: (amount) => {
+    coins = Math.max(0, Math.round(coins + amount));
+    worldPanels?.refresh();
+    scheduleSave();
+  },
+  onOpenWorldPanel: (kind) => {
+    sheepToolbar.hide();
+    codexPanel?.close();
+    worldPanels?.open(kind);
+  },
+  onOpenCodex: () => {
+    sheepToolbar.hide();
+    worldPanels?.close();
+    codexPanel?.open('codex');
+  },
+  onSetAllWoolGrowth: (growth) => flock.setAllWoolGrowth(growth),
+  onSpawnWoolBurst: () => {
+    const first = flock.agents[0];
+    if (!first) return;
+    const origin = new THREE.Vector3(
+      first.x,
+      diorama.field.getGroundHeight(first.x, first.z) + 0.45,
+      first.z,
+    );
+    woolBalls.spawnBurst(origin, 4, first.woolColor);
+  },
+  onSpawnLamb: () => {
+    const agent = flock.spawnLamb();
+    discoveredBreeds.add(agent.breedId);
+    codexPanel?.refresh();
+    worldPanels?.refresh();
+    scheduleSave();
+  },
+  onPreviewAllBreeds: () => {
+    flock.previewAllBreeds();
+    codexPanel?.refresh();
+  },
+  onSetTimeMode: (mode) => {
+    dayNight.setCustomHour(null);
+    dayNight.setMode(mode);
+    cornerControls.setTimeMode(mode);
+    scheduleSave();
+  },
+  onSetHour: (hour) => {
+    dayNight.setCustomHour(hour);
+  },
+  onSimulateOffline: (seconds) => {
+    const summary = settleAndApply(seconds);
+    persistSaveNow();
+    const hours = (seconds / 3600).toFixed(1);
+    return `模拟离线 ${hours}h：新掉毛 ${summary.newDrops.length}、成熟植物 ${summary.maturedDecorationIds.length}`;
+  },
+  onSetPostProcessing: (enabled) => engine.setPostProcessing(enabled),
+  onSetPowerSave: (enabled) => {
+    applyPowerSave(enabled);
+    scheduleSave();
+  },
+  onResetView: () => pastureCamera.resetView(),
+  onSaveNow: () => persistSaveNow(),
+  onResetSaveAndReload: () => {
+    window.__sheepDebug?.resetSave();
+    window.location.reload();
+  },
+});
+
 window.addEventListener('keydown', (event) => {
+  const target = event.target as HTMLElement | null;
+  const typing = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
+  if (!typing && (event.code === 'Backquote' || event.key === 'F9')) {
+    event.preventDefault();
+    debugConsole?.toggle();
+    return;
+  }
   if (event.key === 'Escape') {
     if (placementController.isPlacing()) {
       placementController.cancelPlacement();
+      return;
+    }
+    if (debugConsole?.isOpen()) {
+      debugConsole.close();
       return;
     }
     if (worldPanels?.isOpen()) {

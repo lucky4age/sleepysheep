@@ -8,6 +8,7 @@ export interface CornerControlsOptions {
   onPowerSaveChange: (enabled: boolean) => void;
   onCaptureScreenshot: () => void;
   onOpenCodex?: () => void;
+  onToggleDebug?: () => void;
 }
 
 const ROOT_ID = 'corner-controls';
@@ -15,7 +16,7 @@ const STYLE_ID = 'corner-controls-style';
 /** 鼠标离开热区后，胶囊停留多久再淡出。 */
 const HIDE_DELAY_MS = 450;
 /** 热区尺寸：足以为胶囊留出宽松的移入跑道，又不至于吃掉太多画布交互。 */
-const HOTSPOT_WIDTH = 340;
+const HOTSPOT_WIDTH = 384;
 const HOTSPOT_HEIGHT = 64;
 
 const SVG_ATTRS =
@@ -92,6 +93,16 @@ const BOOK_ICON = `
   <path d="M12 6.1v12.4" />
   <path d="M7.6 9.1h2.1" />
   <path d="M14.3 9.1h2.1" />
+</svg>`;
+
+const DEBUG_ICON = `
+<svg viewBox="0 0 24 24" ${SVG_ATTRS} aria-hidden="true" focusable="false">
+  <path d="M4.5 7.5h15" />
+  <circle cx="9.2" cy="7.5" r="2.1" fill="currentColor" stroke="none" />
+  <path d="M4.5 12h15" />
+  <circle cx="15.2" cy="12" r="2.1" fill="currentColor" stroke="none" />
+  <path d="M4.5 16.5h15" />
+  <circle cx="10.8" cy="16.5" r="2.1" fill="currentColor" stroke="none" />
 </svg>`;
 
 const CORNER_STYLE = `
@@ -289,11 +300,13 @@ export class CornerControls {
   private readonly powerButton: HTMLButtonElement;
   private readonly cameraButton: HTMLButtonElement;
   private readonly codexButton: HTMLButtonElement;
+  private readonly debugButton: HTMLButtonElement | null;
 
   private readonly onTimeModeChange: (mode: CornerTimeMode) => void;
   private readonly onPowerSaveChange: (enabled: boolean) => void;
   private readonly onCaptureScreenshot: () => void;
   private readonly onOpenCodex?: () => void;
+  private readonly onToggleDebug?: () => void;
 
   private timeMode: CornerTimeMode;
   private powerSave: boolean;
@@ -307,6 +320,7 @@ export class CornerControls {
     this.onPowerSaveChange = options.onPowerSaveChange;
     this.onCaptureScreenshot = options.onCaptureScreenshot;
     this.onOpenCodex = options.onOpenCodex;
+    this.onToggleDebug = options.onToggleDebug;
     this.timeMode = options.initialTimeMode ?? 'auto';
     this.powerSave = options.initialPowerSave ?? false;
 
@@ -377,6 +391,21 @@ export class CornerControls {
       this.powerButton,
       this.cameraButton,
     );
+    if (this.onToggleDebug) {
+      const debugSep = document.createElement('span');
+      debugSep.className = 'cc-sep';
+      debugSep.setAttribute('aria-hidden', 'true');
+      this.debugButton = this.createIconButton(
+        'cc-btn cc-btn--debug',
+        DEBUG_ICON,
+        '调试控制台 (~)',
+        '调试控制台 (~ / F9)',
+      );
+      this.debugButton.addEventListener('click', this.handleDebugClick);
+      this.capsule.append(debugSep, this.debugButton);
+    } else {
+      this.debugButton = null;
+    }
     this.root.append(this.capsule);
 
     // 胶囊上的点击绝不能穿透到画布，否则会误触镜头拖拽。
@@ -527,6 +556,12 @@ export class CornerControls {
     this.onOpenCodex?.();
     // 延续已有防 :focus-within 粘滞习惯：点完立即释放焦点。
     this.codexButton.blur();
+  };
+
+  private readonly handleDebugClick = (): void => {
+    if (this.disposed) return;
+    this.onToggleDebug?.();
+    this.debugButton?.blur();
   };
 
   /** 极轻柔的全屏快门白光：仅 220ms、最亮 0.28，不做任何 Toast 提示。 */
