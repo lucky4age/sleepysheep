@@ -424,6 +424,7 @@ export class PropFactory {
   private readonly woodMaps;
   private readonly carved;
   private readonly foliage;
+  private readonly glassMat;
   private readonly iron = this.share(ironwork());
   private readonly glass = this.share(turned([[.106,.978],[.114,1.01],[.14,1.18],[.139,1.21]], 6));
   private readonly daisy = this.share(daisyGeometry());
@@ -436,15 +437,20 @@ export class PropFactory {
     this.environment = options.environment ?? null;
     this.woodMaps = makeWoodTextures();
     Object.values(this.woodMaps).forEach(t => this.share(t));
+    // 不单独绑定 material.envMap，让全部工厂资产自动继承 scene.environment 与昼夜 scene.environmentIntensity，
+    // 确保玩家种下的雏菊、樱花树、路灯、石灯、风车与原生场景在清晨/正午/黄昏/星夜 100% 同色域同亮度。
     this.wood = this.share(new THREE.MeshStandardMaterial({
       vertexColors: true, roughness: .86, map: this.woodMaps.color, bumpMap: this.woodMaps.bump,
-      bumpScale: .02, roughnessMap: this.woodMaps.roughness, envMap: this.environment, envMapIntensity: .45,
+      bumpScale: .02, roughnessMap: this.woodMaps.roughness,
     }));
-    this.carved = this.share(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: .92, envMap: this.environment }));
+    this.carved = this.share(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: .92 }));
     this.foliage = {
       cherry: this.foliageMaterial('cherry', this.share(paintCluster(true))),
       green: this.foliageMaterial('green', this.share(paintCluster(false))),
     };
+    this.glassMat = this.share(new THREE.MeshStandardMaterial({
+      color: 0xffe8b5, roughness: .42, metalness: 0, transparent: true, opacity: .32, depthWrite: false,
+    }));
   }
 
   private share<T extends Asset>(asset: T): T {
@@ -457,9 +463,9 @@ export class PropFactory {
     const key = [color, roughness, metalness, grain].join('/');
     let mat = this.palette.get(key);
     if (!mat) {
-      mat = this.share(new THREE.MeshStandardMaterial({ color, roughness, metalness, envMap: this.environment,
+      mat = this.share(new THREE.MeshStandardMaterial({ color, roughness, metalness,
         ...(grain && { map: this.woodMaps.color, bumpMap: this.woodMaps.bump, bumpScale: .009,
-          roughnessMap: this.woodMaps.roughness, envMapIntensity: .45 }) }));
+          roughnessMap: this.woodMaps.roughness }) }));
       this.palette.set(key, mat);
     }
     return mat;
@@ -468,7 +474,7 @@ export class PropFactory {
   update(elapsed: number): void { this.time.value = elapsed; }
 
   private foliageMaterial(kind: 'cherry' | 'green', stamp: THREE.Texture): THREE.MeshStandardMaterial {
-    const material = this.share(new THREE.MeshStandardMaterial({ roughness: .96, envMap: this.environment, envMapIntensity: .42 }));
+    const material = this.share(new THREE.MeshStandardMaterial({ roughness: .96 }));
     material.map = stamp;
     material.alphaTest = 0.48;
     material.side = THREE.DoubleSide;
@@ -770,11 +776,7 @@ export class PropFactory {
     if (!stone) {
       this.bead(visual,[0,0,0],[.189,.13,.159],this.surface(0x968b78,.96,0)).rotation.y = .35;
       place(visual,this.iron,this.surface(0x3d3835,.62,.35));
-      const glass = this.surface(0xffe8b5,.42,0);
-      glass.transparent = true;
-      glass.opacity = .32;
-      glass.depthWrite = false;
-      place(visual,this.glass,glass,headX);
+      place(visual,this.glass,this.glassMat,headX);
     } else {
       const gray = this.surface(0xa59b8a,.94), shadow = this.surface(0x887f70,.95);
       place(visual,turned([[.22,0],[.25,.022],[.24,.064],[.19,.084],[.21,.1],[.18,.15],[.12,.16]],6),
