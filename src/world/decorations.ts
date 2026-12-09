@@ -15,6 +15,7 @@ import {
 } from '../systems/progression';
 import type { DioramaField } from './diorama';
 import { mulberry32, type BuiltProp, type PropFactory } from './propFactory';
+import { SoftClayGizmo } from '../interaction/gizmo';
 
 export interface PlacedDecorationHandle {
   readonly id: string;
@@ -38,6 +39,7 @@ export interface DecorationPreview {
   readonly type: DecorationType;
   setPosition(x: number, y: number, z: number): void;
   setValid(valid: boolean): void;
+  update(dt: number, elapsed: number): void;
   dispose(): void;
 }
 
@@ -478,23 +480,8 @@ export class PastureDecorations {
     const built = factory.createProp(type, { seed: 2026, growthProgress: 1, isPreview: true });
     group.add(built.visual);
 
-    const ringGeo = new THREE.RingGeometry(
-      Math.max(0.28, catalog.footprintRadius * 0.76),
-      catalog.footprintRadius * 0.96,
-      32,
-    );
-    ringGeo.rotateX(-Math.PI / 2);
-    const ringMat = new THREE.MeshBasicMaterial({
-      color: 0x7ac766,
-      transparent: true,
-      opacity: 0.75,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const ring = new THREE.Mesh(ringGeo, ringMat);
-    ring.position.y = 0.04;
-    ring.userData.skipAO = true;
-    group.add(ring);
+    const gizmo = new SoftClayGizmo(catalog.footprintRadius, 'valid');
+    group.add(gizmo.group);
 
     return {
       group,
@@ -503,11 +490,15 @@ export class PastureDecorations {
         group.position.set(x, y, z);
       },
       setValid(valid: boolean) {
-        ringMat.color.setHex(valid ? 0x7ac766 : 0xe06b5c);
+        gizmo.setMode(valid ? 'valid' : 'invalid');
         built.visual.position.y = valid ? 0.04 : 0.16;
+      },
+      update(dt: number, elapsed: number) {
+        gizmo.update(dt, elapsed);
       },
       dispose() {
         group.removeFromParent();
+        gizmo.dispose();
         factory.disposeProp(group);
       },
     };
