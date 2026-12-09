@@ -505,6 +505,7 @@ export class PastureProps {
     this.buildClouds();
     const footings = this.buildBridge(wood);
     this.buildFences(wood);
+    this.buildVillageSignpost(wood);
     const timber = new THREE.Mesh(this.keep(wood.geometry()), this.woodMaterial());
     timber.name = 'Pasture timber';
     timber.castShadow = timber.receiveShadow = true;
@@ -754,7 +755,7 @@ export class PastureProps {
   }
 
   private roadZ(x: number): number {
-    return minimum(z => this.field.getPathDistance(x, z), -4, 4, 16);
+    return minimum(z => this.field.getPathDistance(x, z), -9, 6, 32);
   }
 
   private buildBridge(wood: Carving): THREE.Vector3[] {
@@ -829,7 +830,7 @@ export class PastureProps {
   }
 
   private buildFences(wood: Carving): void {
-    for (const [start, side] of [[-6.95, 1], [2.55, 1], [5.35, -1]]) {
+    for (const [start, side] of [[-7.2, 1], [2.4, 1], [5.8, -1]]) {
       const posts: THREE.Vector3[] = [];
       for (let i = 0; i < 4; i++) {
         const x = start + 0.49 * i;
@@ -844,6 +845,84 @@ export class PastureProps {
         wood.stem(rail, [0.034, 0.038, 0.037, 0.032], 4, 0xc7996b, 0.75);
       }
     }
+  }
+
+  /** 东北村口「通往溪谷村庄」木指路牌：立在东北小路旁，作为村庄来访与远行的叙事路标。 */
+  private buildVillageSignpost(wood: Carving): void {
+    const x = 8.15;
+    const roadCenter = this.roadZ(x);
+    const z = roadCenter - 0.78;
+    const y = this.groundY(x, z);
+    const foot = V(x, y, z);
+    const top = V(x + 0.03, y + 1.24, z - 0.02);
+    wood.stem([foot, V(x + 0.01, y + 0.62, z - 0.01), top, top.clone().add(V(0, 0.05, 0))],
+      [0.088, 0.064, 0.052, 0.024], 8, 0x8b6242);
+
+    // 用 CanvasTexture 绘制暖木质手写路牌字样（正反可读）
+    const paintSign = (text: string, arrowRight: boolean): THREE.CanvasTexture => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 256;
+      canvas.height = 80;
+      const ctx = canvas.getContext('2d')!;
+      ctx.fillStyle = '#c89b6a';
+      ctx.fillRect(0, 0, 256, 80);
+      ctx.strokeStyle = '#9b6f44';
+      ctx.lineWidth = 6;
+      ctx.strokeRect(4, 4, 248, 72);
+      ctx.fillStyle = '#4f3724';
+      ctx.font = 'bold 30px "PingFang SC", "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(arrowRight ? `${text} →` : `← ${text}`, 128, 42);
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      this.textures.add(tex);
+      return tex;
+    };
+
+    const addArrowBoard = (label: string, heightOffset: number, yaw: number, arrowRight: boolean) => {
+      const tex = paintSign(label, arrowRight);
+      const mat = this.clay(0xffffff, 0.85, 0.35);
+      mat.map = tex;
+      const shape = new THREE.Shape();
+      if (arrowRight) {
+        shape.moveTo(-0.34, -0.095);
+        shape.lineTo(0.26, -0.095);
+        shape.lineTo(0.40, 0);
+        shape.lineTo(0.26, 0.095);
+        shape.lineTo(-0.34, 0.095);
+        shape.closePath();
+      } else {
+        shape.moveTo(0.34, -0.095);
+        shape.lineTo(-0.26, -0.095);
+        shape.lineTo(-0.40, 0);
+        shape.lineTo(-0.26, 0.095);
+        shape.lineTo(0.34, 0.095);
+        shape.closePath();
+      }
+      const geo = this.keep(new THREE.ExtrudeGeometry(shape, {
+        depth: 0.036,
+        bevelEnabled: true,
+        bevelThickness: 0.008,
+        bevelSize: 0.008,
+        bevelSegments: 2,
+      }));
+      geo.center();
+      // 归一化平面 UV 让文字居中贴在正反两面
+      const posAttr = geo.attributes.position;
+      const uvAttr = geo.attributes.uv;
+      for (let i = 0; i < posAttr.count; i++) {
+        uvAttr.setXY(i, (posAttr.getX(i) + 0.40) / 0.80, (posAttr.getY(i) + 0.095) / 0.19);
+      }
+      const board = new THREE.Mesh(geo, mat);
+      board.position.set(x + 0.025, y + heightOffset, z - 0.015);
+      board.rotation.y = yaw;
+      board.castShadow = board.receiveShadow = true;
+      this.group.add(board);
+    };
+
+    addArrowBoard('溪谷村庄', 1.04, 0.56, true);
+    addArrowBoard('小羊牧场', 0.80, 0.42, false);
   }
 
   private grassMaterial(): THREE.MeshStandardMaterial {
@@ -958,7 +1037,7 @@ export class PastureProps {
     geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
     geometry.setIndex(indices);
 
-    const capacity = 46000;
+    const capacity = 76000;
     const tints = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 2), 2);
     geometry.setAttribute('aGrassTint', tints);
     const mesh = this.batch('Windblown grass', geometry, this.grassMaterial(), capacity);
@@ -1149,29 +1228,34 @@ export class PastureProps {
   // ------------------------------------------------------------ cherry trees
 
   private buildCherryTrees(wood: Carving): void {
+    // 西北樱花丘陵（Stage 3 单侧解锁的核心景观）
     const anchors: Array<[number, number, number]> = [
-      [-5.6, -3.3, 1.0],
-      [-4.5, -2.2, 0.9],
-      [-6.0, -1.8, 0.95],
-      [-5.0, -4.1, 0.88],
+      [-6.2, -3.4, 1.05],
+      [-5.0, -2.0, 0.92],
+      [-7.8, -2.4, 1.0],
+      [-6.6, -5.2, 0.96],
+      [-9.2, -4.6, 1.08],
+      [-10.4, -2.8, 0.94],
+      [-8.4, -6.4, 0.88],
+      [-5.4, -6.2, 0.86],
     ];
     const bark = 0xa8795e;
     const blossoms = [0xf7b7c8, 0xfad0dc, 0xf29eb6, 0xffe3ec];
 
     for (const [ax, az, scale] of anchors) {
-      const x = ax + (this.rng() - 0.5) * 0.12;
-      const z = az + (this.rng() - 0.5) * 0.12;
+      const x = ax + (this.rng() - 0.5) * 0.16;
+      const z = az + (this.rng() - 0.5) * 0.16;
       if (!this.clearGround(x, z, 0.8)) continue;
       this.sakuraSpots.push({ x, z });
       this.addTree(x, z, scale, bark, blossoms, wood, true);
     }
 
-    // One delicate small tree as a north-central-west accent.
-    const sx = -1.5;
-    const sz = -3.8;
+    // 中央北坡一株精致小樱花树点缀
+    const sx = -1.2;
+    const sz = -4.2;
     if (this.clearGround(sx, sz, 0.5)) {
       this.sakuraSpots.push({ x: sx, z: sz });
-      this.addTree(sx, sz, 0.62, bark, blossoms, wood, true);
+      this.addTree(sx, sz, 0.68, bark, blossoms, wood, true);
     }
   }
 
@@ -1179,12 +1263,16 @@ export class PastureProps {
 
   private buildGreenTrees(wood: Carving): void {
     const anchors: Array<[number, number, number]> = [
-      [3.6, -3.4, 1.05],
-      [5.3, -3.0, 0.9],
-      [2.2, -4.4, 0.8],
-      [-3.6, 3.4, 1.0],
-      [-4.4, 3.8, 0.85],
-      [-2.8, 4.5, 0.95],
+      [3.8, -4.2, 1.06],
+      [5.8, -3.6, 0.92],
+      [2.0, -4.8, 0.85],
+      [9.4, -6.4, 0.95],
+      [11.4, 3.2, 1.02],
+      [10.2, 7.6, 0.94],
+      [4.2, 7.2, 0.9],
+      [-5.2, 2.2, 1.0],
+      [-7.0, 1.8, 0.88],
+      [-4.2, 3.4, 0.92],
     ];
     const bark = 0x9a7358;
     const greens = [0x57883e, 0x709b48, 0x456f36, 0x82a855];
@@ -1484,13 +1572,13 @@ export class PastureProps {
   }
 
   private buildWheat(): void {
-    const mesh = this.batch('Ripening wheat', this.wheatPlant(), this.wheatMaterial(), 500);
+    const mesh = this.batch('Ripening wheat', this.wheatPlant(), this.wheatMaterial(), 900);
     // GTAO's solid override has no wind deformation. Exclude these fine moving stems.
     mesh.userData.skipAO = true;
     mesh.frustumCulled = false;
     let count = 0;
-    for (let attempt = 0; count < 500 && attempt < 30000; attempt++) {
-      const x = 1.8 + this.rng() * 5.2, z = 0.4 + this.rng() * 5;
+    for (let attempt = 0; count < 900 && attempt < 48000; attempt++) {
+      const x = 3.4 + this.rng() * 8.0, z = 1.6 + this.rng() * 6.8;
       if (this.field.getWheatMask(x, z) <= 0.25 || !this.field.isInPlaceableZone(x, z, { radius: 0.15, allowWheat: true, useFullIsland: true })) continue;
       this.dummy.position.set(x, this.groundY(x, z), z);
       this.dummy.rotation.set(0, this.rng() * TAU, 0);
@@ -1506,13 +1594,13 @@ export class PastureProps {
   private buildDaisies(): void {
     const clusters: Array<{ x: number; y: number; z: number }> = [];
     let attempts = 0;
-    while (clusters.length < 32 && attempts < 8000) {
+    while (clusters.length < 48 && attempts < 12000) {
       attempts++;
-      const x = -11.5 + this.rng() * 23;
-      const z = -9.5 + this.rng() * 19;
+      const x = -15.5 + this.rng() * 31;
+      const z = -12.5 + this.rng() * 25;
       if (this.field.getBiomeAt(x, z) !== 'meadow') continue;
       if (!this.field.isInPlaceableZone(x, z, { radius: 0.48, useFullIsland: true })) continue;
-      if (clusters.some((c) => Math.hypot(c.x - x, c.z - z) < 1.2)) continue;
+      if (clusters.some((c) => Math.hypot(c.x - x, c.z - z) < 1.35)) continue;
       clusters.push({ x, y: this.groundY(x, z), z });
       this.daisySpots.push({ x, z });
     }

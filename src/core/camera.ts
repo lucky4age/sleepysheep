@@ -196,6 +196,10 @@ export class PastureCamera {
     this.panBounds = { ...bounds };
   }
 
+  getTarget(): { x: number; z: number } {
+    return { x: this.targetSpring.x, z: this.targetSpring.y };
+  }
+
   /** 随 3 阶扩张平滑调整默认景别距离（animate=true 时立刻平滑过渡到新距离）。 */
   setDefaultDistance(distance: number, animate = false): void {
     this.defaultDistance = THREE.MathUtils.clamp(distance, this.minDistance, this.maxDistance);

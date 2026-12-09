@@ -7,8 +7,8 @@ type Spot = { x: number; z: number };
 function besidePath(field: DioramaField, x0: number, z0: number): Spot {
   let best: Spot | undefined;
   let score = Infinity;
-  for (let i = -12; i <= 12; i++) for (let j = -12; j <= 12; j++) {
-    const x = x0 + i * 0.09, z = z0 + j * 0.09;
+  for (let i = -18; i <= 18; i++) for (let j = -18; j <= 18; j++) {
+    const x = x0 + i * 0.12, z = z0 + j * 0.12;
     const path = field.getPathDistance(x, z);
     if (path < 0.48 || path > 0.80 || field.getStreamDistance(x, z) <= 0.95
       || !field.isInsideFullIsland(x, z, 1.35)) continue;
@@ -120,7 +120,7 @@ export class PastureLanterns {
     this.field = field;
     this.factory = factory ?? null;
     this.group.name = 'Pasture lanterns';
-    this.spots = [[0.45, 0.35], [-3.45, 1.55], [3.45, 0.75]].map(([x, z]) => besidePath(field, x, z));
+    this.spots = [[0.45, 0.35], [-3.45, 1.35], [5.4, -2.35]].map(([x, z]) => besidePath(field, x, z));
 
     if (factory) {
       // 原生路灯复用共享工厂的高精铁艺灯体，地面光晕仍按坡面贴合。
