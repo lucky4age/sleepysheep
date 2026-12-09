@@ -536,12 +536,12 @@ const sheepToolbar = new SheepToolbar({
 
 const propToolbar = new PropToolbar({
   container: app,
-  onRotate: (handle, deltaRad) => {
-    decorations.rotateDecoration(handle.id, deltaRad);
-    scheduleSave();
+  onToggleRotate: (handle) => {
+    placementController.startRotateMode(handle.id);
   },
   onOpenEntry: (handle) => {
     if (handle.type !== 'wish_board' && handle.type !== 'garden_cart') return;
+    placementController.stopRotateMode();
     decorations.triggerTapBounce(handle.id);
     sheepToolbar.hide();
     codexPanel?.close();
@@ -549,6 +549,7 @@ const propToolbar = new PropToolbar({
   },
   onRecall: (handle) => {
     if (!handle.removable || handle.type === 'wish_board' || handle.type === 'garden_cart') return;
+    placementController.stopRotateMode();
     const removed = decorations.removeDecoration(handle.id);
     if (!removed) return;
     decorationInventory[handle.type] = (decorationInventory[handle.type] ?? 0) + 1;
@@ -575,8 +576,25 @@ const placementController = new DecorationPlacementController({
     sheepToolbar.hide();
     decorations.triggerTapBounce(handle.id);
     propToolbar.show(handle);
+    propToolbar.setRotating(placementController.getRotatingId() === handle.id);
+  },
+  onDoubleTapExisting: (handle) => {
+    if (handle.type !== 'wish_board' && handle.type !== 'garden_cart') return;
+    placementController.stopRotateMode();
+    propToolbar.hide();
+    sheepToolbar.hide();
+    codexPanel?.close();
+    decorations.triggerTapBounce(handle.id);
+    worldPanels?.open(handle.type);
+  },
+  onRotateModeChange: (rotatingId) => {
+    propToolbar.setRotating(rotatingId !== null && propToolbar.getTargetId() === rotatingId);
+  },
+  onFinishRotate: () => {
+    scheduleSave();
   },
   onBeginLiftExisting: () => {
+    placementController.stopRotateMode();
     propToolbar.hide();
   },
   onPlaceNew: (type, x, z, yaw) => {
@@ -667,6 +685,7 @@ const captureCleanScreenshot = (): string | null => {
   propToolbar.hide();
   codexPanel?.close();
   worldPanels?.close();
+  placementController.stopRotateMode();
   placementController.cancelPlacement();
   cornerControls.setHiddenForCapture(true);
   debugConsole?.setHiddenForCapture(true);
@@ -1106,6 +1125,10 @@ window.addEventListener('keydown', (event) => {
     return;
   }
   if (event.key === 'Escape') {
+    if (placementController.getRotatingId() !== null) {
+      placementController.stopRotateMode();
+      return;
+    }
     if (placementController.isPlacing()) {
       placementController.cancelPlacement();
       return;

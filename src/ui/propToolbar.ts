@@ -5,14 +5,13 @@ import { getWorldEntityDisplayName } from '../systems/progression';
 
 export interface PropToolbarOptions {
   container?: HTMLElement;
-  onRotate: (handle: PlacedDecorationHandle, deltaRad: number) => void;
+  onToggleRotate: (handle: PlacedDecorationHandle) => void;
   onOpenEntry?: (handle: PlacedDecorationHandle) => void;
   onRecall: (handle: PlacedDecorationHandle) => void;
 }
 
 const ROOT_ID = 'prop-toolbar';
 const STYLE_ID = 'prop-toolbar-style';
-const ROTATE_STEP = Math.PI / 4; // 45°
 const HEAD_GAP_PX = 14;
 const SIDE_MARGIN_PX = 96;
 const TOP_MARGIN_PX = 54;
@@ -21,8 +20,7 @@ const ENTER_LIFT_PX = 7;
 
 const SVG_ATTRS = 'fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"';
 
-const ROTATE_LEFT_ICON = `<svg viewBox="0 0 24 24" ${SVG_ATTRS}><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>`;
-const ROTATE_RIGHT_ICON = `<svg viewBox="0 0 24 24" ${SVG_ATTRS}><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg>`;
+const ROTATE_ICON = `<svg viewBox="0 0 24 24" ${SVG_ATTRS}><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>`;
 const OPEN_ICON = `<svg viewBox="0 0 24 24" ${SVG_ATTRS}><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>`;
 const RECALL_ICON = `<svg viewBox="0 0 24 24" ${SVG_ATTRS}><path d="M3 10h14l-1.5 9h-11Z"/><path d="M8 10V6a4 4 0 0 1 8 0v4"/><path d="M12 13v3"/></svg>`;
 
@@ -116,6 +114,10 @@ const TOOLBAR_STYLE = `
   background: var(--pt-accent-bg);
   color: var(--pt-accent);
 }
+#${ROOT_ID} .pt-btn--active {
+  background: var(--pt-accent-bg);
+  color: var(--pt-accent);
+}
 #${ROOT_ID} .pt-btn--recall {
   color: var(--pt-danger);
 }
@@ -179,6 +181,8 @@ export class PropToolbar {
   private readonly root: HTMLDivElement;
   private readonly openBtn: HTMLButtonElement;
   private readonly openSep: HTMLSpanElement;
+  private readonly rotateBtn: HTMLButtonElement;
+  private readonly rotateLabel: HTMLSpanElement;
   private readonly recallBtn: HTMLButtonElement;
   private readonly recallSep: HTMLSpanElement;
   private readonly arrowPath: SVGPathElement;
@@ -207,12 +211,10 @@ export class PropToolbar {
     });
     this.openSep = this.makeSep();
 
-    const leftBtn = this.makeButton('左转', ROTATE_LEFT_ICON, 'pt-btn', () => {
-      if (this.target) this.options.onRotate(this.target, ROTATE_STEP);
+    this.rotateBtn = this.makeButton('转向', ROTATE_ICON, 'pt-btn', () => {
+      if (this.target) this.options.onToggleRotate(this.target);
     });
-    const rightBtn = this.makeButton('右转', ROTATE_RIGHT_ICON, 'pt-btn', () => {
-      if (this.target) this.options.onRotate(this.target, -ROTATE_STEP);
-    });
+    this.rotateLabel = this.rotateBtn.querySelector('span:last-child') as HTMLSpanElement;
 
     this.recallSep = this.makeSep();
     this.recallBtn = this.makeButton('收回', RECALL_ICON, 'pt-btn pt-btn--recall', () => {
@@ -233,8 +235,7 @@ export class PropToolbar {
     this.root.append(
       this.openBtn,
       this.openSep,
-      leftBtn,
-      rightBtn,
+      this.rotateBtn,
       this.recallSep,
       this.recallBtn,
       arrowSvg,
@@ -281,6 +282,11 @@ export class PropToolbar {
 
   getTargetId(): string | null {
     return this.target?.id ?? null;
+  }
+
+  setRotating(active: boolean): void {
+    this.rotateBtn.classList.toggle('pt-btn--active', active);
+    this.rotateLabel.textContent = active ? '完成转向' : '转向';
   }
 
   setNightTheme(isNight: boolean): void {

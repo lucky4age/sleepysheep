@@ -23,6 +23,12 @@ export interface DecorationPlacementOptions {
   onPlaceNew: (type: DecorationType, x: number, z: number, yaw: number) => void;
   /** 当已摆放装饰物被轻点（非长按拖动）时回调（用于弹出头顶气泡动作条） */
   onTapExisting?: (handle: PlacedDecorationHandle) => void;
+  /** 当已摆放装饰物被双击（360ms 内连续轻点两次）时回调（用于快捷打开看板/推车界面） */
+  onDoubleTapExisting?: (handle: PlacedDecorationHandle) => void;
+  /** 自由转向模式开启/关闭变化回调（用于同步头顶动作条高亮状态） */
+  onRotateModeChange?: (rotatingId: string | null) => void;
+  /** 自由转向结束或调整完成时回调（用于存档） */
+  onFinishRotate?: (id: string, yaw: number) => void;
   /** 当已摆放装饰物开始长按拎起时回调（用于收起头顶动作条） */
   onBeginLiftExisting?: (handle: PlacedDecorationHandle) => void;
   /** 当已摆放装饰物被移到新位置落地时回调 */
@@ -77,7 +83,19 @@ interface PlacementState {
   onEnd?: () => void;
 }
 
+interface RotateSession {
+  id: string;
+  ring: THREE.Group;
+  pointerId: number | null;
+  startClientX: number;
+  startClientY: number;
+  startPointerAngle: number;
+  startYaw: number;
+  dragged: boolean;
+}
+
 const HOLD_SECONDS = 0.5;
+const DOUBLE_TAP_MS = 360;
 const RETURN_SECONDS = 0.34;
 const PILL_ID = 'decoration-placement-hint';
 const STYLE_ID = 'decoration-placement-style';
@@ -135,6 +153,9 @@ export class DecorationPlacementController {
 
   private placement: PlacementState | null = null;
   private drag: ActiveDrag | null = null;
+  private rotateSession: RotateSession | null = null;
+  private lastTapId: string | null = null;
+  private lastTapTime = 0;
   private pill: HTMLDivElement | null = null;
   private lastClientX = 0;
   private lastClientY = 0;
@@ -219,9 +240,110 @@ export class DecorationPlacementController {
     return this.placement !== null;
   }
 
-  /** 当前是否正在摆放预览，或正在蓄力 / 拖拽 / 回弹已摆放装饰物。 */
+  /** 当前是否正在摆放预览、自由转向，或正在蓄力 / 拖拽 / 回弹已摆放装饰物。 */
   isBusy(): boolean {
-    return this.placement !== null || this.drag !== null;
+    return this.placement !== null || this.drag !== null || this.rotateSession !== null;
+  }
+
+  getRotatingId(): string | null {
+    return this.rotateSession?.id ?? null;
+  }
+
+  /** 开启指定物件的 360° 自由转向模式（在物件脚下显示暖金罗盘环，按住左键拖拽任意角度旋转）。 */
+  startRotateMode(id: string): void {
+    if (this.disposed) return;
+    if (this.rotateSession?.id === id) {
+      this.stopRotateMode();
+      return;
+    }
+    this.clearPlacement(false);
+    this.stopRotateMode();
+
+    const handle = this.options.decorations.getById(id);
+    if (!handle || !handle.isVisible) return;
+
+    const ring = this.createRotateCompass(handle.footprintRadius);
+    const y = this.options.field.getGroundHeight(handle.x, handle.z);
+    ring.position.set(handle.x, y + 0.045, handle.z);
+    ring.rotation.y = handle.yaw;
+    this.options.scene.add(ring);
+
+    this.rotateSession = {
+      id,
+      ring,
+      pointerId: null,
+      startClientX: 0,
+      startClientY: 0,
+      startPointerAngle: 0,
+      startYaw: handle.yaw,
+      dragged: false,
+    };
+    this.showPill('自由转向中 · 按住左键拖拽任意角度 · 点空白或 Esc 完成');
+    this.options.domElement.style.cursor = 'ew-resize';
+    this.options.onRotateModeChange?.(id);
+  }
+
+  stopRotateMode(): void {
+    const session = this.rotateSession;
+    if (!session) return;
+    this.rotateSession = null;
+    if (session.pointerId !== null) this.releasePointer(session.pointerId);
+    session.ring.removeFromParent();
+    session.ring.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        obj.geometry.dispose();
+        if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
+        else obj.material.dispose();
+      }
+    });
+    if (!this.placement) {
+      this.hidePill();
+      this.options.domElement.style.cursor = '';
+    }
+    const handle = this.options.decorations.getById(session.id);
+    if (handle) this.options.onFinishRotate?.(session.id, handle.yaw);
+    this.options.onRotateModeChange?.(null);
+  }
+
+  private createRotateCompass(radius: number): THREE.Group {
+    const group = new THREE.Group();
+    group.name = 'PropRotateCompass';
+    const r = Math.max(0.68, radius * 1.12);
+
+    const ringGeo = new THREE.RingGeometry(r - 0.05, r + 0.04, 48);
+    ringGeo.rotateX(-Math.PI / 2);
+    const ringMat = new THREE.MeshBasicMaterial({
+      color: 0xe6a652,
+      transparent: true,
+      opacity: 0.82,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const ringMesh = new THREE.Mesh(ringGeo, ringMat);
+    ringMesh.userData.skipAO = true;
+    group.add(ringMesh);
+
+    // 指向正前方 (+Z) 的暖金朝向小箭头
+    const arrowShape = new THREE.Shape();
+    arrowShape.moveTo(0, r + 0.24);
+    arrowShape.lineTo(-0.11, r + 0.05);
+    arrowShape.lineTo(0.11, r + 0.05);
+    arrowShape.closePath();
+    const arrowGeo = new THREE.ShapeGeometry(arrowShape);
+    arrowGeo.rotateX(Math.PI / 2);
+    const arrowMat = new THREE.MeshBasicMaterial({
+      color: 0xd9833b,
+      transparent: true,
+      opacity: 0.92,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    });
+    const arrowMesh = new THREE.Mesh(arrowGeo, arrowMat);
+    arrowMesh.position.y = 0.005;
+    arrowMesh.userData.skipAO = true;
+    group.add(arrowMesh);
+
+    return group;
   }
 
   /** 取消新摆放模式（不处理已摆放装饰物的拖拽）。 */
@@ -322,6 +444,7 @@ export class DecorationPlacementController {
     if (this.disposed) return;
     this.disposed = true;
     this.clearPlacement(false);
+    this.stopRotateMode();
     if (this.drag) {
       this.options.decorations.setDecorationPosition(this.drag.id, this.drag.originX, this.drag.originZ);
       this.options.decorations.setDecorationMotion(this.drag.id, { lifted: false, charge: 0 });
@@ -537,7 +660,28 @@ export class DecorationPlacementController {
   /* ------------------------------------------------------------------ */
 
   private readonly handlePointerDown = (event: PointerEvent): void => {
-    if (!this.placement || this.disposed) return;
+    if (this.disposed) return;
+    if (this.rotateSession) {
+      if (event.button !== 0 || !event.isPrimary) return;
+      const handle = this.options.decorations.getById(this.rotateSession.id);
+      if (!handle) {
+        this.stopRotateMode();
+        return;
+      }
+      const ground = this.groundPointFromClient(event.clientX, event.clientY);
+      if (!ground) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      this.rotateSession.pointerId = event.pointerId;
+      this.rotateSession.startClientX = event.clientX;
+      this.rotateSession.startClientY = event.clientY;
+      this.rotateSession.startPointerAngle = Math.atan2(ground.x - handle.x, ground.z - handle.z);
+      this.rotateSession.startYaw = handle.yaw;
+      this.rotateSession.dragged = false;
+      this.capturePointer(event.pointerId);
+      return;
+    }
+    if (!this.placement) return;
     if (event.button !== 0 || !event.isPrimary) return;
     event.preventDefault();
     event.stopImmediatePropagation();
@@ -546,6 +690,25 @@ export class DecorationPlacementController {
 
   private readonly handlePointerMove = (event: PointerEvent): void => {
     if (this.disposed) return;
+    if (this.rotateSession) {
+      const session = this.rotateSession;
+      if (session.pointerId !== event.pointerId) return;
+      const handle = this.options.decorations.getById(session.id);
+      if (!handle) {
+        this.stopRotateMode();
+        return;
+      }
+      const ground = this.groundPointFromClient(event.clientX, event.clientY);
+      if (!ground) return;
+      if (Math.hypot(event.clientX - session.startClientX, event.clientY - session.startClientY) > 4) {
+        session.dragged = true;
+      }
+      const curAngle = Math.atan2(ground.x - handle.x, ground.z - handle.z);
+      const nextYaw = session.startYaw + (curAngle - session.startPointerAngle);
+      this.options.decorations.setDecorationYaw(session.id, nextYaw);
+      session.ring.rotation.y = handle.yaw;
+      return;
+    }
     if (this.placement) {
       this.refreshPlacementAim(event.clientX, event.clientY);
       return;
@@ -561,6 +724,19 @@ export class DecorationPlacementController {
   };
 
   private readonly handlePointerUp = (event: PointerEvent): void => {
+    if (this.rotateSession && this.rotateSession.pointerId === event.pointerId) {
+      const session = this.rotateSession;
+      this.releasePointer(event.pointerId);
+      session.pointerId = null;
+      if (!session.dragged) {
+        // 转向态下轻点空白完成并退出转向
+        this.stopRotateMode();
+      } else {
+        const handle = this.options.decorations.getById(session.id);
+        if (handle) this.options.onFinishRotate?.(session.id, handle.yaw);
+      }
+      return;
+    }
     const drag = this.drag;
     if (!drag || drag.pointerId !== event.pointerId) return;
     if (drag.mode === 'charging') {
@@ -569,7 +745,16 @@ export class DecorationPlacementController {
       this.options.decorations.setDecorationMotion(drag.id, { lifted: false, charge: 0 });
       this.endDrag();
       if (moved < 8 && handle) {
-        this.options.onTapExisting?.(handle);
+        const now = performance.now();
+        if (this.lastTapId === handle.id && now - this.lastTapTime <= DOUBLE_TAP_MS) {
+          this.lastTapId = null;
+          this.lastTapTime = 0;
+          this.options.onDoubleTapExisting?.(handle);
+        } else {
+          this.lastTapId = handle.id;
+          this.lastTapTime = now;
+          this.options.onTapExisting?.(handle);
+        }
       }
     } else if (drag.mode === 'lifted') {
       this.dropLifted(event.clientX, event.clientY);
@@ -577,15 +762,20 @@ export class DecorationPlacementController {
   };
 
   private readonly handlePointerCancel = (event: PointerEvent): void => {
+    if (this.rotateSession && this.rotateSession.pointerId === event.pointerId) {
+      this.stopRotateMode();
+      return;
+    }
     const drag = this.drag;
     if (!drag || drag.pointerId !== event.pointerId) return;
     this.cancelDrag();
   };
 
   private readonly handleContextMenu = (event: MouseEvent): void => {
-    if (!this.placement && !this.drag) return;
+    if (!this.placement && !this.drag && !this.rotateSession) return;
     event.preventDefault();
-    if (this.placement) this.cancelPlacement();
+    if (this.rotateSession) this.stopRotateMode();
+    else if (this.placement) this.cancelPlacement();
     else this.cancelDrag();
   };
 
@@ -606,7 +796,10 @@ export class DecorationPlacementController {
       }
     }
     if (event.key !== 'Escape') return;
-    if (this.placement) {
+    if (this.rotateSession) {
+      event.preventDefault();
+      this.stopRotateMode();
+    } else if (this.placement) {
       event.preventDefault();
       this.cancelPlacement();
     } else if (this.drag) {
@@ -616,7 +809,8 @@ export class DecorationPlacementController {
   };
 
   private readonly handleBlur = (): void => {
-    if (this.placement) this.cancelPlacement();
+    if (this.rotateSession) this.stopRotateMode();
+    else if (this.placement) this.cancelPlacement();
     else if (this.drag) this.cancelDrag();
   };
 }
