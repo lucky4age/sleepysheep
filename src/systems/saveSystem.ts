@@ -1,5 +1,13 @@
 import type { TimeMode } from '../world/dayNight';
 import type { BiomeType, DioramaField } from '../world/diorama';
+import {
+  LAMB_GROWTH_SECONDS,
+  getBreedById,
+  isSheepTraitId,
+  pickTraitForSeed,
+  resolveAdultBreed,
+  type SheepTraitId,
+} from '../entities/sheepBreeds';
 
 /** 小羊在各生境 / 时段累计浸润的秒数，供 Step 2.2 的品种成长使用。 */
 export interface SheepEnvironmentExposure {
@@ -9,6 +17,8 @@ export interface SheepEnvironmentExposure {
   path: number;
   sakura: number;
   daisy: number;
+  /** 浮云投影笼罩时长，供晴天云朵羊的资质判定 */
+  cloud: number;
   dawn: number;
   dusk: number;
   nightLantern: number;
@@ -29,6 +39,8 @@ export interface SavedSheep {
   breedId: string; // 默认 'meadow_classic'，为 Step 2.2 预留
   lifeStage: SheepLifeStage; // 默认 'adult'，为 Step 2.2 预留
   growthProgress: number; // 0..1，为 Step 2.2 预留
+  /** 天生性格；旧存档缺省时按 seed 确定性补齐 */
+  traitId?: SheepTraitId;
   environmentSeconds: SheepEnvironmentExposure;
 }
 
@@ -63,11 +75,21 @@ export interface PastureSaveData {
   sheep: SavedSheep[];
   restingWoolBalls: SavedWoolBall[];
   decorations: SavedDecoration[];
+  /** 已发现的品种 id（至少包含 meadow_classic） */
+  discoveredBreeds: string[];
+  /** 云端草甸休息中的小羊收纳槽 */
+  cloudPasture: SavedSheep[];
 }
 
 export interface OfflineSettlementContext {
   field: DioramaField;
   lanternSpots: ReadonlyArray<{ x: number; z: number }>;
+  /** 可选，樱花树位置；靠近 2.8 内累计 sakura 浸润 */
+  sakuraSpots?: ReadonlyArray<{ x: number; z: number }>;
+  /** 可选，雏菊花丛位置；靠近 2.4 内累计 daisy 浸润 */
+  daisySpots?: ReadonlyArray<{ x: number; z: number }>;
+  /** 可选，离线晴天/白天有云影漂过，按比例折算给草甸小羊的 cloud 浸润 */
+  cloudActive?: boolean;
   /** 可选，默认 Date.now() */
   nowMs?: number;
   /** 可选，直接指定离线秒数（供控制台模拟调试） */
@@ -84,6 +106,8 @@ export interface OfflineSettlementSummary {
   grassHealthBefore: number;
   grassHealthAfter: number;
   updatedSheep: SavedSheep[];
+  /** 本次离线期间长大的幼年羊定型的品种列表 */
+  maturedBreeds: string[];
 }
 
 export const SAVE_STORAGE_KEY = '108_sheep_save_v1';
@@ -100,6 +124,12 @@ const MAX_OFFLINE_DROPS = 6;
 const MAX_TOTAL_RESTING_BALLS = 14;
 /** 距离路灯多近算「浸润在暖光里」。 */
 const LANTERN_INFLUENCE_RADIUS = 3.0;
+/** 靠近樱花树多近开始累计落樱浸润。 */
+const SAKURA_INFLUENCE_RADIUS = 2.8;
+/** 靠近雏菊花丛多近开始累计花绒浸润。 */
+const DAISY_INFLUENCE_RADIUS = 2.4;
+/** 开阔草甸上浮云投影的折算比例：离线每小时约浸润 27 分钟。 */
+const MEADOW_CLOUD_FACTOR = 0.45;
 
 const DAY_SECONDS = 86400;
 const DAWN_START = 5 * 3600;
@@ -112,7 +142,8 @@ const NIGHT_WINDOWS: ReadonlyArray<readonly [number, number]> = [
 ];
 
 const EXPOSURE_KEYS: ReadonlyArray<keyof SheepEnvironmentExposure> = [
-  'meadow', 'stream', 'wheat', 'path', 'sakura', 'daisy', 'dawn', 'dusk', 'nightLantern',
+  'meadow', 'stream', 'wheat', 'path', 'sakura', 'daisy', 'cloud',
+  'dawn', 'dusk', 'nightLantern',
 ];
 
 const TIME_MODES: ReadonlyArray<TimeMode> = ['auto', 'dawn', 'noon', 'dusk', 'night'];
@@ -147,6 +178,7 @@ export function createEmptyExposure(): SheepEnvironmentExposure {
     path: 0,
     sakura: 0,
     daisy: 0,
+    cloud: 0,
     dawn: 0,
     dusk: 0,
     nightLantern: 0,
@@ -234,7 +266,17 @@ function isNearLantern(
   z: number,
   spots: ReadonlyArray<{ x: number; z: number }>,
 ): boolean {
-  const r2 = LANTERN_INFLUENCE_RADIUS * LANTERN_INFLUENCE_RADIUS;
+  return isWithinRadius(x, z, spots, LANTERN_INFLUENCE_RADIUS);
+}
+
+function isWithinRadius(
+  x: number,
+  z: number,
+  spots: ReadonlyArray<{ x: number; z: number }> | undefined,
+  radius: number,
+): boolean {
+  if (!spots || spots.length === 0) return false;
+  const r2 = radius * radius;
   for (const spot of spots) {
     const dx = spot.x - x;
     const dz = spot.z - z;
@@ -294,6 +336,7 @@ export function settleOfflineProgress(
       grassHealthBefore,
       grassHealthAfter: grassHealthBefore,
       updatedSheep: save.sheep.map(cloneSheep),
+      maturedBreeds: [],
     };
   }
 
@@ -313,6 +356,7 @@ export function settleOfflineProgress(
 
   const updatedSheep: SavedSheep[] = [];
   const newDrops: SavedWoolBall[] = [];
+  const maturedBreeds: string[] = [];
   let totalWoolGrowthGained = 0;
 
   for (const source of save.sheep) {
@@ -321,10 +365,39 @@ export function settleOfflineProgress(
 
     const biome = context.field.getBiomeAt(sheep.x, sheep.z);
     env[exposureKeyForBiome(biome)] += elapsedSeconds;
+    if (isWithinRadius(sheep.x, sheep.z, context.sakuraSpots, SAKURA_INFLUENCE_RADIUS)) {
+      env.sakura += elapsedSeconds;
+    }
+    if (isWithinRadius(sheep.x, sheep.z, context.daisySpots, DAISY_INFLUENCE_RADIUS)) {
+      env.daisy += elapsedSeconds;
+    }
+    if (biome === 'meadow' && context.cloudActive !== false) {
+      env.cloud += elapsedSeconds * MEADOW_CLOUD_FACTOR;
+    }
     env.dawn += dawnSec;
     env.dusk += duskSec;
     if (nightSec > 0 && isNearLantern(sheep.x, sheep.z, context.lanternSpots)) {
       env.nightLantern += nightSec;
+    }
+
+    // 幼年小羊羔离线成长：达到 16h 后按性格契合度定型品种。
+    if (sheep.lifeStage === 'lamb') {
+      const growth = clamp(
+        finiteNumber(sheep.growthProgress, 0) + elapsedSeconds / LAMB_GROWTH_SECONDS,
+        0,
+        1,
+      );
+      sheep.growthProgress = growth;
+      if (growth >= 1) {
+        sheep.lifeStage = 'adult';
+        const finalBreed = resolveAdultBreed(
+          sheep.traitId ?? pickTraitForSeed(sheep.seed),
+          env,
+        );
+        sheep.breedId = finalBreed;
+        sheep.woolColor = getBreedById(finalBreed).visual.woolColor;
+        maturedBreeds.push(finalBreed);
+      }
     }
 
     const beforeWool = clamp(finiteNumber(sheep.woolGrowth, 0), 0, 1);
@@ -377,6 +450,7 @@ export function settleOfflineProgress(
     grassHealthBefore,
     grassHealthAfter,
     updatedSheep,
+    maturedBreeds,
   };
 }
 
@@ -387,9 +461,10 @@ export function settleOfflineProgress(
 function sanitizeSheep(raw: unknown): SavedSheep | null {
   if (!raw || typeof raw !== 'object') return null;
   const source = raw as Record<string, unknown>;
+  const seed = nonNegativeInteger(source.seed, 0) >>> 0;
   return {
     id: nonNegativeInteger(source.id, 0),
-    seed: nonNegativeInteger(source.seed, 0) >>> 0,
+    seed,
     scale: clampNumber(source.scale, 0.5, 1.6, 1),
     woolColor: hexColor(source.woolColor),
     x: finiteNumber(source.x, 0),
@@ -402,6 +477,7 @@ function sanitizeSheep(raw: unknown): SavedSheep | null {
       : 'meadow_classic',
     lifeStage: source.lifeStage === 'lamb' ? 'lamb' : 'adult',
     growthProgress: clampNumber(source.growthProgress, 0, 1, 1),
+    traitId: isSheepTraitId(source.traitId) ? source.traitId : pickTraitForSeed(seed),
     environmentSeconds: cloneExposure(
       source.environmentSeconds && typeof source.environmentSeconds === 'object'
         ? source.environmentSeconds as Partial<SheepEnvironmentExposure>
@@ -473,6 +549,28 @@ function sanitizeSave(raw: unknown): PastureSaveData | null {
   const stage = nonNegativeInteger(source.expansionStage, 1);
   const expansionStage: 1 | 2 | 3 = stage === 3 ? 3 : stage === 2 ? 2 : 1;
 
+  const discovered = new Set<string>(['meadow_classic']);
+  if (Array.isArray(source.discoveredBreeds)) {
+    for (const item of source.discoveredBreeds) {
+      if (typeof item === 'string' && item.length > 0) discovered.add(item);
+    }
+  }
+  if (discovered.size === 1) {
+    // 旧存档无图鉴字段：以当前在场成年羊的品种作为已发现基线。
+    for (const savedSheep of sheep) {
+      if (savedSheep.lifeStage === 'adult') discovered.add(savedSheep.breedId);
+    }
+  }
+  const discoveredBreeds = Array.from(discovered);
+
+  const cloudPasture: SavedSheep[] = [];
+  if (Array.isArray(source.cloudPasture)) {
+    for (const item of source.cloudPasture) {
+      const sheepData = sanitizeSheep(item);
+      if (sheepData) cloudPasture.push(sheepData);
+    }
+  }
+
   const savedAt = finiteNumber(source.savedAt, 0);
 
   return {
@@ -490,6 +588,8 @@ function sanitizeSave(raw: unknown): PastureSaveData | null {
     sheep,
     restingWoolBalls,
     decorations,
+    discoveredBreeds,
+    cloudPasture,
   };
 }
 

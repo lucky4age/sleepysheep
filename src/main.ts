@@ -14,14 +14,17 @@ import { setSheepSunDirection } from './entities/sheepMesh';
 import { WoolBallSystem } from './entities/woolBall';
 import { PasturePointerController } from './interaction/pointer';
 import { CornerControls } from './ui/cornerControls';
+import { BreedCodexPanel } from './ui/breedCodex';
 import { SheepToolbar } from './ui/sheepToolbar';
 import { TransientWoolHud } from './ui/transientHud';
+import type { SheepTraitId } from './entities/sheepBreeds';
 import {
   SaveSystem,
   MIN_OFFLINE_SECONDS,
   settleOfflineProgress,
   type OfflineSettlementSummary,
   type PastureSaveData,
+  type SavedSheep,
 } from './systems/saveSystem';
 
 const DEFAULT_SUN_DIRECTION = new THREE.Vector3(-13, 8.5, 6.5).normalize();
@@ -254,6 +257,10 @@ interface SheepDebug {
   getSaveData(): PastureSaveData | null;
   simulateOffline(seconds: number): OfflineSettlementSummary;
   resetSave(): void;
+  spawnLamb: (traitId?: SheepTraitId) => void;
+  previewAllBreeds: () => void;
+  openCodex: (tab?: 'codex' | 'cloud') => void;
+  getDiscoveredBreeds: () => string[];
 }
 
 declare global {
@@ -277,9 +284,17 @@ let expansionStage: 1 | 2 | 3 = loadedSave?.expansionStage ?? 1;
 let grassHealth = loadedSave?.grassHealth ?? 1;
 let totalPlaySeconds = loadedSave?.totalPlaySeconds ?? 0;
 const savedDecorations = loadedSave?.decorations ? loadedSave.decorations.map((d) => ({ ...d })) : [];
+const discoveredBreeds = new Set<string>(
+  loadedSave?.discoveredBreeds?.length ? loadedSave.discoveredBreeds : ['meadow_classic'],
+);
+const cloudPasture: SavedSheep[] = (loadedSave?.cloudPasture ?? []).map((sheep) => ({
+  ...sheep,
+  environmentSeconds: { ...sheep.environmentSeconds },
+}));
 
 const engine = new Engine({ container: app, powerSave: initialPowerSave });
 let pointerController: PasturePointerController | null = null;
+let codexPanel: BreedCodexPanel | null = null;
 const pastureCamera = new PastureCamera({
   domElement: engine.domElement,
   aspect: Math.max(1, app.clientWidth) / Math.max(1, app.clientHeight),
@@ -360,9 +375,15 @@ if (loadedSave) {
   startupSettlement = settleOfflineProgress(loadedSave, {
     field: diorama.field,
     lanternSpots,
+    sakuraSpots: props.getSakuraSpots(),
+    daisySpots: props.getDaisySpots(),
+    cloudActive: true,
     timeMode: initialTimeMode,
   });
-  if (startupSettlement.applied) grassHealth = startupSettlement.grassHealthAfter;
+  if (startupSettlement.applied) {
+    grassHealth = startupSettlement.grassHealthAfter;
+    for (const breedId of startupSettlement.maturedBreeds) discoveredBreeds.add(breedId);
+  }
 }
 
 setSheepSunDirection(initialFrame.lightDirection);
@@ -374,11 +395,25 @@ const flock = new SheepFlock(
     : undefined,
 );
 engine.scene.add(flock.group);
-const grassContacts = flock.agents.slice(0, 12).map(() => ({
+flock.setEnvironmentSpots({
+  sakura: props.getSakuraSpots(),
+  daisy: props.getDaisySpots(),
+  cloudShadows: props.getCloudShadows(),
+});
+if (!loadedSave) {
+  // 首局：把默认在场成年羊的品种计入已发现图鉴。
+  for (const agent of flock.agents) {
+    if (agent.lifeStage === 'adult') discoveredBreeds.add(agent.breedId);
+  }
+}
+const MAX_GRASS_CONTACTS = 12;
+const grassContacts = Array.from({ length: MAX_GRASS_CONTACTS }, () => ({
   x: 0, y: 0, z: 0, weight: 0, centerY: 0, yaw: 0, shake: false,
 }));
-const wadeCooldown = new Float32Array(grassContacts.length);
-const lastSheepXZ = grassContacts.map(() => ({ x: 0, z: 0, ready: false }));
+const wadeCooldown = new Float32Array(MAX_GRASS_CONTACTS);
+const lastSheepXZ = Array.from({ length: MAX_GRASS_CONTACTS }, () => ({
+  x: 0, z: 0, ready: false,
+}));
 const sheepWorldPosition = new THREE.Vector3();
 
 const woolHud = new TransientWoolHud(app);
@@ -444,6 +479,7 @@ const applyPowerSave = (enabled: boolean) => {
 
 const captureCleanScreenshot = (): string | null => {
   sheepToolbar.hide();
+  codexPanel?.close();
   cornerControls.setHiddenForCapture(true);
   const dataUrl = engine.captureScreenshot();
   cornerControls.setHiddenForCapture(false);
@@ -473,6 +509,40 @@ const cornerControls = new CornerControls({
     link.click();
     link.remove();
   },
+  onOpenCodex: () => codexPanel?.open('codex'),
+});
+
+codexPanel = new BreedCodexPanel({
+  container: app,
+  maxPasture: MAX_GRASS_CONTACTS,
+  getAgents: () => flock.agents,
+  getCloudPasture: () => cloudPasture,
+  getDiscoveredBreeds: () => discoveredBreeds,
+  onSendToCloud: (id) => {
+    sheepToolbar.hide();
+    const snapshot = flock.removeSheepById(id);
+    if (!snapshot) return false;
+    cloudPasture.push(snapshot);
+    codexPanel?.refresh();
+    scheduleSave();
+    return true;
+  },
+  onReturnFromCloud: (index) => {
+    if (flock.agents.length >= MAX_GRASS_CONTACTS) return false;
+    const saved = cloudPasture[index];
+    if (!saved) return false;
+    cloudPasture.splice(index, 1);
+    flock.addSheepFromSave(saved);
+    codexPanel?.refresh();
+    scheduleSave();
+    return true;
+  },
+});
+
+flock.setBreedMatureHandler((_agent, breedId) => {
+  discoveredBreeds.add(breedId);
+  scheduleSave();
+  codexPanel?.refresh();
 });
 
 // 启动时同步存档里的省电偏好到草地密度 / 风线 / 角落开关。
@@ -528,10 +598,17 @@ const applyDayNightFrame = (frame: DayNightFrame) => {
   flock.setNightContext(frame.nightFactor, lanternSpots);
   flock.setPeriodContext(frame.period);
   cornerControls.setNightTheme(frame.nightFactor > 0.45);
+  codexPanel?.setNightTheme(frame.nightFactor > 0.45);
 };
 
 window.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape') sheepToolbar.hide();
+  if (event.key === 'Escape') {
+    if (codexPanel?.isOpen()) {
+      codexPanel.close();
+      return;
+    }
+    sheepToolbar.hide();
+  }
 });
 
 /* ------------------------------------------------------------------ */
@@ -562,6 +639,11 @@ function buildSaveSnapshot(): PastureSaveData {
     sheep: flock.exportState(),
     restingWoolBalls: woolBalls.exportResting(),
     decorations: savedDecorations,
+    discoveredBreeds: Array.from(discoveredBreeds),
+    cloudPasture: cloudPasture.map((sheep) => ({
+      ...sheep,
+      environmentSeconds: { ...sheep.environmentSeconds },
+    })),
   };
 }
 
@@ -591,15 +673,20 @@ function settleAndApply(elapsedSeconds: number): OfflineSettlementSummary {
   const summary = settleOfflineProgress(buildSaveSnapshot(), {
     field: diorama.field,
     lanternSpots,
+    sakuraSpots: props.getSakuraSpots(),
+    daisySpots: props.getDaisySpots(),
+    cloudActive: true,
     elapsedSecondsOverride: elapsedSeconds,
     timeMode: dayNight.getMode(),
   });
   if (summary.applied) {
     flock.applyOfflineState(summary.updatedSheep);
     grassHealth = summary.grassHealthAfter;
+    for (const breedId of summary.maturedBreeds) discoveredBreeds.add(breedId);
     for (const drop of summary.newDrops) {
       woolBalls.spawnResting(drop.x, drop.z, drop.color);
     }
+    codexPanel?.refresh();
   }
   return summary;
 }
@@ -637,7 +724,8 @@ engine.onUpdate((dt, elapsed) => {
   diorama.update(dt, elapsed);
   flock.update(dt, elapsed);
   pointerController?.update(dt, elapsed);
-  for (let i = 0; i < grassContacts.length; i++) {
+  const sheepCount = Math.min(flock.agents.length, MAX_GRASS_CONTACTS);
+  for (let i = 0; i < sheepCount; i++) {
     const agent = flock.agents[i];
     agent.mesh.bodyGroup.getWorldPosition(sheepWorldPosition);
     const { x, y, z } = sheepWorldPosition;
@@ -663,6 +751,11 @@ engine.onUpdate((dt, elapsed) => {
       diorama.addWaterRipple(x, z, 0.42);
       wadeCooldown[i] = 0.85;
     }
+  }
+  // 云端草甸增删小羊后，空出来的槽位必须归零，防止残留幽灵压草。
+  for (let i = sheepCount; i < MAX_GRASS_CONTACTS; i++) {
+    grassContacts[i].weight = 0;
+    grassContacts[i].shake = false;
   }
   props.setSheepPositions(grassContacts);
   props.update(dt, elapsed);
@@ -722,4 +815,16 @@ window.__sheepDebug = {
     }
     saveSystem.clear();
   },
+  spawnLamb: (traitId) => {
+    const agent = flock.spawnLamb(traitId);
+    discoveredBreeds.add(agent.breedId);
+    codexPanel?.refresh();
+    scheduleSave();
+  },
+  previewAllBreeds: () => {
+    flock.previewAllBreeds();
+    codexPanel?.refresh();
+  },
+  openCodex: (tab) => codexPanel?.open(tab ?? 'codex'),
+  getDiscoveredBreeds: () => Array.from(discoveredBreeds),
 };

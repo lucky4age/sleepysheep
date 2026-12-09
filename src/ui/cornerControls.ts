@@ -7,6 +7,7 @@ export interface CornerControlsOptions {
   onTimeModeChange: (mode: CornerTimeMode) => void;
   onPowerSaveChange: (enabled: boolean) => void;
   onCaptureScreenshot: () => void;
+  onOpenCodex?: () => void;
 }
 
 const ROOT_ID = 'corner-controls';
@@ -14,7 +15,7 @@ const STYLE_ID = 'corner-controls-style';
 /** 鼠标离开热区后，胶囊停留多久再淡出。 */
 const HIDE_DELAY_MS = 450;
 /** 热区尺寸：足以为胶囊留出宽松的移入跑道，又不至于吃掉太多画布交互。 */
-const HOTSPOT_WIDTH = 290;
+const HOTSPOT_WIDTH = 340;
 const HOTSPOT_HEIGHT = 64;
 
 const SVG_ATTRS =
@@ -83,6 +84,14 @@ const CAMERA_ICON = `
 <svg viewBox="0 0 24 24" ${SVG_ATTRS} aria-hidden="true" focusable="false">
   <path d="M4.1 8.4h3l1.5-2.2h6.8l1.5 2.2h3v9.7a1.7 1.7 0 0 1-1.7 1.7H5.8a1.7 1.7 0 0 1-1.7-1.7z" />
   <circle cx="12" cy="13.2" r="3.2" />
+</svg>`;
+
+const BOOK_ICON = `
+<svg viewBox="0 0 24 24" ${SVG_ATTRS} aria-hidden="true" focusable="false">
+  <path d="M5.2 5.4c2.4-1 4.6-.6 6.8.7 2.2-1.3 4.4-1.7 6.8-.7v12.4c-2.4-1-4.6-.6-6.8.7-2.2-1.3-4.4-1.7-6.8-.7z" />
+  <path d="M12 6.1v12.4" />
+  <path d="M7.6 9.1h2.1" />
+  <path d="M14.3 9.1h2.1" />
 </svg>`;
 
 const CORNER_STYLE = `
@@ -279,10 +288,12 @@ export class CornerControls {
   private readonly timeButtons = new Map<CornerTimeMode, HTMLButtonElement>();
   private readonly powerButton: HTMLButtonElement;
   private readonly cameraButton: HTMLButtonElement;
+  private readonly codexButton: HTMLButtonElement;
 
   private readonly onTimeModeChange: (mode: CornerTimeMode) => void;
   private readonly onPowerSaveChange: (enabled: boolean) => void;
   private readonly onCaptureScreenshot: () => void;
+  private readonly onOpenCodex?: () => void;
 
   private timeMode: CornerTimeMode;
   private powerSave: boolean;
@@ -295,6 +306,7 @@ export class CornerControls {
     this.onTimeModeChange = options.onTimeModeChange;
     this.onPowerSaveChange = options.onPowerSaveChange;
     this.onCaptureScreenshot = options.onCaptureScreenshot;
+    this.onOpenCodex = options.onOpenCodex;
     this.timeMode = options.initialTimeMode ?? 'auto';
     this.powerSave = options.initialPowerSave ?? false;
 
@@ -328,6 +340,18 @@ export class CornerControls {
     separator.className = 'cc-sep';
     separator.setAttribute('aria-hidden', 'true');
 
+    // 图鉴与云端草甸入口：藏在胶囊最左侧，仍只在角落热区浮现时才可见。
+    this.codexButton = this.createIconButton(
+      'cc-btn cc-btn--codex',
+      BOOK_ICON,
+      '品种图鉴与云端草甸',
+      '品种图鉴与云端草甸',
+    );
+    this.codexButton.addEventListener('click', this.handleCodexClick);
+    const codexSeparator = document.createElement('span');
+    codexSeparator.className = 'cc-sep';
+    codexSeparator.setAttribute('aria-hidden', 'true');
+
     this.powerButton = this.createIconButton(
       'cc-btn cc-btn--power',
       POWER_SAVE_ICON,
@@ -345,7 +369,14 @@ export class CornerControls {
     );
     this.cameraButton.addEventListener('click', this.handleCameraClick);
 
-    this.capsule.append(timeGroup, separator, this.powerButton, this.cameraButton);
+    this.capsule.append(
+      this.codexButton,
+      codexSeparator,
+      timeGroup,
+      separator,
+      this.powerButton,
+      this.cameraButton,
+    );
     this.root.append(this.capsule);
 
     // 胶囊上的点击绝不能穿透到画布，否则会误触镜头拖拽。
@@ -489,6 +520,13 @@ export class CornerControls {
     if (this.disposed) return;
     this.onCaptureScreenshot();
     this.flashShutter();
+  };
+
+  private readonly handleCodexClick = (): void => {
+    if (this.disposed) return;
+    this.onOpenCodex?.();
+    // 延续已有防 :focus-within 粘滞习惯：点完立即释放焦点。
+    this.codexButton.blur();
   };
 
   /** 极轻柔的全屏快门白光：仅 220ms、最亮 0.28，不做任何 Toast 提示。 */

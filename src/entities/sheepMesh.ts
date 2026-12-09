@@ -3,6 +3,27 @@ import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometr
 
 export type SheepExpression = 'normal' | 'happy' | 'sleepy' | 'surprised';
 export type SheepHairstyle = 'parted' | 'puff' | 'side-sweep' | 'twin-bun' | 'curly-bangs';
+export type SheepOrnament = 'none' | 'daisy' | 'sakura' | 'droplet';
+export type SheepMeshLifeStage = 'lamb' | 'adult';
+
+export interface SheepBreedVisual {
+  /** 主羊毛基色（24-bit hex） */
+  woolColor: number;
+  /** 毛尖/顶层晕染色（用于 12~24h 渐染与成年双色层次） */
+  tipColor: number;
+  /** 脸、耳与四肢绒面色 */
+  faceColor?: number;
+  /** 绒毛侧逆光微光色 */
+  sheenTint?: number;
+  /** 蓬松度倍率（默认 1，如云朵羊 1.12） */
+  fluffBoost?: number;
+  /** 体型偏向（默认 1，如麦穗焦糖羊 1.08） */
+  scaleBias?: number;
+  /** 柔和自发光强度（默认 0，路灯暖光羊约 0.16） */
+  emissiveGlow?: number;
+  /** 头顶/毛尖微型软陶饰品 */
+  ornament?: SheepOrnament;
+}
 
 const HAIRSTYLES: readonly SheepHairstyle[] = [
   'parted', 'puff', 'side-sweep', 'twin-bun', 'curly-bangs',
@@ -15,6 +36,10 @@ export interface SheepAppearance {
   faceColor?: THREE.ColorRepresentation;
   initialWoolGrowth?: number;
   hairstyle?: SheepHairstyle;
+  lifeStage?: SheepMeshLifeStage;
+  growthProgress?: number;
+  breedVisual?: SheepBreedVisual;
+  tintProgress?: number;
 }
 
 export interface SheepPoseInput {
@@ -112,12 +137,20 @@ const feltNoiseGLSL = `
                        mix(feltHash(i+d.yxx),feltHash(i+1.),f.x),f.y),f.z);
       }`;
 
+interface WoolTintUniforms {
+  tipColor: { value: THREE.Color };
+  tipMix: { value: number };
+  sheenTint: { value: THREE.Color };
+  glowStrength: { value: number };
+}
+
 function felt(
   color: THREE.ColorRepresentation,
   wool: boolean,
   sheen: { value: number },
   rubLocal?: { value: THREE.Vector3 },
   rubState?: { value: THREE.Vector2 },
+  tintUniforms?: WoolTintUniforms,
 ) {
   const material = new THREE.MeshStandardMaterial({ color, roughness: 0.94, metalness: 0 });
   material.onBeforeCompile = shader => {
@@ -126,6 +159,12 @@ function felt(
     if (wool && rubLocal && rubState) {
       shader.uniforms.uRubLocal = rubLocal;
       shader.uniforms.uRubState = rubState;
+    }
+    if (wool && tintUniforms) {
+      shader.uniforms.uTipColor = tintUniforms.tipColor;
+      shader.uniforms.uTipMix = tintUniforms.tipMix;
+      shader.uniforms.uSheenTint = tintUniforms.sheenTint;
+      shader.uniforms.uGlowStrength = tintUniforms.glowStrength;
     }
     shader.vertexShader = shader.vertexShader.replace('#include <common>', `
       #include <common>
@@ -146,6 +185,7 @@ function felt(
       varying vec3 feltPosition;
       uniform float feltSheen;
       uniform vec3 uSunDir;
+      ${wool && tintUniforms ? 'uniform vec3 uTipColor; uniform float uTipMix; uniform vec3 uSheenTint; uniform float uGlowStrength;' : ''}
       ${feltNoiseGLSL}
       float feltGrain(vec3 p) {
         float footprint = length(fwidth(p));
@@ -155,6 +195,11 @@ function felt(
       vec3 pFelt = feltPosition;
       float nap = feltGrain(pFelt * 42.0);
       float fibre = feltGrain(vec3(pFelt.x+pFelt.y*0.6,pFelt.z,pFelt.y-pFelt.x*0.6)*vec3(240.,165.,58.));
+      ${wool && tintUniforms ? `
+      if (uTipMix > 0.001) {
+        float crownGrad = smoothstep(-0.14, 0.22, pFelt.y + nap * 0.06);
+        diffuseColor.rgb = mix(diffuseColor.rgb, uTipColor * 0.88, clamp(uTipMix * (0.28 + 0.54 * crownGrad), 0.0, 0.92));
+      }` : ''}
       diffuseColor.rgb *= 1.0 + (nap*0.12 + fibre*0.24)*${wool ? '1.0' : '0.36'};
       diffuseColor.rgb *= 1.0 - max(-nap,0.0)*vec3(0.02,0.062,0.11);`)
       .replace('#include <opaque_fragment>', `
@@ -165,11 +210,15 @@ function felt(
       float backlit = smoothstep(-0.15, 0.85, dot(-feltViewDir, feltSunView));
       float rimBoost = 0.42 + 0.78 * sunWrap + 0.68 * backlit;
       vec3 rimColor = mix(vec3(0.76, 0.86, 0.98), vec3(1.0, 0.90, 0.72), clamp(0.38 + 0.62 * max(sunWrap, backlit), 0.0, 1.0));
+      ${wool && tintUniforms ? 'rimColor = mix(rimColor, uSheenTint, clamp(uTipMix * 0.72, 0.0, 0.72));' : ''}
       outgoingLight += feltSheen * velvet * rimBoost * rimColor;
       ${wool ? 'outgoingLight += diffuseColor.rgb * (0.045 * (1.0 - sunWrap) * vec3(1.0, 0.93, 0.84));' : ''}
+      ${wool && tintUniforms ? 'if (uGlowStrength > 0.001) { outgoingLight += uSheenTint * uGlowStrength * (0.55 + 0.45 * velvet); }' : ''}
       #include <opaque_fragment>`);
   };
-  material.customProgramCacheKey = () => wool ? (rubLocal ? 'sheep-fleece-rub-v3' : 'sheep-fleece-v2') : 'sheep-suede-v2';
+  material.customProgramCacheKey = () => wool
+    ? (tintUniforms ? 'sheep-fleece-breed-v4' : (rubLocal ? 'sheep-fleece-rub-v3' : 'sheep-fleece-v2'))
+    : 'sheep-suede-v2';
   return material;
 }
 
@@ -180,6 +229,7 @@ function fleeceShells(
   furLength: { value: number },
   rubLocal: { value: THREE.Vector3 },
   rubState: { value: THREE.Vector2 },
+  tintUniforms: WoolTintUniforms,
 ) {
   const positions: number[] = [], normals: number[] = [], shades: number[] = [];
   const layers: number[] = [], parts: number[] = [], indices: number[] = [];
@@ -219,6 +269,10 @@ function fleeceShells(
     shader.uniforms.uSunDir = sheepSunDir;
     shader.uniforms.uRubLocal = rubLocal;
     shader.uniforms.uRubState = rubState;
+    shader.uniforms.uTipColor = tintUniforms.tipColor;
+    shader.uniforms.uTipMix = tintUniforms.tipMix;
+    shader.uniforms.uSheenTint = tintUniforms.sheenTint;
+    shader.uniforms.uGlowStrength = tintUniforms.glowStrength;
     shader.vertexShader = shader.vertexShader.replace('#include <common>', `
       #include <common>
       attribute float aShellLayer, aPart;
@@ -250,6 +304,10 @@ function fleeceShells(
     shader.fragmentShader = shader.fragmentShader.replace('#include <common>', `
       #include <common>
       uniform vec3 uSunDir;
+      uniform vec3 uTipColor;
+      uniform float uTipMix;
+      uniform vec3 uSheenTint;
+      uniform float uGlowStrength;
       varying float vLayer;
       varying vec3 vLocalPos;
       ${feltNoiseGLSL}`).replace('#include <color_fragment>', `
@@ -275,6 +333,10 @@ function fleeceShells(
         + fine * 0.92 * fineWeight;
       float threshold = mix(0.22, mix(0.76, 0.60, farSoft), vLayer);
       if (density < threshold) discard;
+      if (uTipMix > 0.001) {
+        float tipGrad = clamp(0.18 + 0.68 * vLayer + 0.24 * smoothstep(-0.12, 0.22, vLocalPos.y), 0.0, 1.0);
+        diffuseColor.rgb = mix(diffuseColor.rgb, uTipColor, clamp(uTipMix * tipGrad, 0.0, 0.95));
+      }
       diffuseColor.rgb *= mix(vec3(0.89, 0.84, 0.78), vec3(1.03, 1.01, 0.99), vLayer)
         * (1.0 + (density - 0.54) * mix(0.18, 0.08, farSoft));`)
       .replace('#include <opaque_fragment>', `
@@ -285,10 +347,14 @@ function fleeceShells(
       float furBacklit = smoothstep(-0.10, 0.85, dot(-furViewDir, furSunView));
       float furSss = (0.32 + 0.78 * furSunSide + 0.95 * furBacklit) * furRim;
       vec3 furGlow = mix(vec3(0.84, 0.90, 0.98), vec3(1.0, 0.91, 0.73), clamp(0.45 + 0.55 * max(furSunSide, furBacklit), 0.0, 1.0));
+      furGlow = mix(furGlow, uSheenTint, clamp(uTipMix * 0.78, 0.0, 0.78));
       outgoingLight += furGlow * furSss * 0.24;
+      if (uGlowStrength > 0.001) {
+        outgoingLight += uSheenTint * uGlowStrength * (0.38 + 0.62 * vLayer);
+      }
       #include <opaque_fragment>`);
   };
-  material.customProgramCacheKey = () => 'sheep-shell-fur-v3';
+  material.customProgramCacheKey = () => 'sheep-shell-fur-breed-v4';
   const mesh = new THREE.Mesh(geometry, material);
   mesh.name = 'fleeceShells';
   mesh.userData.skipAO = true;
@@ -564,6 +630,25 @@ export class SheepMesh {
   private readonly rubLocal = { value: new THREE.Vector3(0, 0.2, 0) };
   private readonly rubState = { value: new THREE.Vector2(0, 0) };
   private readonly rubTargetLocal = new THREE.Vector3(0, 0.2, 0);
+  private readonly tintUniforms: WoolTintUniforms = {
+    tipColor: { value: new THREE.Color(0xfaf5ea) },
+    tipMix: { value: 0 },
+    sheenTint: { value: new THREE.Color(0xfff0d0) },
+    glowStrength: { value: 0 },
+  };
+  private readonly fleeceMaterial: THREE.MeshStandardMaterial;
+  private readonly shellMaterial: THREE.MeshStandardMaterial;
+  private readonly baseWoolColor = new THREE.Color(0xfaf5ea);
+  private readonly targetWoolColor = new THREE.Color(0xfaf5ea);
+  private readonly coreDarken = new THREE.Color(0.84, 0.78, 0.71);
+  private readonly ornamentGroups: Record<Exclude<SheepOrnament, 'none'>, THREE.Group>;
+  private readonly baseScale: number;
+  private breedScaleBias = 1;
+  private breedFluffBoost = 1;
+  private lifeStage: SheepMeshLifeStage = 'adult';
+  private growthProgress = 1;
+  private currentOrnament: SheepOrnament = 'none';
+  private ornamentMix = 0;
   private rubTargetStrength = 0;
   private readonly random: () => number;
   private readonly phase: number;
@@ -578,11 +663,21 @@ export class SheepMesh {
     this.phase = this.random() * tau;
     this.blinkIn = 2.4 + 2.8 * this.random();
     this.root.name = 'Sheep';
-    this.root.scale.setScalar(appearance.scale ?? 0.94 + this.random() * 0.12);
-    const fleece = felt(appearance.woolColor ?? 0xfaf5ea, true, this.sheen, this.rubLocal, this.rubState);
+    this.baseScale = appearance.scale ?? 0.94 + this.random() * 0.12;
+    this.baseWoolColor.set(appearance.woolColor ?? 0xfaf5ea);
+    this.targetWoolColor.copy(this.baseWoolColor);
+    const fleece = felt(
+      this.baseWoolColor,
+      true,
+      this.sheen,
+      this.rubLocal,
+      this.rubState,
+      this.tintUniforms,
+    );
     fleece.vertexColors = true;
-    const shellColor = fleece.color.clone();
-    fleece.color.multiply(new THREE.Color(0.84, 0.78, 0.71));
+    this.fleeceMaterial = fleece;
+    const shellColor = this.baseWoolColor.clone();
+    fleece.color.copy(this.baseWoolColor).multiply(this.coreDarken);
     const suede = felt(appearance.faceColor ?? 0x5a4f49, false, { value: 0.078 });
     const hoof = felt(0x3a302c, false, { value: 0.032 });
     hoof.roughness = 0.62;
@@ -628,10 +723,19 @@ export class SheepMesh {
     part(this.headGroup, nose, pink, 0, 0, 0);
     const hairstyle = appearance.hairstyle ?? HAIRSTYLES[Math.floor(this.random() * HAIRSTYLES.length)];
     const forelock = part(this.headGroup, forelockGeometry(hairstyle, this.random), fleece, 0, 0.232, 0.157);
-    const shells = fleeceShells([trunk, forelock, pom], shellColor, this.furLength, this.rubLocal, this.rubState);
+    const shells = fleeceShells(
+      [trunk, forelock, pom],
+      shellColor,
+      this.furLength,
+      this.rubLocal,
+      this.rubState,
+      this.tintUniforms,
+    );
+    this.shellMaterial = shells.material;
     this.bodyGroup.add(shells);
     this.geometries.add(shells.geometry);
     this.materials.add(shells.material);
+    this.ornamentGroups = this.createOrnaments(small, bead);
     const earSuede = felt(0xffffff, false, { value: 0.078 });
     earSuede.vertexColors = true;
     const leaf = earGeometry(suede.color, pink.color);
@@ -683,13 +787,172 @@ export class SheepMesh {
     this.root.add(this.groundShadow);
     this.materials.add(shadowMaterial);
     this.geometries.add(this.groundShadow.geometry);
+    this.lifeStage = appearance.lifeStage ?? 'adult';
+    this.growthProgress = clamp(appearance.growthProgress ?? (this.lifeStage === 'adult' ? 1 : 0), 0, 1);
+    if (appearance.breedVisual) {
+      this.applyBreedVisual(appearance.breedVisual, appearance.tintProgress ?? (this.lifeStage === 'adult' ? 1 : 0));
+    } else {
+      this.refreshBodyProportions();
+    }
     this.setWoolGrowth(appearance.initialWoolGrowth ?? 0.55);
+  }
+
+  /** 构建低面数软陶微饰（小雏菊 / 落樱花瓣 / 露珠），默认隐藏，按品种与渐染进度显现。 */
+  private createOrnaments(
+    small: THREE.SphereGeometry,
+    bead: THREE.SphereGeometry,
+  ): Record<Exclude<SheepOrnament, 'none'>, THREE.Group> {
+    const petalGeo = new THREE.SphereGeometry(1, 8, 6);
+    this.geometries.add(petalGeo);
+
+    // 1) 小雏菊绒羊：头顶侧边 2 朵鹅黄蕊白瓣迷你雏菊
+    const daisyGroup = new THREE.Group();
+    daisyGroup.name = 'OrnamentDaisy';
+    daisyGroup.visible = false;
+    const daisyWhite = new THREE.MeshStandardMaterial({ color: 0xfffcf4, roughness: 0.78 });
+    const daisyGold = new THREE.MeshStandardMaterial({ color: 0xf4c542, roughness: 0.72 });
+    this.materials.add(daisyWhite);
+    this.materials.add(daisyGold);
+    const daisySpots: Array<[number, number, number, number, number, number]> = [
+      [0.068, 0.278, 0.165, -0.35, 0.35, 1.0],
+      [-0.056, 0.268, 0.188, -0.25, -0.45, 0.78],
+    ];
+    for (const [x, y, z, rx, rz, s] of daisySpots) {
+      const flower = new THREE.Group();
+      flower.position.set(x, y, z);
+      flower.rotation.set(rx, 0, rz);
+      flower.scale.setScalar(s);
+      const center = new THREE.Mesh(bead, daisyGold);
+      center.scale.set(0.014, 0.009, 0.014);
+      flower.add(center);
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * tau;
+        const p = new THREE.Mesh(petalGeo, daisyWhite);
+        p.position.set(Math.cos(a) * 0.020, -0.002, Math.sin(a) * 0.020);
+        p.rotation.y = -a;
+        p.scale.set(0.013, 0.0045, 0.0075);
+        flower.add(p);
+      }
+      daisyGroup.add(flower);
+    }
+    this.headGroup.add(daisyGroup);
+
+    // 2) 落樱粉绒羊：刘海与耳畔轻沾 2 片柔粉微卷花瓣
+    const sakuraGroup = new THREE.Group();
+    sakuraGroup.name = 'OrnamentSakura';
+    sakuraGroup.visible = false;
+    const sakuraPink = new THREE.MeshStandardMaterial({ color: 0xf8b9cc, roughness: 0.76 });
+    const sakuraLight = new THREE.MeshStandardMaterial({ color: 0xffd7e3, roughness: 0.74 });
+    this.materials.add(sakuraPink);
+    this.materials.add(sakuraLight);
+    const petalSpots: Array<[number, number, number, number, number, number, THREE.Material]> = [
+      [0.048, 0.285, 0.168, 0.38, 0.55, -0.32, sakuraPink],
+      [-0.064, 0.266, 0.152, 0.52, -0.48, 0.44, sakuraLight],
+    ];
+    for (const [x, y, z, rx, ry, rz, mat] of petalSpots) {
+      const petal = new THREE.Mesh(petalGeo, mat);
+      petal.position.set(x, y, z);
+      petal.rotation.set(rx, ry, rz);
+      petal.scale.set(0.024, 0.0055, 0.016);
+      sakuraGroup.add(petal);
+    }
+    this.headGroup.add(sakuraGroup);
+
+    // 3) 溪畔水波羊 / 朝露蜜桃羊：毛尖 3 颗清漆微光小水珠
+    const dropletGroup = new THREE.Group();
+    dropletGroup.name = 'OrnamentDroplet';
+    dropletGroup.visible = false;
+    const dewMat = new THREE.MeshPhysicalMaterial({
+      color: 0xdff5ff,
+      roughness: 0.06,
+      metalness: 0,
+      clearcoat: 1,
+      clearcoatRoughness: 0.03,
+      envMapIntensity: 1.8,
+    });
+    this.materials.add(dewMat);
+    const dewSpots: Array<[number, number, number, number]> = [
+      [0.052, 0.282, 0.174, 0.011],
+      [-0.045, 0.274, 0.184, 0.009],
+      [0.012, 0.295, 0.145, 0.008],
+    ];
+    for (const [x, y, z, r] of dewSpots) {
+      const drop = new THREE.Mesh(small, dewMat);
+      drop.position.set(x, y, z);
+      drop.scale.set(r, r * 1.15, r);
+      dropletGroup.add(drop);
+    }
+    this.headGroup.add(dropletGroup);
+
+    return {
+      daisy: daisyGroup,
+      sakura: sakuraGroup,
+      droplet: dropletGroup,
+    };
+  }
+
+  /** 应用品种外观与渐染进度（0 = 奶白底色，1 = 完整品种色泽与微饰），零重建 Mesh。 */
+  applyBreedVisual(visual: SheepBreedVisual, tintProgress: number): void {
+    const mix = clamp(tintProgress, 0, 1);
+    this.breedScaleBias = visual.scaleBias ?? 1;
+    this.breedFluffBoost = visual.fluffBoost ?? 1;
+
+    this.targetWoolColor.setHex(visual.woolColor);
+    const blendedWool = this.baseWoolColor.clone().lerp(this.targetWoolColor, mix);
+    this.shellMaterial.color.copy(blendedWool);
+    this.fleeceMaterial.color.copy(blendedWool).multiply(this.coreDarken);
+
+    this.tintUniforms.tipColor.value.setHex(visual.tipColor);
+    this.tintUniforms.tipMix.value = mix;
+    this.tintUniforms.sheenTint.value.setHex(visual.sheenTint ?? 0xfff0d0);
+    this.tintUniforms.glowStrength.value = (visual.emissiveGlow ?? 0) * mix;
+
+    this.currentOrnament = visual.ornament ?? 'none';
+    this.ornamentMix = mix;
+    this.refreshOrnaments();
+    this.refreshBodyProportions();
+    this.setWoolGrowth(this.growth);
+  }
+
+  /** 设置幼年/成年形态与成长进度：幼年圆滚滚小体型、大头萌感与短软绒毛。 */
+  setLifeStage(stage: SheepMeshLifeStage, growthProgress: number): void {
+    this.lifeStage = stage;
+    this.growthProgress = clamp(growthProgress, 0, 1);
+    this.refreshBodyProportions();
+    this.refreshOrnaments();
+    this.setWoolGrowth(this.growth);
+  }
+
+  private refreshBodyProportions(): void {
+    const isLamb = this.lifeStage === 'lamb';
+    const growT = isLamb ? this.growthProgress : 1;
+    const stageScale = isLamb ? THREE.MathUtils.lerp(0.64, 0.94, growT) : 1;
+    const bias = THREE.MathUtils.lerp(1, this.breedScaleBias, growT);
+    this.root.scale.setScalar(this.baseScale * stageScale * bias);
+
+    const headRatio = isLamb ? THREE.MathUtils.lerp(1.18, 1.02, growT) : 1;
+    this.headGroup.scale.setScalar(headRatio);
+  }
+
+  private refreshOrnaments(): void {
+    const active = this.currentOrnament;
+    const appear = THREE.MathUtils.smoothstep(this.ornamentMix, 0.38, 0.95);
+    const show = active !== 'none' && appear > 0.02;
+    for (const key of ['daisy', 'sakura', 'droplet'] as const) {
+      const grp = this.ornamentGroups[key];
+      const visible = show && key === active;
+      grp.visible = visible;
+      if (visible) grp.scale.setScalar(0.45 + 0.55 * appear);
+    }
   }
 
   setWoolGrowth(growth: number) {
     this.growth = clamp(growth, 0, 1);
-    this.furLength.value = 0.008 + 0.024 * this.growth;
-    this.woolGroup.scale.setScalar(0.78 + 0.48 * this.growth);
+    const isLamb = this.lifeStage === 'lamb';
+    const furStageMul = isLamb ? THREE.MathUtils.lerp(0.58, 0.94, this.growthProgress) : 1;
+    const fluff = THREE.MathUtils.lerp(1, this.breedFluffBoost, isLamb ? this.growthProgress : 1);
+    this.furLength.value = (0.008 + 0.024 * this.growth) * furStageMul * fluff;
+    this.woolGroup.scale.setScalar((0.78 + 0.48 * this.growth) * (0.94 + 0.06 * fluff));
     this.sheen.value = 0.065 + 0.045 * this.growth;
   }
 
