@@ -899,10 +899,14 @@ const cloudPalettePayload = {
 const applyDayNightFrame = (frame: DayNightFrame) => {
   backgroundColor.copy(frame.paperColor);
   fog.color.copy(frame.paperColor);
-  fog.density = frame.fogDensity;
+  // 距离自适应轻空气透视：近处保留极轻空气感，拉远看全景时按距离反比柔和衰减，避免灰白发朦。
+  const camTarget = pastureCamera.getTarget();
+  const camPos = pastureCamera.camera.position;
+  const camDist = Math.hypot(camPos.x - camTarget.x, camPos.y, camPos.z - camTarget.z);
+  const fogDistScale = Math.min(1, 11.5 / Math.max(11.5, camDist)) * 0.58;
+  fog.density = frame.fogDensity * fogDistScale;
 
   // 动态阴影相机跟随镜头观察中心（按 0.25m 纹素步进对齐防抖），大地图任何角落阴影都刀锋高清。
-  const camTarget = pastureCamera.getTarget();
   const snapX = Math.round(camTarget.x * 4) / 4;
   const snapZ = Math.round(camTarget.z * 4) / 4;
   sun.target.position.set(snapX, 0, snapZ);
