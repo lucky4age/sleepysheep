@@ -1,6 +1,7 @@
 ﻿import * as THREE from 'three';
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { DioramaField } from './diorama';
+import type { PropFactory } from './propFactory';
 
 type Spot = { x: number; z: number };
 function besidePath(field: DioramaField, x0: number, z0: number): Spot {
@@ -97,25 +98,50 @@ function groundGlow(field: DioramaField, spot: Spot) {
   return disc;
 }
 
+interface LanternLamp {
+  lamp: THREE.Object3D;
+  spot: Spot;
+  light: THREE.PointLight;
+  wick: THREE.MeshStandardMaterial;
+  disc: ReturnType<typeof groundGlow>;
+}
+
 export class PastureLanterns {
   readonly group = new THREE.Group();
   private readonly field: DioramaField;
+  private readonly factory: PropFactory | null;
   private readonly spots: Spot[];
-  private readonly lamps: {
-    lamp: THREE.Object3D;
-    spot: Spot;
-    light: THREE.PointLight;
-    disc: ReturnType<typeof groundGlow>;
-  }[] = [];
+  private readonly lamps: LanternLamp[] = [];
   private readonly wick = new THREE.MeshStandardMaterial({
     color: 0xffe5b3, emissive: 0xffc76e, emissiveIntensity: 0, roughness: 0.75,
   });
 
-  constructor(field: DioramaField) {
+  constructor(field: DioramaField, factory?: PropFactory) {
     this.field = field;
+    this.factory = factory ?? null;
     this.group.name = 'Pasture lanterns';
     this.spots = [[0.45, 0.35], [-3.45, 1.55], [3.45, 0.75]].map(([x, z]) => besidePath(field, x, z));
-    // All three silhouettes share the same four meshes and materials.
+
+    if (factory) {
+      // 原生路灯复用共享工厂的高精铁艺灯体，地面光晕仍按坡面贴合。
+      this.spots.forEach((spot, i) => {
+        const built = factory.createProp('warm_lantern', { isPreview: false });
+        const { light, wick } = built;
+        if (!light || !wick) return;
+        const lamp = built.visual;
+        lamp.position.set(spot.x, field.getGroundHeight(spot.x, spot.z), spot.z);
+        lamp.rotation.y = [2.45, -0.48, 1.32][i];
+        // 工厂自带的水平光盘会浮在坡面之上，隐藏后沿用下面的贴地光晕。
+        if (built.glowDisc) built.glowDisc.visible = false;
+        const disc = groundGlow(field, spot);
+        this.group.add(lamp, disc);
+        this.lamps.push({ lamp, spot, light, wick, disc });
+      });
+      this.update(0, 0, 0);
+      return;
+    }
+
+    // 未注入工厂时保留原有兜底模型：三个灯体共享同一套几何体与材质。
     const model = new THREE.Group();
     const stone = new THREE.Mesh(new THREE.SphereGeometry(1, 12, 8),
       new THREE.MeshStandardMaterial({ color: 0x968b78, roughness: 0.96 }));
@@ -144,7 +170,7 @@ export class PastureLanterns {
       lamp.add(light);
       const disc = groundGlow(field, spot);
       this.group.add(lamp, disc);
-      this.lamps.push({ lamp, spot, light, disc });
+      this.lamps.push({ lamp, spot, light, wick: this.wick, disc });
     });
     this.update(0, 0, 0);
   }
@@ -155,9 +181,8 @@ export class PastureLanterns {
 
   update(_dt: number, elapsed: number, lampGlow: number): void {
     const glow = THREE.MathUtils.clamp(lampGlow, 0, 1);
-    this.wick.emissiveIntensity = glow * 3.2;
     for (let i = 0; i < this.lamps.length; i++) {
-      const { lamp, spot, light, disc } = this.lamps[i];
+      const { lamp, spot, light, wick, disc } = this.lamps[i];
       const stageVis = this.field.getStageMask(spot.x, spot.z);
       lamp.visible = stageVis > 0.02;
       if (lamp.visible) {
@@ -165,6 +190,7 @@ export class PastureLanterns {
       }
       const breath = 1 + 0.021 * Math.sin(elapsed * 1.7 + i * 2.1) + 0.009 * Math.sin(elapsed * 3.1 + i);
       const effectiveGlow = glow * stageVis;
+      wick.emissiveIntensity = glow * 3.2;
       light.intensity = effectiveGlow * breath * 2.4;
       light.visible = disc.visible = effectiveGlow > 0.01;
       disc.material.uniforms.uGlow.value = effectiveGlow * breath;
@@ -173,10 +199,23 @@ export class PastureLanterns {
 
   dispose(): void {
     const geometries = new Set<THREE.BufferGeometry>(), materials = new Set<THREE.Material>();
-    this.group.traverse(obj => {
-      if (obj instanceof THREE.Mesh) { geometries.add(obj.geometry); materials.add(obj.material); }
-      if (obj instanceof THREE.PointLight) obj.dispose();
-    });
+    for (const { lamp, disc } of this.lamps) {
+      if (this.factory) {
+        // 共享工厂只释放灯体实例自有的资源（例如灯芯材质），共享资产保持存活。
+        this.factory.disposeProp(lamp);
+      } else {
+        lamp.traverse(obj => {
+          if (obj instanceof THREE.Mesh) {
+            geometries.add(obj.geometry);
+            if (Array.isArray(obj.material)) obj.material.forEach(m => materials.add(m));
+            else materials.add(obj.material);
+          }
+          if (obj instanceof THREE.PointLight) obj.dispose();
+        });
+      }
+      geometries.add(disc.geometry);
+      materials.add(disc.material);
+    }
     for (const geometry of geometries) geometry.dispose();
     for (const material of materials) material.dispose();
     this.group.removeFromParent();

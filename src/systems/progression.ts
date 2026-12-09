@@ -98,6 +98,68 @@ export function getDecorationCatalogItem(type: DecorationType): DecorationCatalo
 }
 
 /* ------------------------------------------------------------------ */
+/* 1b. 装饰资产类型、随机个体与植物生长周期                              */
+/* ------------------------------------------------------------------ */
+
+/** 场景里可摆放的全部道具资产：目录内装饰 + 场景自带的树木与溪石。 */
+export type PropAssetType = DecorationType | 'green_tree' | 'river_stone';
+
+/** 植物生长进度达到该值时，才开始发挥完整生态浸润作用。 */
+export const PLANT_ECOLOGY_THRESHOLD = 0.65;
+
+const HOUR_SECONDS = 3600;
+
+/**
+ * 植物从幼苗长到成熟所需的秒数。
+ * 非植物类道具（路灯、风车、溪石等）不在表中，生长周期为 0。
+ */
+const PLANT_GROWTH_SECONDS: Readonly<Record<string, number>> = {
+  sakura_tree: 3 * HOUR_SECONDS,
+  green_tree: 3 * HOUR_SECONDS,
+  flower_patch: 1.5 * HOUR_SECONDS,
+};
+
+/** 返回该道具从幼苗长到成熟所需秒数；非植物返回 0。 */
+export function getPlantGrowthSeconds(type: string): number {
+  const seconds = PLANT_GROWTH_SECONDS[type];
+  return typeof seconds === 'number' && Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
+}
+
+/** 是否为会经历生长周期的植物类装饰。 */
+export function isPlantDecorationType(type: string): boolean {
+  return getPlantGrowthSeconds(type) > 0;
+}
+
+/**
+ * 植物是否已发挥完整生态作用。
+ * 非植物恒为 true；植物需 growthProgress >= {@link PLANT_ECOLOGY_THRESHOLD}，
+ * 未提供进度时按已成熟处理（兼容旧存档）。
+ */
+export function isPlantEcologicallyActive(type: string, growthProgress?: number): boolean {
+  if (!isPlantDecorationType(type)) return true;
+  return (growthProgress ?? 1) >= PLANT_ECOLOGY_THRESHOLD;
+}
+
+/** 生成 [1, 0x7fffffff] 范围内的随机 32 位正整数，作为装饰物的持久随机种子。 */
+export function createDecorationSeed(): number {
+  return Math.floor(Math.random() * 0x7fffffff) + 1;
+}
+
+/**
+ * 由装饰 id 确定性派生种子（FNV-1a 32 位哈希后截取 31 位），
+ * 用于旧存档缺少 seed 时补齐，保证同一 id 永远得到同一形态。
+ */
+export function deriveDecorationSeed(id: string): number {
+  const text = typeof id === 'string' ? id : String(id);
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return (hash & 0x7fffffff) || 1;
+}
+
+/* ------------------------------------------------------------------ */
 /* 2. 居民心愿系统                                                      */
 /* ------------------------------------------------------------------ */
 

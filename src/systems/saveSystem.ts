@@ -9,7 +9,10 @@ import {
   type SheepTraitId,
 } from '../entities/sheepBreeds';
 import {
+  deriveDecorationSeed,
+  getPlantGrowthSeconds,
   isDecorationType,
+  isPlantDecorationType,
   type DecorationType,
   type ResidentWish,
   type WishKind,
@@ -62,6 +65,12 @@ export interface SavedDecoration {
   x: number;
   z: number;
   yaw: number;
+  /** 持久化随机种子（驱动植物个体形态差异）；旧存档缺省时按 id 确定性派生 */
+  seed?: number;
+  /** 植物生长进度 0..1，1 = 成熟；非植物恒为 1；旧存档缺省补 1 */
+  growthProgress?: number;
+  /** 是否可收回推车（默认 true；核心实景入口为 false） */
+  removable?: boolean;
 }
 
 export interface SaveSettings {
@@ -120,6 +129,10 @@ export interface OfflineSettlementSummary {
   updatedSheep: SavedSheep[];
   /** 本次离线期间长大的幼年羊定型的品种列表 */
   maturedBreeds: string[];
+  /** 结算后的装饰快照（含本次离线生长推进后的 growthProgress） */
+  updatedDecorations: SavedDecoration[];
+  /** 本次离线期间从未达 1 长成 1 的植物装饰 id 列表 */
+  maturedDecorationIds: string[];
 }
 
 export const SAVE_STORAGE_KEY = '108_sheep_save_v1';
@@ -320,6 +333,20 @@ function cloneSheep(sheep: SavedSheep): SavedSheep {
   return { ...sheep, environmentSeconds: cloneExposure(sheep.environmentSeconds) };
 }
 
+function cloneDecoration(decoration: SavedDecoration): SavedDecoration {
+  const out: SavedDecoration = {
+    id: decoration.id,
+    type: decoration.type,
+    x: decoration.x,
+    z: decoration.z,
+    yaw: decoration.yaw,
+  };
+  if (decoration.seed !== undefined) out.seed = decoration.seed;
+  if (decoration.growthProgress !== undefined) out.growthProgress = decoration.growthProgress;
+  if (decoration.removable !== undefined) out.removable = decoration.removable;
+  return out;
+}
+
 /**
  * 离线时间结算：纯函数，不修改入参 save，返回新的 sheep 快照与新掉落的毛球。
  */
@@ -349,6 +376,8 @@ export function settleOfflineProgress(
       grassHealthAfter: grassHealthBefore,
       updatedSheep: save.sheep.map(cloneSheep),
       maturedBreeds: [],
+      updatedDecorations: save.decorations.map(cloneDecoration),
+      maturedDecorationIds: [],
     };
   }
 
@@ -452,6 +481,25 @@ export function settleOfflineProgress(
     updatedSheep.push(sheep);
   }
 
+  // 装饰物离线生长：植物按各自周期推进，非植物保持成熟。
+  const updatedDecorations: SavedDecoration[] = [];
+  const maturedDecorationIds: string[] = [];
+  for (const source of save.decorations) {
+    const decoration = cloneDecoration(source);
+    const growthSeconds = getPlantGrowthSeconds(decoration.type);
+    if (growthSeconds > 0) {
+      const before = clamp(finiteNumber(decoration.growthProgress, 1), 0, 1);
+      if (before < 1) {
+        const after = clamp(before + elapsedSeconds / growthSeconds, 0, 1);
+        decoration.growthProgress = after;
+        if (after >= 1) maturedDecorationIds.push(decoration.id);
+      }
+    } else {
+      decoration.growthProgress = 1;
+    }
+    updatedDecorations.push(decoration);
+  }
+
   const grassHealthAfter = clamp(grassHealthBefore + elapsedSeconds / 1800, 0, 1);
 
   return {
@@ -463,6 +511,8 @@ export function settleOfflineProgress(
     grassHealthAfter,
     updatedSheep,
     maturedBreeds,
+    updatedDecorations,
+    maturedDecorationIds,
   };
 }
 
@@ -512,12 +562,26 @@ function sanitizeDecoration(raw: unknown): SavedDecoration | null {
   if (!raw || typeof raw !== 'object') return null;
   const source = raw as Record<string, unknown>;
   if (typeof source.id !== 'string' || typeof source.type !== 'string') return null;
+
+  const rawSeed = source.seed;
+  const seed = typeof rawSeed === 'number'
+    && Number.isFinite(rawSeed)
+    && Number.isInteger(rawSeed)
+    && rawSeed > 0
+    ? (Math.trunc(rawSeed) >>> 0) || deriveDecorationSeed(source.id)
+    : deriveDecorationSeed(source.id);
+
+  const isPlant = isPlantDecorationType(source.type);
+
   return {
     id: source.id,
     type: source.type,
     x: finiteNumber(source.x, 0),
     z: finiteNumber(source.z, 0),
     yaw: finiteNumber(source.yaw, 0),
+    seed,
+    growthProgress: isPlant ? clampNumber(source.growthProgress, 0, 1, 1) : 1,
+    removable: source.removable === false ? false : true,
   };
 }
 

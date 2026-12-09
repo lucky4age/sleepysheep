@@ -11,6 +11,7 @@ import { PastureProps } from './world/props';
 import { WindTrails } from './world/windTrails';
 import { WorldEntries, type WorldEntryId } from './world/worldEntries';
 import { PastureDecorations } from './world/decorations';
+import { PropFactory } from './world/propFactory';
 import { SheepFlock } from './entities/sheepAI';
 import { setSheepSunDirection } from './entities/sheepMesh';
 import { WoolBallSystem } from './entities/woolBall';
@@ -25,11 +26,13 @@ import type { SheepTraitId } from './entities/sheepBreeds';
 import {
   WOOL_TO_COINS_RATE,
   canFulfillWoolWish,
+  createDecorationSeed,
   createInitialWishes,
   evaluateExpansion,
   findEligibleSheepForWish,
   getDecorationCatalogItem,
   getStageConfig,
+  isPlantDecorationType,
   replenishWishes,
   type DecorationType,
   type ExpansionStage,
@@ -41,6 +44,7 @@ import {
   settleOfflineProgress,
   type OfflineSettlementSummary,
   type PastureSaveData,
+  type SavedDecoration,
   type SavedSheep,
 } from './systems/saveSystem';
 
@@ -290,6 +294,15 @@ interface SheepDebug {
     placedDecorationCount: number;
     inventory: Partial<Record<DecorationType, number>>;
   };
+  setPlantGrowth: (progress: number) => void;
+  advancePlantGrowth: (seconds: number) => void;
+  placeDecoration: (
+    type: DecorationType,
+    x: number,
+    z: number,
+    opts?: { seed?: number; growthProgress?: number; yaw?: number },
+  ) => string | null;
+  getDecorations: () => SavedDecoration[];
 }
 
 declare global {
@@ -403,17 +416,20 @@ diorama.setCloudShadows(props.getCloudShadows());
 props.setWaterSplashHandler((x, z, strength) => diorama.addWaterRipple(x, z, strength));
 engine.scene.add(props.group);
 
-const lanterns = new PastureLanterns(diorama.field);
+// 高精共享资产工厂：路灯、实景入口与玩家装饰共用同一套几何体与材质。
+const propFactory = new PropFactory({ environment: environmentTarget.texture });
+
+const lanterns = new PastureLanterns(diorama.field, propFactory);
 engine.scene.add(lanterns.group);
 
-const worldEntries = new WorldEntries(diorama.field, lanterns.getLanternSpots());
+const worldEntries = new WorldEntries(diorama.field, propFactory, lanterns.getLanternSpots());
 engine.scene.add(worldEntries.group);
 const syncWishNotes = () => {
   worldEntries.setWishNoteTints(activeWishes.map((w) => w.noteTint));
 };
 syncWishNotes();
 
-const decorations = new PastureDecorations(diorama.field, loadedSave?.decorations ?? []);
+const decorations = new PastureDecorations(diorama.field, propFactory, loadedSave?.decorations ?? []);
 engine.scene.add(decorations.group);
 
 const getAllLanternSpots = () => [
@@ -447,6 +463,7 @@ if (loadedSave) {
   if (startupSettlement.applied) {
     grassHealth = startupSettlement.grassHealthAfter;
     for (const breedId of startupSettlement.maturedBreeds) discoveredBreeds.add(breedId);
+    decorations.applyOfflineState(startupSettlement.updatedDecorations);
   }
 }
 
@@ -539,7 +556,19 @@ const placementController = new DecorationPlacementController({
     if (owned <= 0) return;
     if (owned <= 1) delete decorationInventory[type];
     else decorationInventory[type] = owned - 1;
-    decorations.addDecoration({ id: createDecorationId(type), type, x, z, yaw }, true);
+    // 每株新植物绑定独立随机种子，并从幼苗开始平滑生长。
+    const seed = createDecorationSeed();
+    const growthProgress = isPlantDecorationType(type) ? 0 : 1;
+    decorations.addDecoration({
+      id: createDecorationId(type),
+      type,
+      x,
+      z,
+      yaw,
+      seed,
+      growthProgress,
+      removable: true,
+    }, true);
     props.addGrassImpulse(x, z, 1.05);
     syncEnvironmentSpots();
     worldPanels?.refresh();
@@ -939,6 +968,8 @@ function settleAndApply(elapsedSeconds: number): OfflineSettlementSummary {
     for (const drop of summary.newDrops) {
       woolBalls.spawnResting(drop.x, drop.z, drop.color);
     }
+    decorations.applyOfflineState(summary.updatedDecorations);
+    syncEnvironmentSpots();
     codexPanel?.refresh();
   }
   return summary;
@@ -971,6 +1002,7 @@ engine.onUpdate((dt, elapsed) => {
   motesTime.value = elapsed;
   const dnFrame = dayNight.update(dt, elapsed);
   applyDayNightFrame(dnFrame);
+  propFactory.update(elapsed);
   lanterns.update(dt, elapsed, dnFrame.lampGlow);
   worldEntries.update(dt, elapsed);
   decorations.update(dt, elapsed, dnFrame.lampGlow);
@@ -1106,4 +1138,36 @@ window.__sheepDebug = {
     placedDecorationCount: decorations.getCount(),
     inventory: { ...decorationInventory },
   }),
+  setPlantGrowth: (progress) => {
+    decorations.setAllPlantGrowth(progress);
+    syncEnvironmentSpots();
+    scheduleSave();
+  },
+  advancePlantGrowth: (seconds) => {
+    decorations.advancePlantGrowth(seconds);
+    syncEnvironmentSpots();
+    scheduleSave();
+  },
+  placeDecoration: (type, x, z, opts = {}) => {
+    const seed = opts.seed ?? createDecorationSeed();
+    const growthProgress = opts.growthProgress ?? (isPlantDecorationType(type) ? 0 : 1);
+    const id = createDecorationId(type);
+    const handle = decorations.addDecoration({
+      id,
+      type,
+      x,
+      z,
+      yaw: opts.yaw ?? 0,
+      seed,
+      growthProgress,
+      removable: true,
+    }, true);
+    if (!handle) return null;
+    props.addGrassImpulse(x, z, 1.0);
+    syncEnvironmentSpots();
+    worldPanels?.refresh();
+    scheduleSave();
+    return id;
+  },
+  getDecorations: () => decorations.exportState(),
 };
