@@ -585,8 +585,8 @@ const STAGE_CONFIGS: Record<ExpansionStage, StageConfig> = {
     name: '春樱溪谷完整牧场',
     subtitle: '修桥跨溪解锁西北樱花丘陵，三倍大田园自由拖动漫游',
     maxSheep: 12,
-    defaultCameraDistance: 13.8,
-    panBounds: { minX: -11.6, maxX: 10.6, minZ: -8.6, maxZ: 8.6 },
+    defaultCameraDistance: 14.4,
+    panBounds: { minX: -15.8, maxX: 10.2, minZ: -9.0, maxZ: 9.0 },
   },
 };
 
