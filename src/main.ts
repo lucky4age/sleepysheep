@@ -6,11 +6,9 @@ import { Engine } from './core/engine';
 import { PastureCamera } from './core/camera';
 import { PastureDiorama } from './world/diorama';
 import { DayNightSystem, type DayNightFrame, type TimeMode } from './world/dayNight';
-import { PastureLanterns } from './world/lanterns';
 import { PastureProps } from './world/props';
 import { WindTrails } from './world/windTrails';
-import { WorldEntries, type WorldEntryId } from './world/worldEntries';
-import { PastureDecorations } from './world/decorations';
+import { PastureDecorations, createDefaultWorldProps } from './world/decorations';
 import { PropFactory } from './world/propFactory';
 import { SheepFlock } from './entities/sheepAI';
 import { setSheepSunDirection } from './entities/sheepMesh';
@@ -20,6 +18,7 @@ import { DecorationPlacementController } from './interaction/placement';
 import { CornerControls } from './ui/cornerControls';
 import { BreedCodexPanel } from './ui/breedCodex';
 import { DebugConsole } from './ui/debugConsole';
+import { PropToolbar } from './ui/propToolbar';
 import { SheepToolbar } from './ui/sheepToolbar';
 import { TransientWoolHud } from './ui/transientHud';
 import { WorldPanels, type WorldPanelKind } from './ui/worldPanels';
@@ -420,34 +419,28 @@ diorama.setCloudShadows(props.getCloudShadows());
 props.setWaterSplashHandler((x, z, strength) => diorama.addWaterRipple(x, z, strength));
 engine.scene.add(props.group);
 
-// 高精共享资产工厂：路灯、实景入口与玩家装饰共用同一套几何体与材质。
+// 高精共享资产工厂：全场景可动实体共用同一套几何体与材质。
 const propFactory = new PropFactory({ environment: environmentTarget.texture });
 
-const lanterns = new PastureLanterns(diorama.field, propFactory);
-engine.scene.add(lanterns.group);
+// 首次开局或旧存档升级时，将原生樱花树/绿树/路灯/河石/雏菊/心愿看板/园艺推车统一实体化入库。
+const initialDecorations: SavedDecoration[] = loadedSave?.worldPropsSeeded
+  ? (loadedSave.decorations ?? [])
+  : [
+      ...createDefaultWorldProps(diorama.field),
+      ...(loadedSave?.decorations ?? []),
+    ];
 
-const worldEntries = new WorldEntries(diorama.field, propFactory, lanterns.getLanternSpots());
-engine.scene.add(worldEntries.group);
+const decorations = new PastureDecorations(diorama.field, propFactory, initialDecorations);
+engine.scene.add(decorations.group);
+
 const syncWishNotes = () => {
-  worldEntries.setWishNoteTints(activeWishes.map((w) => w.noteTint));
+  decorations.setWishNoteTints(activeWishes.map((w) => w.noteTint));
 };
 syncWishNotes();
 
-const decorations = new PastureDecorations(diorama.field, propFactory, loadedSave?.decorations ?? []);
-engine.scene.add(decorations.group);
-
-const getAllLanternSpots = () => [
-  ...lanterns.getLanternSpots(),
-  ...decorations.getLanternSpots(),
-];
-const getAllSakuraSpots = () => [
-  ...props.getSakuraSpots(),
-  ...decorations.getSakuraSpots(),
-];
-const getAllDaisySpots = () => [
-  ...props.getDaisySpots(),
-  ...decorations.getDaisySpots(),
-];
+const getAllLanternSpots = () => decorations.getLanternSpots();
+const getAllSakuraSpots = () => decorations.getSakuraSpots();
+const getAllDaisySpots = () => decorations.getDaisySpots();
 
 const windTrails = new WindTrails(diorama.field);
 if (initialPowerSave) windTrails.setPowerSave(true);
@@ -486,6 +479,7 @@ const syncEnvironmentSpots = () => {
     daisy: getAllDaisySpots(),
     cloudShadows: props.getCloudShadows(),
   });
+  props.setSakuraCanopies(decorations.getSakuraCanopies());
 };
 syncEnvironmentSpots();
 if (!loadedSave) {
@@ -540,6 +534,32 @@ const sheepToolbar = new SheepToolbar({
   },
 });
 
+const propToolbar = new PropToolbar({
+  container: app,
+  onRotate: (handle, deltaRad) => {
+    decorations.rotateDecoration(handle.id, deltaRad);
+    scheduleSave();
+  },
+  onOpenEntry: (handle) => {
+    if (handle.type !== 'wish_board' && handle.type !== 'garden_cart') return;
+    decorations.triggerTapBounce(handle.id);
+    sheepToolbar.hide();
+    codexPanel?.close();
+    worldPanels?.open(handle.type);
+  },
+  onRecall: (handle) => {
+    if (!handle.removable || handle.type === 'wish_board' || handle.type === 'garden_cart') return;
+    const removed = decorations.removeDecoration(handle.id);
+    if (!removed) return;
+    decorationInventory[handle.type] = (decorationInventory[handle.type] ?? 0) + 1;
+    props.addGrassImpulse(handle.x, handle.z, 0.85);
+    syncEnvironmentSpots();
+    worldPanels?.refresh();
+    debugConsole?.refresh();
+    scheduleSave();
+  },
+});
+
 let nextDecoSeq = 1;
 const createDecorationId = (type: DecorationType): string =>
   `${type}-${Date.now().toString(36)}-${nextDecoSeq++}`;
@@ -550,11 +570,15 @@ const placementController = new DecorationPlacementController({
   scene: engine.scene,
   field: diorama.field,
   decorations,
-  getFixedObstacles: () => [
-    ...lanterns.getLanternSpots().map((s) => ({ x: s.x, z: s.z, radius: 0.65 })),
-    { ...worldEntries.getSpot('wish_board'), radius: 0.92 },
-    { ...worldEntries.getSpot('garden_cart'), radius: 0.92 },
-  ],
+  getFixedObstacles: () => [],
+  onTapExisting: (handle) => {
+    sheepToolbar.hide();
+    decorations.triggerTapBounce(handle.id);
+    propToolbar.show(handle);
+  },
+  onBeginLiftExisting: () => {
+    propToolbar.hide();
+  },
   onPlaceNew: (type, x, z, yaw) => {
     const owned = decorationInventory[type] ?? 0;
     if (owned <= 0) return;
@@ -576,6 +600,7 @@ const placementController = new DecorationPlacementController({
     props.addGrassImpulse(x, z, 1.05);
     syncEnvironmentSpots();
     worldPanels?.refresh();
+    debugConsole?.refresh();
     scheduleSave();
   },
   onMoveExisting: (_id, x, z) => {
@@ -587,22 +612,10 @@ const placementController = new DecorationPlacementController({
     decorationInventory[type] = (decorationInventory[type] ?? 0) + 1;
     syncEnvironmentSpots();
     worldPanels?.refresh();
+    debugConsole?.refresh();
     scheduleSave();
   },
 });
-
-const hitWorldEntryByRay = (ray: THREE.Raycaster): WorldEntryId | null => {
-  let nearestId: WorldEntryId | null = null;
-  let nearestDist = Infinity;
-  for (const target of worldEntries.getHitTargets()) {
-    const first = ray.intersectObjects(target.meshes, false)[0];
-    if (first && first.distance < nearestDist) {
-      nearestDist = first.distance;
-      nearestId = target.id;
-    }
-  }
-  return nearestId;
-};
 
 pointerController = new PasturePointerController({
   domElement: engine.domElement,
@@ -610,24 +623,19 @@ pointerController = new PasturePointerController({
   field: diorama.field,
   flock,
   woolBalls,
-  onSelectAgent: (agent) => sheepToolbar.show(agent),
+  onSelectAgent: (agent) => {
+    propToolbar.hide();
+    sheepToolbar.show(agent);
+  },
   onSheepLand: (x, z, biome) => {
     if (biome === 'stream') diorama.addWaterRipple(x, z, 0.72);
     else props.addGrassImpulse(x, z, 1.15);
     scheduleSave();
   },
   onGroundTap: (x, z, biome) => {
+    propToolbar.hide();
     if (biome === 'stream') diorama.addWaterRipple(x, z, 0.58);
     else props.addGrassImpulse(x, z, 0.85);
-  },
-  hitWorldEntry: (ray) => hitWorldEntryByRay(ray),
-  onHoverWorldEntry: (id) => worldEntries.setHovered(id as WorldEntryId | null),
-  onTapWorldEntry: (id) => {
-    const entryId = id as WorldEntryId;
-    worldEntries.triggerTapBounce(entryId);
-    sheepToolbar.hide();
-    codexPanel?.close();
-    worldPanels?.open(entryId);
   },
   isExternalBusy: () => placementController.isBusy(),
   tryExternalPointerDown: (event, ray) => placementController.tryBeginExistingPointerDown(event, ray),
@@ -656,6 +664,7 @@ const applyPowerSave = (enabled: boolean) => {
 
 const captureCleanScreenshot = (): string | null => {
   sheepToolbar.hide();
+  propToolbar.hide();
   codexPanel?.close();
   worldPanels?.close();
   placementController.cancelPlacement();
@@ -812,6 +821,7 @@ worldPanels = new WorldPanels({
   onStartPlaceDecoration: (type) => {
     if ((decorationInventory[type] ?? 0) <= 0) return;
     sheepToolbar.hide();
+    propToolbar.hide();
     codexPanel?.close();
     placementController.startPlacement(type);
   },
@@ -890,6 +900,7 @@ const applyDayNightFrame = (frame: DayNightFrame) => {
   codexPanel?.setNightTheme(frame.nightFactor > 0.45);
   worldPanels?.setNightTheme(frame.nightFactor > 0.45);
   debugConsole?.setNightTheme(frame.nightFactor > 0.45);
+  propToolbar.setNightTheme(frame.nightFactor > 0.45);
 };
 
 const findDebugSpotForDecoration = (
@@ -1112,6 +1123,7 @@ window.addEventListener('keydown', (event) => {
       return;
     }
     sheepToolbar.hide();
+    propToolbar.hide();
   }
 });
 
@@ -1146,6 +1158,7 @@ function buildSaveSnapshot(): PastureSaveData {
     decorationInventory: { ...decorationInventory },
     wishes: activeWishes.map((w) => ({ ...w })),
     completedWishCount,
+    worldPropsSeeded: true,
     discoveredBreeds: Array.from(discoveredBreeds),
     cloudPasture: cloudPasture.map((sheep) => ({
       ...sheep,
@@ -1228,8 +1241,6 @@ engine.onUpdate((dt, elapsed) => {
   const dnFrame = dayNight.update(dt, elapsed);
   applyDayNightFrame(dnFrame);
   propFactory.update(elapsed);
-  lanterns.update(dt, elapsed, dnFrame.lampGlow);
-  worldEntries.update(dt, elapsed);
   decorations.update(dt, elapsed, dnFrame.lampGlow);
   placementController.update(dt);
 
@@ -1277,10 +1288,11 @@ engine.onUpdate((dt, elapsed) => {
   woolBalls.update(dt, elapsed, pastureCamera.camera);
   woolHud.update(dt);
   sheepToolbar.update(dt, pastureCamera.camera);
+  propToolbar.update(dt, pastureCamera.camera);
 });
 engine.start(pastureCamera.camera);
 applyDayNightFrame(initialFrame);
-lanterns.update(0, 0, initialFrame.lampGlow);
+decorations.update(0, 0, initialFrame.lampGlow);
 // 启动离线结算完成后立即静默落盘一次，刷新 savedAt 基准。
 persistSaveNow();
 

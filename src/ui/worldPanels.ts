@@ -709,6 +709,21 @@ const DECORATION_ICONS: Record<DecorationType, string> = {
   <circle cx="28" cy="16.5" r="4.6" fill="#e58ea8" />
   <circle cx="18.5" cy="17.5" r="4.2" fill="#f4b3c5" />
 </svg>`,
+  green_tree: `
+<svg viewBox="0 0 40 40" aria-hidden="true" focusable="false">
+  <path d="M20 35V20" fill="none" stroke="#8e6c4e" stroke-width="2.5" stroke-linecap="round" />
+  <path d="M20 25c-3-1.4-4.8-3.8-5.8-6.4M20 23c3-1 5-2.8 6.2-5.2" fill="none" stroke="#8e6c4e" stroke-width="1.8" stroke-linecap="round" />
+  <circle cx="14" cy="14" r="5.6" fill="#709b48" />
+  <circle cx="23.5" cy="11.2" r="6.2" fill="#82a855" />
+  <circle cx="28" cy="17" r="4.8" fill="#57883e" />
+  <circle cx="18.5" cy="18" r="4.4" fill="#6b9647" />
+</svg>`,
+  river_stone: `
+<svg viewBox="0 0 40 40" aria-hidden="true" focusable="false">
+  <ellipse cx="18.5" cy="24.5" rx="11.5" ry="7.2" fill="#92897a" />
+  <path d="M10 22c3-4 10-5 15-2.5 2 1 3 2.5 3.2 4-5.5 1.8-13.5 1.5-18.2-1.5z" fill="#6f874d" opacity="0.85" />
+  <ellipse cx="29.5" cy="28.5" rx="4.6" ry="3.1" fill="#837b6d" />
+</svg>`,
   warm_lantern: `
 <svg viewBox="0 0 40 40" aria-hidden="true" focusable="false">
   <path d="M14 34V9" fill="none" stroke="#7d7568" stroke-width="2.4" stroke-linecap="round" />

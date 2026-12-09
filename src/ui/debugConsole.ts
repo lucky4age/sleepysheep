@@ -481,7 +481,9 @@ export class DebugConsole {
     decoGrid.className = 'dc-grid-3';
     const decoList: Array<[DecorationType, string]> = [
       ['sakura_tree', '樱花苗'],
+      ['green_tree', '大绿树'],
       ['flower_patch', '雏菊丛'],
+      ['river_stone', '青苔石'],
       ['warm_lantern', '铁艺灯'],
       ['stone_lantern', '暖石灯'],
       ['windmill', '木风车'],

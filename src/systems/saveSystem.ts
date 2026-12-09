@@ -100,6 +100,8 @@ export interface PastureSaveData {
   wishes?: ResidentWish[];
   /** 累计完成的居民心愿数（Step 2.3，旧存档缺省为 0） */
   completedWishCount?: number;
+  /** 是否已完成初始原生场景物件的统一实体化种子导入（Step 2.3b） */
+  worldPropsSeeded?: boolean;
 }
 
 export interface OfflineSettlementContext {
@@ -731,6 +733,7 @@ function sanitizeSave(raw: unknown): PastureSaveData | null {
     decorationInventory: sanitizeDecorationInventory(source.decorationInventory),
     wishes: sanitizeWishes(source.wishes),
     completedWishCount: nonNegativeInteger(source.completedWishCount, 0),
+    worldPropsSeeded: source.worldPropsSeeded === true,
   };
 }
 

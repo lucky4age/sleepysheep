@@ -11,10 +11,15 @@
 
 export type DecorationType =
   | 'sakura_tree'
+  | 'green_tree'
   | 'warm_lantern'
   | 'stone_lantern'
   | 'flower_patch'
+  | 'river_stone'
   | 'windmill';
+
+/** 场景中全部可移动/转向的实体类型（含不可收回的核心实景入口）。 */
+export type WorldEntityType = DecorationType | 'wish_board' | 'garden_cart';
 
 export interface DecorationCatalogItem {
   type: DecorationType;
@@ -41,6 +46,15 @@ export const DECORATION_CATALOG: readonly DecorationCatalogItem[] = [
     accentColor: '#e9bf49',
   },
   {
+    type: 'river_stone',
+    name: '手雕青苔河石',
+    price: 25,
+    minStage: 1,
+    effect: '点缀草坡与小径转角，增添自然溪谷庭院质感',
+    footprintRadius: 0.52,
+    accentColor: '#8d8774',
+  },
+  {
     type: 'stone_lantern',
     name: '暖黄石灯',
     price: 45,
@@ -57,6 +71,15 @@ export const DECORATION_CATALOG: readonly DecorationCatalogItem[] = [
     effect: '夜间照亮大片草地，吸引小羊在灯下小憩打盹',
     footprintRadius: 0.56,
     accentColor: '#f0b35e',
+  },
+  {
+    type: 'green_tree',
+    name: '田园大绿树',
+    price: 60,
+    minStage: 1,
+    effect: '蓬松绿荫随微风轻摇，为牧场增添生机与层次',
+    footprintRadius: 1.05,
+    accentColor: '#6f9d4c',
   },
   {
     type: 'sakura_tree',
@@ -89,6 +112,22 @@ export function isDecorationType(value: unknown): value is DecorationType {
   return typeof value === 'string' && DECORATION_BY_TYPE.has(value as DecorationType);
 }
 
+export function isWorldEntityType(value: unknown): value is WorldEntityType {
+  return isDecorationType(value) || value === 'wish_board' || value === 'garden_cart';
+}
+
+export function getWorldEntityDisplayName(type: WorldEntityType): string {
+  if (type === 'wish_board') return '居民心愿木看板';
+  if (type === 'garden_cart') return '园艺小推车';
+  return getDecorationCatalogItem(type).name;
+}
+
+export function getWorldEntityFootprintRadius(type: WorldEntityType): number {
+  if (type === 'wish_board') return 0.78;
+  if (type === 'garden_cart') return 0.76;
+  return getDecorationCatalogItem(type).footprintRadius;
+}
+
 export function getDecorationCatalogItem(type: DecorationType): DecorationCatalogItem {
   const item = DECORATION_BY_TYPE.get(type);
   if (!item) {
@@ -101,8 +140,8 @@ export function getDecorationCatalogItem(type: DecorationType): DecorationCatalo
 /* 1b. 装饰资产类型、随机个体与植物生长周期                              */
 /* ------------------------------------------------------------------ */
 
-/** 场景里可摆放的全部道具资产：目录内装饰 + 场景自带的树木与溪石。 */
-export type PropAssetType = DecorationType | 'green_tree' | 'river_stone';
+/** 场景里可摆放的全部道具资产：目录内全部 7 种装饰。 */
+export type PropAssetType = DecorationType;
 
 /** 植物生长进度达到该值时，才开始发挥完整生态浸润作用。 */
 export const PLANT_ECOLOGY_THRESHOLD = 0.65;
