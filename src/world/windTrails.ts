@@ -7,7 +7,7 @@ const WIND_DIR_Z = 0.4472;
 const SIDE_X = -WIND_DIR_Z;
 const SIDE_Z = WIND_DIR_X;
 
-const POOL_SIZE = 5;
+const POOL_SIZE = 9;
 const SEGMENTS = 64;
 const VERTICES_PER_TRAIL = (SEGMENTS + 1) * 2;
 const TAU = Math.PI * 2;
@@ -190,12 +190,10 @@ export class WindTrails {
     // Stagger two initial trails so gentle wind lines are visible right away on load.
     this.spawnSlot(this.slots[0], 0.18, true);
     this.spawnSlot(this.slots[1], 0.56, false);
-    this.slots[2].mesh.visible = false;
-    this.slots[2].cooldown = 1.4;
-    this.slots[3].mesh.visible = false;
-    this.slots[3].cooldown = 2.9;
-    this.slots[4].mesh.visible = false;
-    this.slots[4].cooldown = 4.6;
+    for (let s = 2; s < this.slots.length; s++) {
+      this.slots[s].mesh.visible = false;
+      this.slots[s].cooldown = 0.8 + (s - 2) * 0.95;
+    }
   }
 
   setPowerSave(enabled: boolean): void {
@@ -203,7 +201,9 @@ export class WindTrails {
   }
 
   update(dt: number, _elapsed: number): void {
-    const maxActive = this.powerSave ? 2 : 3;
+    // 随牧场扩张面积动态增加同时飘过的微风线条数量（1 阶 3 条 → 2 阶 5 条 → 3 阶 7 条；省电模式减半）。
+    const stageScale = this.field.expansionProgress >= 2.5 ? 7 : this.field.expansionProgress >= 1.5 ? 5 : 3;
+    const maxActive = this.powerSave ? Math.max(2, Math.floor(stageScale * 0.5)) : stageScale;
     let activeCount = 0;
     for (const slot of this.slots) {
       if (slot.active) activeCount++;
@@ -215,7 +215,7 @@ export class WindTrails {
         if (slot.progress >= 1.0) {
           slot.active = false;
           slot.mesh.visible = false;
-          slot.cooldown = (this.powerSave ? 5.2 : 2.6) + this.rng() * (this.powerSave ? 5.0 : 3.6);
+          slot.cooldown = (this.powerSave ? 4.4 : 1.8) + this.rng() * (this.powerSave ? 4.2 : 2.8);
           activeCount--;
         } else {
           slot.mesh.material.uniforms.uProgress.value = slot.progress;
@@ -231,20 +231,31 @@ export class WindTrails {
   }
 
   private spawnSlot(slot: TrailSlot, initialProgress = 0, forceCurl?: boolean): void {
-    // Pick a windward anchor inside the pasture so most of the stroke drifts over grass, creek, and trees.
-    let startX = -3.8;
-    let startZ = -1.2;
-    for (let attempt = 0; attempt < 20; attempt++) {
-      const cx = -5.6 + this.rng() * 7.8;
-      const cz = -4.2 + this.rng() * 6.8;
-      if (this.field.isInsidePasture(cx, cz, -0.3)) {
+    const length = 4.8 + this.rng() * 3.2;
+    // 覆盖当前已解锁的全岛范围（1 阶草甸 / 2 阶麦田 / 3 阶西岸樱花林与南部大草坪），
+    // 并确保起点与中点均落在已解锁草地上，避免飘入未开放柔雾中。
+    const p = this.field.expansionProgress;
+    const minX = p >= 2.15 ? -17.6 : -3.8;
+    const maxX = 8.4;
+    const minZ = p >= 2.15 ? -8.4 : -7.6;
+    const maxZ = p >= 1.15 ? 8.6 : 2.6;
+
+    let startX = 1.2;
+    let startZ = -2.2;
+    for (let attempt = 0; attempt < 48; attempt++) {
+      const cx = minX + this.rng() * (maxX - minX);
+      const cz = minZ + this.rng() * (maxZ - minZ);
+      const midX = cx + WIND_DIR_X * length * 0.45;
+      const midZ = cz + WIND_DIR_Z * length * 0.45;
+      if (
+        this.field.isInsidePasture(cx, cz, 0.15)
+        && this.field.isInsidePasture(midX, midZ, 0.15)
+      ) {
         startX = cx;
         startZ = cz;
         break;
       }
     }
-
-    const length = 4.8 + this.rng() * 3.2;
     const baseHeight = 0.45 + this.rng() * 1.15;
     const swayAmp1 = (this.rng() < 0.5 ? -1 : 1) * (0.32 + this.rng() * 0.34);
     const swayFreq1 = 1.15 + this.rng() * 0.65;
