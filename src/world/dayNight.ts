@@ -60,7 +60,7 @@ const palettes: Record<DayPeriod, Palette> = {
     halo: rgb(0.56, 0.21, 0.055), haloStrength: 1.3,
   },
   night: {
-    paperColor: rgb(0.015, 0.025, 0.056), lightPosition: vec(10.5, 11.5, -7),
+    paperColor: rgb(0.022, 0.036, 0.078), lightPosition: vec(10.5, 11.5, -7),
     sunColor: tint(0xa8c8ff), sunIntensity: 0.92, hemiSkyColor: tint(0x4a699e),
     hemiGroundColor: tint(0x1b2b28), hemiIntensity: 0.42, environmentIntensity: 0.20,
     fogDensity: 0.012, bloomThreshold: 1.35,
@@ -112,6 +112,9 @@ function createSky(f: ReturnType<typeof createFrame>) {
         vec3 d = normalize(vDir);
         vec3 col = mix(uPaper, uCool, smoothstep(0.28, 0.78, d.y) * 0.7);
         col = mix(col, uWarm, smoothstep(0.45, 0.88, -d.y) * 0.4);
+        // 高俯视看四周梦境边缘时，给下半球轻抹一层柔和的星梦渐变雾晕，避免死黑虚空感。
+        float dreamMist = smoothstep(-0.08, -0.78, d.y) * (0.65 + 0.35 * sin(d.x * 2.6 + d.z * 2.1));
+        col = mix(col, mix(uPaper, uCool, 0.45) * 1.15, dreamMist * 0.34);
         float halo = pow(max(dot(d, uSunDir), 0.0), 12.0) * smoothstep(0.0, 0.2, d.y);
         gl_FragColor = vec4(col + uHaloColor * (halo * uHaloStrength), 1.0);
       }`,
@@ -128,11 +131,20 @@ function createStars() {
   const pos = [], seeds = [];
   let state = 108;
   const random = () => ((state = (Math.imul(state, 1664525) + 1013904223) >>> 0) + 0.5) / 4294967296;
+  // 上半球 260 颗夜空星辰（低视角抬头可见）
   for (let i = 0; i < 260; i++) {
     const y = 0.08 + 0.92 * random(), azimuth = 2 * Math.PI * random();
     const r = 260 * Math.sqrt(1 - y * y);
     pos.push(r * Math.cos(azimuth), 260 * y, r * Math.sin(azimuth));
     seeds.push(random(), random(), random());
+  }
+  // 下半球 140 颗极柔和的梦境星河微尘（高俯视看牧场四周时，呈现温柔星梦云海而非死黑虚空）
+  for (let i = 0; i < 140; i++) {
+    const y = -0.94 + 1.02 * random(), azimuth = 2 * Math.PI * random();
+    const r = 260 * Math.sqrt(Math.max(0.01, 1 - y * y));
+    pos.push(r * Math.cos(azimuth), 260 * y, r * Math.sin(azimuth));
+    // aSeed.y 偏小使下半球星尘更细腻克制，不喧宾夺主
+    seeds.push(random(), random() * 0.42, random());
   }
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
