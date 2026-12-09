@@ -147,6 +147,25 @@ export class Engine {
     return this.postProcessingEnabled;
   }
 
+  /** 调整辉光阈值；夜晚可适度降低，让路灯与星光的柔和光晕自然溢出。 */
+  setBloomThreshold(threshold: number): void {
+    if (this.bloomPass) this.bloomPass.threshold = threshold;
+  }
+
+  /**
+   * 同步渲染一帧并立刻读取画布像素。因为 toDataURL 紧跟 render 在同一任务内执行，
+   * 无需开启 preserveDrawingBuffer，既省性能也绝不会截出黑屏。
+   */
+  captureScreenshot(): string | null {
+    if (!this.camera) return null;
+    if (this.postProcessingEnabled && this.composer) {
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
+    }
+    return this.renderer.domElement.toDataURL('image/png');
+  }
+
   private ensureComposer(camera: THREE.Camera): void {
     if (!this.postProcessingEnabled) return;
 

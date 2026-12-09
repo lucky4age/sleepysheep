@@ -88,6 +88,10 @@ export class SheepFlock {
   private readonly random = mulberry32(0x5eed);
   private readonly runtimes: SheepRuntime[] = [];
   private naturalDropHandler: ((agent: SheepAgent, origin: THREE.Vector3) => void) | null = null;
+  /** 0..1 的夜晚强度，由昼夜系统每帧写入；白天保持 0，行为完全不变。 */
+  private nightFactor = 0;
+  /** 路灯坐标引用，避免每帧或每次规划散步时重新分配数组。 */
+  private lanternSpots: ReadonlyArray<{ x: number; z: number }> = [];
 
   constructor(field: DioramaField, count = 7) {
     this.field = field;
@@ -139,6 +143,18 @@ export class SheepFlock {
       agent.woolGrowth = g;
       agent.mesh.setWoolGrowth(g);
     }
+  }
+
+  /**
+   * 同步昼夜上下文：夜晚强度与路灯坐标。路灯数组会被直接引用而非拷贝，
+   * 调用方应复用同一个数组实例，避免每帧分配。
+   */
+  setNightContext(
+    nightFactor: number,
+    lanternSpots: ReadonlyArray<{ x: number; z: number }>,
+  ): void {
+    this.nightFactor = clamp(Number.isFinite(nightFactor) ? nightFactor : 0, 0, 1);
+    this.lanternSpots = lanternSpots;
   }
 
   /** 绑定满毛久未剪时的自然掉毛回调。 */
@@ -291,9 +307,14 @@ export class SheepFlock {
   private enterIdle(rt: SheepRuntime, initial = false): void {
     rt.agent.state = 'idle';
     rt.stateTime = 0;
-    rt.stateDuration = 2.2 + this.random() * 2.6;
+    // 夜晚靠近路灯时，小羊更安心：打盹概率显著提升，停留也更久一点。
+    const dozingUnderLantern =
+      this.nightFactor > 0.35 && this.isNearLantern(rt.agent.x, rt.agent.z, 2.5);
+    rt.stateDuration = dozingUnderLantern
+      ? 3.4 + this.random() * 3.2
+      : 2.2 + this.random() * 2.6;
     if (initial) rt.stateTime = this.random() * rt.stateDuration;
-    rt.sleepy = this.random() < 0.14;
+    rt.sleepy = this.random() < (dozingUnderLantern ? 0.68 : 0.14);
     rt.expression = rt.sleepy ? 'sleepy' : 'normal';
     rt.nextLook = 0.3 + this.random() * 0.7;
     rt.lookYaw = (this.random() * 2 - 1) * 0.42;
@@ -343,9 +364,10 @@ export class SheepFlock {
     else this.enterWalk(rt);
   }
 
-  /** 选 2.2~5.5 外且避开树篱的散步目标。 */
+  /** 选 2.2~5.5 外且避开树篱的散步目标；夜晚优先湊向暖光路灯。 */
   private planWalkTarget(rt: SheepRuntime): void {
     const a = rt.agent;
+    if (this.tryPlanLanternWalk(rt)) return;
     for (let i = 0; i < 40; i++) {
       const angle = this.random() * TAU;
       const dist = 2.2 + this.random() * 3.3;
@@ -359,6 +381,57 @@ export class SheepFlock {
     }
     rt.targetX = a.x * 0.35;
     rt.targetZ = a.z * 0.35;
+  }
+
+  /** 夜晚有路灯时，尝试在灯下暖光半径内找一个合规落点；成功返回 true。 */
+  private tryPlanLanternWalk(rt: SheepRuntime): boolean {
+    if (this.nightFactor <= 0.35 || this.lanternSpots.length === 0) return false;
+    if (this.random() >= 0.55 * this.nightFactor) return false;
+
+    const a = rt.agent;
+    const lantern = this.pickLantern(a.x, a.z);
+    for (let i = 0; i < 12; i++) {
+      const angle = this.random() * TAU;
+      const radius = 0.75 + this.random() * 1.35;
+      const tx = lantern.x + Math.cos(angle) * radius;
+      const tz = lantern.z + Math.sin(angle) * radius;
+      if (!this.field.isInsidePasture(tx, tz, 1.2)) continue;
+      if (this.field.getHedgeMask(tx, tz) >= 0.45) continue;
+      if (this.field.getStreamDistance(tx, tz) <= 0.85) continue;
+      rt.targetX = tx;
+      rt.targetZ = tz;
+      return true;
+    }
+    return false;
+  }
+
+  /** 70% 选最近的路灯，30% 随机一盏，避免所有小羊挤在同一盏灯下。 */
+  private pickLantern(x: number, z: number): { x: number; z: number } {
+    if (this.random() < 0.7) {
+      let best = this.lanternSpots[0];
+      let bestDist = Infinity;
+      for (const spot of this.lanternSpots) {
+        const d = (spot.x - x) ** 2 + (spot.z - z) ** 2;
+        if (d < bestDist) {
+          bestDist = d;
+          best = spot;
+        }
+      }
+      return best;
+    }
+    return this.lanternSpots[Math.floor(this.random() * this.lanternSpots.length)];
+  }
+
+  /** 是否靠近任意一盏路灯（用于判断能否安心在灯下打盹）。 */
+  private isNearLantern(x: number, z: number, radius: number): boolean {
+    if (this.lanternSpots.length === 0) return false;
+    const r2 = radius * radius;
+    for (const spot of this.lanternSpots) {
+      const dx = spot.x - x;
+      const dz = spot.z - z;
+      if (dx * dx + dz * dz < r2) return true;
+    }
+    return false;
   }
 
   private updateAgent(rt: SheepRuntime, dt: number, elapsed: number): void {
