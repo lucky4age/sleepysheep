@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import type { DioramaField } from '../world/diorama';
 import type { ViewportPoint } from '../ui/transientHud';
+import type { SavedWoolBall } from '../systems/saveSystem';
 
 export interface WoolBallSystemOptions {
   field: DioramaField;
@@ -171,6 +172,8 @@ class WoolBall {
   phase = 0;
   restTilt = 0;
   flightT = 0;
+  /** 当前毛球颜色的 24-bit 十六进制值，供存档还原。 */
+  colorHex = 0xfdf7ea;
 
   constructor(
     mesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>,
@@ -257,6 +260,34 @@ export class WoolBallSystem {
     ball.spinAxis.set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
     ball.spinSpeed = 1.5 + Math.random() * 2.5;
     this.updateFloor(ball);
+  }
+
+  /** 读取/恢复存档时，把毛球静静放回草地（不弹跳、不飞顶）。 */
+  spawnResting(x: number, z: number, color?: THREE.ColorRepresentation): void {
+    if (!this.field.isInsidePasture(x, z, 0.25)) return;
+    const ball = this.acquireBall(color ?? WOOL_COLORS[0]);
+    if (!ball) return;
+    ball.mesh.position.set(x, 0, z);
+    this.updateFloor(ball);
+    ball.mesh.position.y = ball.floorY;
+    ball.mesh.rotation.set(0, Math.random() * tau, 0);
+    ball.shadow.material.opacity = 0.3;
+    this.settle(ball);
+    this.updateShadow(ball);
+  }
+
+  /** 导出草地上仍可拾取的毛球（静置或尚在低弹跳阶段）。 */
+  exportResting(): SavedWoolBall[] {
+    const balls: SavedWoolBall[] = [];
+    for (const ball of this.balls) {
+      if (ball.state !== 'resting' && ball.state !== 'bouncing') continue;
+      balls.push({
+        x: ball.mesh.position.x,
+        z: ball.mesh.position.z,
+        color: ball.colorHex,
+      });
+    }
+    return balls;
   }
 
   /** 撸毛/剪毛时冒出柔和微绒粒子。 */
@@ -397,6 +428,7 @@ export class WoolBallSystem {
     ball.velocity.set(0, 0, 0);
     ball.mesh.geometry = this.geometries[Math.floor(Math.random() * this.geometries.length)];
     ball.mesh.material = this.materialFor(color);
+    ball.colorHex = new THREE.Color(color).getHex();
     ball.mesh.visible = true;
     ball.mesh.castShadow = true;
     ball.mesh.scale.setScalar(1);

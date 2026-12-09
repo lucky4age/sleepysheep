@@ -207,6 +207,15 @@ export class TransientWoolHud {
       `translate3d(-50%, ${(rise + drift).toFixed(2)}px, 0) scale(${pop.toFixed(4)})`;
   }
 
+  /** 启动读档时静默恢复计数；不改变显示状态，保证 0 HUD 完全隐身。 */
+  setInitialCount(count: number): void {
+    const n = Number.isFinite(count) ? Math.max(0, Math.round(count)) : 0;
+    this.count = n;
+    this.renderedCount = n;
+    this.countSpring.snapTo(n);
+    this.countLabel.textContent = String(n);
+  }
+
   getCount(): number {
     return this.count;
   }
