@@ -169,11 +169,11 @@ export function createDefaultWorldProps(field: DioramaField): SavedDecoration[] 
     return true;
   };
 
-  // 3. 西北樱花丘陵（Stage 3）+ 中央北坡点缀樱花树
+  // 3. 西岸樱花丘陵（Stage 3，紧凑簇拥在溪畔）+ 中央北坡点缀樱花树
   const sakuraAnchors: Array<[number, number]> = [
-    [-8.4, -2.8], [-7.2, -1.4], [-10.2, -2.0], [-9.0, -5.0],
-    [-12.0, -4.2], [-13.4, -2.2], [-11.2, -6.2], [-7.8, -6.0],
-    [0.6, -5.4],
+    [-6.6, -2.2], [-5.8, -0.8], [-8.4, -1.6], [-7.4, -4.4],
+    [-9.6, -3.4], [-10.2, -1.2], [-8.8, -5.2], [-6.2, -5.0],
+    [0.4, -5.4],
   ];
   sakuraAnchors.forEach(([ax, az], idx) => {
     const x = ax + (rng() - 0.5) * 0.25;
@@ -183,11 +183,11 @@ export function createDefaultWorldProps(field: DioramaField): SavedDecoration[] 
     }
   });
 
-  // 4. 各区原生田园大绿树（1 阶北坡、2 阶东南谷地边缘、3 阶西岸草坡）
+  // 4. 各区原生田园大绿树（1 阶北坡、2 阶中南/东南谷地边缘、3 阶西岸草坡）
   const greenAnchors: Array<[number, number]> = [
-    [4.4, -5.6], [6.6, -4.8], [2.2, -5.8], [8.0, -3.2],
-    [13.4, 4.2], [11.8, 9.2], [5.4, 8.8],
-    [-6.6, 2.4], [-8.4, 1.8],
+    [4.0, -5.6], [6.0, -4.6], [2.0, -5.6], [7.2, -2.8],
+    [9.4, 3.2], [8.2, 7.0], [2.4, 7.2], [-1.0, 5.8],
+    [-6.2, 2.8], [-8.0, 4.4],
   ];
   greenAnchors.forEach(([ax, az], idx) => {
     const x = ax + (rng() - 0.5) * 0.25;
@@ -199,9 +199,9 @@ export function createDefaultWorldProps(field: DioramaField): SavedDecoration[] 
 
   // 5. 原生鹅黄雏菊花丛（分布在 1 阶大草甸、2 阶东南谷地与 3 阶西北丘陵）
   const daisyZones: Array<{ cx: number; cz: number; rx: number; rz: number; count: number }> = [
-    { cx: 3.4, cz: -1.6, rx: 5.2, rz: 3.8, count: 8 },   // 1 阶中央大草甸
-    { cx: 9.0, cz: 5.8, rx: 5.6, rz: 4.4, count: 4 },    // 2 阶东南谷地
-    { cx: -9.6, cz: -2.4, rx: 5.8, rz: 4.4, count: 4 },  // 3 阶西北樱花丘陵
+    { cx: 2.6, cz: -2.0, rx: 4.6, rz: 3.4, count: 8 },   // 1 阶中央大草甸
+    { cx: 3.6, cz: 4.8, rx: 5.4, rz: 3.2, count: 5 },    // 2 阶中南与东南谷地
+    { cx: -7.2, cz: 0.4, rx: 3.8, rz: 4.6, count: 4 },   // 3 阶西岸樱花丘陵与溪畔
   ];
   let daisySeq = 1;
   for (const zone of daisyZones) {
@@ -219,8 +219,8 @@ export function createDefaultWorldProps(field: DioramaField): SavedDecoration[] 
 
   // 6. 手雕青苔河石（点缀草坡与路边）
   const stoneAnchors: Array<[number, number]> = [
-    [0.2, 1.1], [6.2, 1.4], [5.8, -3.4], [1.4, -3.6],
-    [12.2, 6.2], [6.4, 7.6], [-6.8, -0.6], [-10.8, -4.4],
+    [0.2, 0.8], [5.4, 1.0], [5.2, -3.6], [1.2, -3.8],
+    [8.6, 5.2], [2.6, 6.2], [-0.8, 4.8], [-6.2, -0.4], [-8.4, 2.8],
   ];
   stoneAnchors.forEach(([ax, az], idx) => {
     const x = ax + (rng() - 0.5) * 0.35;
@@ -256,9 +256,31 @@ export class PastureDecorations {
     this.factory = factory;
     this.group.name = 'Unified pasture props';
     for (const saved of initial) {
-      if (isWorldEntityType(saved.type)) {
-        this.addDecoration(saved, false);
+      if (!isWorldEntityType(saved.type)) continue;
+      let px = saved.x;
+      let pz = saved.z;
+      const inBounds = this.field.isInPlaceableZone(px, pz, {
+        radius: 0.35,
+        allowWheat: true,
+        useFullIsland: true,
+      });
+      if (!inBounds) {
+        // 地形收拢兼容：旧存档中落在岛外的物件沿指向岛内方向温和收回岛内安全区。
+        let pulled = false;
+        for (let step = 1; step <= 24; step++) {
+          const t = step / 24;
+          const cx = THREE.MathUtils.lerp(px, 3.0, t);
+          const cz = THREE.MathUtils.lerp(pz, 1.5, t);
+          if (this.field.isInPlaceableZone(cx, cz, { radius: 0.45, allowWheat: true, useFullIsland: true })) {
+            px = cx;
+            pz = cz;
+            pulled = true;
+            break;
+          }
+        }
+        if (!pulled && saved.id.startsWith('native-')) continue;
       }
+      this.addDecoration({ ...saved, x: px, z: pz }, false);
     }
   }
 

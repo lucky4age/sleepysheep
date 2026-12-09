@@ -676,7 +676,7 @@ const applyExpansionStage = (nextStage: ExpansionStage, instant = false): void =
 
   if (!instant && nextStage > prevStage) {
     if (nextStage === 2) {
-      pastureCamera.focusOn(8.6, 4.4, 13.8);
+      pastureCamera.focusOn(4.2, 3.8, 13.4);
       woolHud.showNotice('东南麦田谷地已苏醒 · 牧场上限提升至 8 只小羊');
     } else if (nextStage === 3) {
       const bc = props.getBridgeCenter();

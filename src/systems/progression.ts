@@ -570,7 +570,7 @@ const STAGE_CONFIGS: Record<ExpansionStage, StageConfig> = {
     subtitle: '完整开阔的嫩绿草甸，泥土小路从下边缘轻缓穿过',
     maxSheep: 4,
     defaultCameraDistance: 12.6,
-    panBounds: { minX: -2.4, maxX: 9.4, minZ: -7.2, maxZ: 3.8 },
+    panBounds: { minX: -2.0, maxX: 8.0, minZ: -6.8, maxZ: 3.0 },
   },
   2: {
     stage: 2,
@@ -578,7 +578,7 @@ const STAGE_CONFIGS: Record<ExpansionStage, StageConfig> = {
     subtitle: '向东南翻开柔雾，迎来大片金黄麦浪与自由耕作谷地',
     maxSheep: 8,
     defaultCameraDistance: 13.2,
-    panBounds: { minX: -2.4, maxX: 15.8, minZ: -7.2, maxZ: 11.4 },
+    panBounds: { minX: -2.2, maxX: 10.6, minZ: -6.8, maxZ: 8.6 },
   },
   3: {
     stage: 3,
@@ -586,7 +586,7 @@ const STAGE_CONFIGS: Record<ExpansionStage, StageConfig> = {
     subtitle: '修桥跨溪解锁西北樱花丘陵，三倍大田园自由拖动漫游',
     maxSheep: 12,
     defaultCameraDistance: 13.8,
-    panBounds: { minX: -16.8, maxX: 15.8, minZ: -11.0, maxZ: 11.4 },
+    panBounds: { minX: -11.6, maxX: 10.6, minZ: -8.6, maxZ: 8.6 },
   },
 };
 
