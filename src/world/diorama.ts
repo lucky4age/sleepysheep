@@ -110,15 +110,29 @@ function streamWidth(z: number): number {
 
 function pathOffset(x: number, z: number): number {
   // 泥土小路在 1 阶大草甸下边缘（z ≈ 2.45）舒缓横向穿过；
-  // 西段跨过 x ≈ -4.25 的小溪，蜿蜒深入 1:1:2 宽阔的西岸樱花丘陵；东段向东北拐往村庄路牌。
-  const westCurve = -2.2 * (1 - smoothstep(x, -14.5, -2.2));
-  const neTurn = smoothstep(x, 6.6, 11.8);
-  const center = 2.45 + westCurve + 0.30 * Math.sin(0.28 * x + 0.45) - 6.6 * neTurn;
-  const westFrac = clamp((x + 14.5) / 12.3, 0, 1);
-  const westSlope = 2.2 * (6 * westFrac * (1 - westFrac) / 12.3);
-  const neFrac = clamp((x - 6.6) / 5.2, 0, 1);
-  const neSlope = -6.6 * (6 * neFrac * (1 - neFrac) / 5.2);
-  const slope = westSlope + 0.30 * 0.28 * Math.cos(0.28 * x + 0.45) + neSlope;
+  // 东段向东北拐往村庄路牌；西段跨过小木桥后向西北伸入樱花树林入口（x = -8.6）即圆润终止，
+  // 留出整片开阔连贯的西南大草坪空地。
+  const westEndX = -8.6;
+  const evalCenterAndSlope = (px: number): { center: number; slope: number } => {
+    const westCurve = -3.1 * (1 - smoothstep(px, westEndX, -2.0));
+    const neTurn = smoothstep(px, 6.6, 11.8);
+    const center = 2.45 + westCurve + 0.26 * Math.sin(0.28 * px + 0.45) - 6.6 * neTurn;
+    const westFrac = clamp((px - westEndX) / (-2.0 - westEndX), 0, 1);
+    const westSlope = 3.1 * (6 * westFrac * (1 - westFrac) / (-2.0 - westEndX));
+    const neFrac = clamp((px - 6.6) / 5.2, 0, 1);
+    const neSlope = -6.6 * (6 * neFrac * (1 - neFrac) / 5.2);
+    const slope = westSlope + 0.26 * 0.28 * Math.cos(0.28 * px + 0.45) + neSlope;
+    return { center, slope };
+  };
+
+  if (x < westEndX) {
+    // 过终点后平滑过渡为到圆弧端点的欧氏距离，让泥土小路在樱花林口自然圆润收尾。
+    const { center: endZ } = evalCenterAndSlope(westEndX);
+    const d = Math.hypot(x - westEndX, z - endZ);
+    return z >= endZ ? d : -d;
+  }
+
+  const { center, slope } = evalCenterAndSlope(x);
   return (z - center) / Math.hypot(1, slope);
 }
 

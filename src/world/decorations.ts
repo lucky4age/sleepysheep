@@ -169,26 +169,27 @@ export function createDefaultWorldProps(field: DioramaField): SavedDecoration[] 
     return true;
   };
 
-  // 3. 西岸 1:1:2 宽阔樱花丘陵与西南花谷（疏密错落，中间留出阳光草坪）+ 中央北坡樱花树
+  // 3. 西岸北部樱花林（全部聚集在北部樱花丘陵，南部留出整片开阔阳光草坪空地）+ 中央北坡樱花树
   const sakuraAnchors: Array<[number, number]> = [
-    [-7.2, -3.8], [-9.2, -5.6], [-11.6, -4.6], [-13.8, -5.8],
-    [-15.2, -2.8], [-12.4, -1.6], [-15.6, 1.4], [-13.6, 4.6],
-    [-10.8, 6.4], [-8.0, 5.4],
+    [-6.8, -4.4], [-8.4, -6.2], [-9.4, -3.2], [-10.8, -5.4],
+    [-11.8, -2.4], [-13.0, -6.2], [-13.6, -3.6], [-15.2, -4.8],
+    [-15.8, -2.0], [-14.0, -1.4],
     [0.4, -5.4],
   ];
   sakuraAnchors.forEach(([ax, az], idx) => {
     const x = ax + (rng() - 0.5) * 0.25;
     const z = az + (rng() - 0.5) * 0.25;
     if (isClear(x, z, 1.05)) {
-      pushProp(`native-sakura-${idx + 1}`, 'sakura_tree', x, z, rng() * Math.PI * 2, true);
+      const id = ax < -4.2 ? `native-sakura-n${idx + 1}` : `native-sakura-${idx + 1}`;
+      pushProp(id, 'sakura_tree', x, z, rng() * Math.PI * 2, true);
     }
   });
 
-  // 4. 各区原生田园大绿树（1 阶北坡、2 阶中南/东南谷地边缘、3 阶西岸交错点缀）
+  // 4. 各区原生田园大绿树（1 阶北坡、2 阶中南/东南谷地边缘、3 阶仅在北林入口点缀 1 棵，南部全留空地）
   const greenAnchors: Array<[number, number]> = [
     [4.0, -5.6], [6.0, -4.6], [2.0, -5.6], [7.2, -2.8],
     [9.0, 3.2], [8.0, 7.0], [2.2, 7.2], [-1.0, 5.8],
-    [-6.4, 2.8], [-9.6, -1.2], [-14.2, 6.2],
+    [-7.4, -1.8],
   ];
   greenAnchors.forEach(([ax, az], idx) => {
     const x = ax + (rng() - 0.5) * 0.25;
@@ -200,9 +201,9 @@ export function createDefaultWorldProps(field: DioramaField): SavedDecoration[] 
 
   // 5. 原生鹅黄雏菊花丛（分布在 1 阶大草甸、2 阶东南谷地与 3 阶西北丘陵）
   const daisyZones: Array<{ cx: number; cz: number; rx: number; rz: number; count: number }> = [
-    { cx: 2.4, cz: -2.2, rx: 4.4, rz: 3.4, count: 8 },    // 1 阶中央大草甸
-    { cx: 3.6, cz: 4.8, rx: 5.2, rz: 3.2, count: 5 },     // 2 阶中南与东南谷地
-    { cx: -11.0, cz: 0.2, rx: 5.8, rz: 6.4, count: 7 },   // 3 阶西岸宽阔樱花丘陵与花谷
+    { cx: 2.4, cz: -2.2, rx: 4.4, rz: 3.4, count: 8 },     // 1 阶中央大草甸
+    { cx: 3.6, cz: 4.8, rx: 5.2, rz: 3.2, count: 5 },      // 2 阶中南与东南谷地
+    { cx: -11.4, cz: -3.4, rx: 5.2, rz: 3.0, count: 6 },   // 3 阶北部樱花林下（南部留空）
   ];
   let daisySeq = 1;
   for (const zone of daisyZones) {
@@ -222,7 +223,7 @@ export function createDefaultWorldProps(field: DioramaField): SavedDecoration[] 
   const stoneAnchors: Array<[number, number]> = [
     [0.2, 0.8], [5.4, 1.0], [5.2, -3.6], [1.2, -3.8],
     [8.2, 5.2], [2.4, 6.2], [-0.8, 4.8],
-    [-6.8, -0.8], [-12.6, 1.6], [-9.4, 4.4], [-14.4, -0.4],
+    [-6.8, -0.6], [-12.2, -0.8],
   ];
   stoneAnchors.forEach(([ax, az], idx) => {
     const x = ax + (rng() - 0.5) * 0.35;

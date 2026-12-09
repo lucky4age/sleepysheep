@@ -431,8 +431,8 @@ const initialDecorations: SavedDecoration[] = (() => {
     ];
   }
   const savedList = loadedSave.decorations ?? [];
-  // 1:1:2 西岸樱花丘陵扩建迁移：仅刷新西岸原生植物/河石（保留东岸布局与玩家全部自购装饰）。
-  if (!savedList.some((d) => d.id === 'native-sakura-10')) {
+  // 西岸北部樱花林 + 南部开阔空地布景迁移：仅刷新西岸原生植物/河石（保留东岸布局与玩家全部自购装饰）。
+  if (!savedList.some((d) => d.id === 'native-sakura-n1')) {
     const freshDefaults = createDefaultWorldProps(diorama.field);
     const keepSaved = savedList.filter((d) => !(d.id.startsWith('native-') && d.x < -4.2));
     const existingIds = new Set(keepSaved.map((d) => d.id));
