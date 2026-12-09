@@ -71,8 +71,9 @@ export class WorldEntries {
     this.factory = factory;
     this.group.name = 'World diegetic entries';
 
-    const boardSpot = findDryRoadsideSpot(field, 1.65, -0.58, avoidSpots);
-    const cartSpot = findDryRoadsideSpot(field, 0.35, 1.42, [...avoidSpots, boardSpot]);
+    // 1 阶完整大草甸下边缘小路旁：心愿看板与园艺小推车稳稳落在草甸南侧路边
+    const boardSpot = findDryRoadsideSpot(field, 4.4, 1.35, avoidSpots);
+    const cartSpot = findDryRoadsideSpot(field, 2.1, 1.45, [...avoidSpots, boardSpot]);
 
     this.buildWishBoard(field, boardSpot);
     this.buildGardenCart(field, cartSpot);

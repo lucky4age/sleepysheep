@@ -97,7 +97,7 @@ function islandDistance(x: number, z: number): number {
 }
 
 function streamCenter(z: number): number {
-  return -1.7 + 1.12 * Math.sin(0.57 * z + 0.36) + 0.24 * Math.sin(1.08 * z - 0.6) + 0.11 * z;
+  return -2.45 + 1.05 * Math.sin(0.54 * z + 0.36) + 0.22 * Math.sin(1.02 * z - 0.6) + 0.08 * z;
 }
 
 function streamWidth(z: number): number {
@@ -105,15 +105,16 @@ function streamWidth(z: number): number {
 }
 
 function pathOffset(x: number, z: number): number {
-  // 泥土小路从西北樱花丘陵跨过中央小溪木桥，穿过东岸大草甸，向东北蜿蜒通往溪谷村庄。
-  const bend = Math.tanh((x + 3.2) * 0.34);
-  const neTurn = smoothstep(x, 1.5, 9.5);
-  const center = 1.25 - 1.55 * bend + 0.72 * Math.sin(0.42 * x + 0.65)
-    + 0.14 * Math.sin(1.08 * x + 0.8) - 4.85 * neTurn;
-  const eastFrac = clamp((x - 1.5) / 8.0, 0, 1);
-  const neSlope = -4.85 * (6 * eastFrac * (1 - eastFrac) / 8.0);
-  const slope = -1.55 * 0.34 * (1 - bend * bend) + 0.72 * 0.42 * Math.cos(0.42 * x + 0.65)
-    + 0.14 * 1.08 * Math.cos(1.08 * x + 0.8) + neSlope;
+  // 泥土小路在 1 阶大草甸下边缘（z ≈ 1.85）舒缓横向穿过；
+  // 西段跨小溪通往西北樱花丘陵，东段过了 x > 6.5 再向东北蜿蜒通往溪谷村庄（留待后续任务开启）。
+  const westCurve = -1.65 * (1 - smoothstep(x, -6.5, -0.5));
+  const neTurn = smoothstep(x, 6.0, 12.2);
+  const center = 1.88 + westCurve + 0.34 * Math.sin(0.38 * x + 0.45) - 6.2 * neTurn;
+  const westFrac = clamp((x + 6.5) / 6.0, 0, 1);
+  const westSlope = 1.65 * (6 * westFrac * (1 - westFrac) / 6.0);
+  const neFrac = clamp((x - 6.0) / 6.2, 0, 1);
+  const neSlope = -6.2 * (6 * neFrac * (1 - neFrac) / 6.2);
+  const slope = westSlope + 0.34 * 0.38 * Math.cos(0.38 * x + 0.45) + neSlope;
   return (z - center) / Math.hypot(1, slope);
 }
 
@@ -188,34 +189,32 @@ function smoothUnion(a: number, b: number, k = 1.15): number {
 
 /**
  * 四象限定向单侧 3 阶扩张包络（CPU/GLSL 完全一致）：
- * - Stage 1（中央大草甸 + 东北村口小路，约原 2 阶大小）
- * - Stage 1 → 2（仅向东南单侧开放，解锁东南麦田大谷地，面积翻倍）
- * - Stage 2 → 3（仅向西北单侧跨溪开放，解锁西北樱花丘陵，总面积 3 倍+；西南自然留白）
+ * - Stage 1（完整中央大草甸，泥土小路贴下边缘，无桥，东北村口留待后续任务开启）
+ * - Stage 1 → 2（仅向东南单侧开放，解锁东南麦田大谷地，面积翻倍，仍无桥）
+ * - Stage 2 → 3（开跨溪小木桥 + 仅向西北单侧开放樱花丘陵，总面积 3 倍+；西南自然留白）
  */
 export function evaluateStageEnvelope(x: number, z: number, progress: number): number {
   if (progress >= 2.999) return 100;
   const p = clamp(progress, 1, 3);
-  // Stage 1 基础区：中央东岸大草甸 + 东北村口小路
-  const centerLeaf = ellipseLobe(x, z, 2.2, -0.6, 5.9, 5.2);
-  const neLeaf = ellipseLobe(x, z, 7.0, -4.9, 5.2, 4.1);
-  let env = smoothUnion(centerLeaf, neLeaf, 1.25);
+  // Stage 1：完整的一整块东岸大草甸（西侧止于小溪东岸不含桥，南侧下边缘紧贴小路）
+  let env = ellipseLobe(x, z, 3.6, -1.25, 4.95, 4.15);
 
-  // Stage 1 → 2：单侧向东南展开麦田大谷地
+  // Stage 1 → 2：单侧向东南展开大片金黄麦田谷地
   const tSE = smoothstep(p, 1.0, 2.0);
   if (tSE > 0.001) {
-    const seLeaf = ellipseLobe(x, z, lerp(4.6, 8.0, tSE), lerp(1.8, 5.6, tSE), lerp(1.2, 8.6, tSE), lerp(1.0, 7.2, tSE));
+    const seLeaf = ellipseLobe(x, z, lerp(5.4, 8.0, tSE), lerp(1.6, 5.4, tSE), lerp(1.2, 8.2, tSE), lerp(1.0, 6.8, tSE));
     env = smoothUnion(env, seLeaf, 1.35);
   }
 
-  // Stage 2 → 3：单侧向西北跨溪展开樱花丘陵
+  // Stage 2 → 3：修桥渡溪并单侧向西北展开连绵樱花丘陵
   const tNW = smoothstep(p, 2.0, 3.0);
   if (tNW > 0.001) {
-    const nwLeaf = ellipseLobe(x, z, lerp(-2.2, -7.8, tNW), lerp(-1.2, -3.4, tNW), lerp(1.4, 11.4, tNW), lerp(1.2, 9.6, tNW));
+    const nwLeaf = ellipseLobe(x, z, lerp(-1.2, -7.2, tNW), lerp(-0.6, -2.8, tNW), lerp(1.4, 12.2, tNW), lerp(1.2, 10.2, tNW));
     env = smoothUnion(env, nwLeaf, 1.45);
   }
 
-  const wave = 0.28 * Math.sin(0.62 * x + 0.56 * z)
-    + 0.16 * Math.cos(1.04 * x - 0.72 * z);
+  const wave = 0.24 * Math.sin(0.62 * x + 0.56 * z)
+    + 0.14 * Math.cos(1.04 * x - 0.72 * z);
   return env + wave;
 }
 
@@ -231,26 +230,24 @@ export const STAGE_ENVELOPE_GLSL = /* glsl */ `
   float dioramaStageEnvelope(vec2 p, float progress) {
     if (progress >= 2.999) return 100.0;
     float pr = clamp(progress, 1.0, 3.0);
-    float centerLeaf = stageEllipseLobe(p, vec2(2.2, -0.6), vec2(5.9, 5.2));
-    float neLeaf = stageEllipseLobe(p, vec2(7.0, -4.9), vec2(5.2, 4.1));
-    float env = stageSmoothUnion(centerLeaf, neLeaf, 1.25);
+    float env = stageEllipseLobe(p, vec2(3.6, -1.25), vec2(4.95, 4.15));
 
     float tSE = smoothstep(1.0, 2.0, pr);
     if (tSE > 0.001) {
-      vec2 seC = mix(vec2(4.6, 1.8), vec2(8.0, 5.6), tSE);
-      vec2 seR = mix(vec2(1.2, 1.0), vec2(8.6, 7.2), tSE);
+      vec2 seC = mix(vec2(5.4, 1.6), vec2(8.0, 5.4), tSE);
+      vec2 seR = mix(vec2(1.2, 1.0), vec2(8.2, 6.8), tSE);
       env = stageSmoothUnion(env, stageEllipseLobe(p, seC, seR), 1.35);
     }
 
     float tNW = smoothstep(2.0, 3.0, pr);
     if (tNW > 0.001) {
-      vec2 nwC = mix(vec2(-2.2, -1.2), vec2(-7.8, -3.4), tNW);
-      vec2 nwR = mix(vec2(1.4, 1.2), vec2(11.4, 9.6), tNW);
+      vec2 nwC = mix(vec2(-1.2, -0.6), vec2(-7.2, -2.8), tNW);
+      vec2 nwR = mix(vec2(1.4, 1.2), vec2(12.2, 10.2), tNW);
       env = stageSmoothUnion(env, stageEllipseLobe(p, nwC, nwR), 1.45);
     }
 
-    float wave = 0.28 * sin(0.62 * p.x + 0.56 * p.y)
-      + 0.16 * cos(1.04 * p.x - 0.72 * p.y);
+    float wave = 0.24 * sin(0.62 * p.x + 0.56 * p.y)
+      + 0.14 * cos(1.04 * p.x - 0.72 * p.y);
     return env + wave;
   }
 
