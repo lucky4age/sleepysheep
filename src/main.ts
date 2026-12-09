@@ -8,6 +8,7 @@ import { PastureDiorama } from './world/diorama';
 import { DayNightSystem, type DayNightFrame, type TimeMode } from './world/dayNight';
 import { PastureLanterns } from './world/lanterns';
 import { PastureProps } from './world/props';
+import { StageFogOfWar } from './world/stageFog';
 import { WindTrails } from './world/windTrails';
 import { WorldEntries, type WorldEntryId } from './world/worldEntries';
 import { PastureDecorations } from './world/decorations';
@@ -453,6 +454,13 @@ const windTrails = new WindTrails(diorama.field);
 if (initialPowerSave) windTrails.setPowerSave(true);
 engine.scene.add(windTrails.group);
 
+const stageFog = new StageFogOfWar(
+  diorama.field,
+  diorama.getExpansionProgressUniform(),
+  initialFrame.paperColor,
+);
+engine.scene.add(stageFog.group);
+
 // 启动时先做一次离线结算：得到新的羊群快照与草地恢复后的健康度。
 let startupSettlement: OfflineSettlementSummary | null = null;
 if (loadedSave) {
@@ -857,6 +865,7 @@ const applyDayNightFrame = (frame: DayNightFrame) => {
   engine.setBloomThreshold(frame.bloomThreshold);
 
   diorama.setPaperColor(frame.paperColor);
+  stageFog.setPaperColor(frame.paperColor, frame.lightDirection);
   diorama.setCloudShadowTint(frame.cloudShadowTint);
   waterLightingPayload.sunDirection = frame.lightDirection;
   waterLightingPayload.skyColor = frame.waterSkyColor;
@@ -1224,6 +1233,7 @@ engine.onUpdate((dt, elapsed) => {
 
   pastureCamera.update(dt);
   diorama.update(dt, elapsed);
+  stageFog.update(elapsed);
   flock.update(dt, elapsed);
   pointerController?.update(dt, elapsed);
   const sheepCount = Math.min(flock.agents.length, MAX_GRASS_CONTACTS);
