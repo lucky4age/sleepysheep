@@ -214,6 +214,21 @@ export class PastureCamera {
     }
   }
 
+  /**
+   * 平滑引导镜头聚焦到世界坐标 (x, z)，可选同时调整推拉距离。
+   * 目标点夹紧到当前平移边界内、距离夹紧到 [minDistance, maxDistance]；
+   * 仅设置弹簧目标，用户左键旋转 / 中键平移 / 滚轮缩放仍可随时打断。
+   */
+  focusOn(x: number, z: number, distance?: number): void {
+    const clampedX = THREE.MathUtils.clamp(x, this.panBounds.minX, this.panBounds.maxX);
+    const clampedZ = THREE.MathUtils.clamp(z, this.panBounds.minZ, this.panBounds.maxZ);
+    this.targetSpring.setTarget(clampedX, clampedZ);
+    if (typeof distance === 'number' && Number.isFinite(distance)) {
+      const clampedDist = THREE.MathUtils.clamp(distance, this.minDistance, this.maxDistance);
+      this.distanceSpring.setTarget(clampedDist);
+    }
+  }
+
   dispose(): void {
     this.domElement.removeEventListener('wheel', this.handleWheel);
     this.domElement.removeEventListener('pointerdown', this.handlePointerDown);

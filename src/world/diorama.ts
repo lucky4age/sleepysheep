@@ -807,8 +807,8 @@ export class PastureDiorama {
   private readonly expansionProgressUniform = { value: 3 };
   private readonly expansionSpring = new Spring1D(3, {
     ...TACTILE_SNAP_PRESETS.gentle,
-    stiffness: 26,
-    damping: 9.2,
+    stiffness: 14,
+    damping: 7.4,
   });
   private readonly waterRipples = {
     value: Array.from({ length: MAX_WATER_RIPPLES }, () => new THREE.Vector4(0, 0, -10, 0)),
