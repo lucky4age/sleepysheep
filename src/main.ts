@@ -346,14 +346,38 @@ let pointerController: PasturePointerController | null = null;
 let codexPanel: BreedCodexPanel | null = null;
 let worldPanels: WorldPanels | null = null;
 let debugConsole: DebugConsole | null = null;
+let dioramaRef: PastureDiorama | null = null;
+const clampCameraTargetToPasture = (x: number, z: number): { x: number; z: number } => {
+  const field = dioramaRef?.field;
+  if (!field) return { x, z };
+  const MIN_MASK = 0.48;
+  if (field.getIslandMask(x, z) >= MIN_MASK) return { x, z };
+  // 指向当前阶段实心草地中心做 8 次二分投影，保证镜头注视点永不漂出岛外看到空白。
+  const anchorX = expansionStage === 1 ? 2.4 : expansionStage === 2 ? 3.2 : -3.2;
+  const anchorZ = expansionStage === 1 ? -2.4 : expansionStage === 2 ? 1.2 : 0.2;
+  let lo = 0;
+  let hi = 1;
+  for (let i = 0; i < 8; i++) {
+    const mid = (lo + hi) * 0.5;
+    const mx = THREE.MathUtils.lerp(anchorX, x, mid);
+    const mz = THREE.MathUtils.lerp(anchorZ, z, mid);
+    if (field.getIslandMask(mx, mz) >= MIN_MASK) lo = mid;
+    else hi = mid;
+  }
+  return {
+    x: THREE.MathUtils.lerp(anchorX, x, lo),
+    z: THREE.MathUtils.lerp(anchorZ, z, lo),
+  };
+};
 const pastureCamera = new PastureCamera({
   domElement: engine.domElement,
   aspect: Math.max(1, app.clientWidth) / Math.max(1, app.clientHeight),
   defaultDistance: initialStageConfig.defaultCameraDistance,
   minDistance: 3.2,
-  maxDistance: 38,
+  maxDistance: 30,
   minElevationDeg: 8,
   panBounds: initialStageConfig.panBounds,
+  clampTarget: clampCameraTargetToPasture,
   canStartOrbit: (event) => pointerController?.canStartOrbit(event) ?? true,
 });
 
@@ -404,6 +428,7 @@ const diorama = new PastureDiorama({
   sunDirection: initialFrame.lightDirection,
   initialStage: expansionStage,
 });
+dioramaRef = diorama;
 engine.setStageClipUniform(diorama.getExpansionProgressUniform());
 engine.scene.add(diorama.group);
 
