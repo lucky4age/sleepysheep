@@ -490,7 +490,7 @@ function createTerrainMaterial(
       .replace('#include <color_fragment>', `
         #include <color_fragment>
         vec2 p = vDioramaXZ;
-        float stagedEdge = min(vDioramaShape.x, dioramaStageEnvelope(p, uExpansionProgress));
+        float stagedEdge = min(vDioramaShape.x, dioramaStageEnvelope(p, uExpansionProgress) + 1.05);
         float edgeAlpha = dioramaBrushMask(p, stagedEdge);
         float washes = 0.55 * dioramaNoise(p * 0.55) + 0.29 * dioramaNoise(p * 1.42 + 12.0)
           + 0.16 * dioramaNoise(p * vec2(3.8, 5.6));
@@ -637,7 +637,7 @@ function createWaterMaterial(
         vec2 p = vDioramaXZ;
         float side = vDioramaShape.y / vDioramaShape.z;
         float channel = abs(side);
-        float stagedEdge = min(vDioramaShape.x, dioramaStageEnvelope(p, uExpansionProgress));
+        float stagedEdge = min(vDioramaShape.x, dioramaStageEnvelope(p, uExpansionProgress) + 1.05);
         float island = dioramaBrushMask(p, stagedEdge);
         float flow = p.y - uTime * 0.43;
         vec2 along = vec2(side, flow);

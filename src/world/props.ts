@@ -637,9 +637,8 @@ export class PastureProps {
     return geometry;
   }
 
-  private applyStageClip(shader: THREE.WebGLProgramParametersWithUniforms, clipOnly = false): void {
+  private applyStageClip(shader: THREE.WebGLProgramParametersWithUniforms): void {
     shader.uniforms.uExpansionProgress = this.expansionProgress;
-    shader.uniforms.uStagePaperColor = this.stagePaperColor;
     shader.vertexShader = 'varying vec2 vStageXZ;\n' + shader.vertexShader;
     shader.vertexShader = shader.vertexShader.replace('#include <project_vertex>', `
       vec4 stageWorldPos = vec4(transformed, 1.0);
@@ -652,25 +651,13 @@ export class PastureProps {
     `);
     shader.fragmentShader = `
       uniform float uExpansionProgress;
-      uniform vec3 uStagePaperColor;
       varying vec2 vStageXZ;
       ${STAGE_ENVELOPE_GLSL}
     ` + shader.fragmentShader;
     shader.fragmentShader = shader.fragmentShader.replace('#include <clipping_planes_fragment>', `
       #include <clipping_planes_fragment>
-      if (uExpansionProgress < 2.999 && dioramaStageEnvelope(vStageXZ, uExpansionProgress) < 0.02) discard;
+      if (uExpansionProgress < 2.999 && dioramaStageEnvelope(vStageXZ, uExpansionProgress) < -1.15) discard;
     `);
-    if (!clipOnly) {
-      shader.fragmentShader = shader.fragmentShader.replace('#include <dithering_fragment>', `
-        #include <dithering_fragment>
-        if (uExpansionProgress < 2.999) {
-          float stageEnv = dioramaStageEnvelope(vStageXZ, uExpansionProgress);
-          float stageFade = smoothstep(0.02, 0.88, stageEnv);
-          vec3 stagePaper = linearToOutputTexel(vec4(uStagePaperColor, 1.0)).rgb;
-          gl_FragColor.rgb = mix(stagePaper, gl_FragColor.rgb, stageFade);
-        }
-      `);
-    }
   }
 
   private clay(color: THREE.ColorRepresentation, roughness = 0.92, envMapIntensity?: number): THREE.MeshStandardMaterial {
@@ -1019,7 +1006,7 @@ export class PastureProps {
     const normalMaterial = new THREE.MeshNormalMaterial({ side: THREE.DoubleSide });
     normalMaterial.onBeforeCompile = shader => {
       this.applyGrassDeformation(shader);
-      this.applyStageClip(shader, true);
+      this.applyStageClip(shader);
     };
     this.materials.add(normalMaterial);
     let normalPassCount = 0;
