@@ -68,6 +68,8 @@ export class PastureCamera {
   private viewportHeight = 1;
 
   private readonly distanceSpring: Spring1D;
+  private readonly defaultTargetX: number;
+  private readonly defaultTargetZ: number;
   private readonly targetSpring: Spring2D;
   private readonly azimuthSpring: Spring1D;
   private readonly elevationSpring: Spring1D;
@@ -112,7 +114,9 @@ export class PastureCamera {
       this.defaultDistance,
       TACTILE_SNAP_PRESETS.gentle,
     );
-    this.targetSpring = new Spring2D(0, 0, TACTILE_SNAP_PRESETS.gentle);
+    this.defaultTargetX = (this.panBounds.minX + this.panBounds.maxX) * 0.5;
+    this.defaultTargetZ = (this.panBounds.minZ + this.panBounds.maxZ) * 0.5;
+    this.targetSpring = new Spring2D(this.defaultTargetX, this.defaultTargetZ, TACTILE_SNAP_PRESETS.gentle);
     this.azimuthSpring = new Spring1D(
       this.defaultAzimuthRad,
       TACTILE_SNAP_PRESETS.gentle,
@@ -180,7 +184,9 @@ export class PastureCamera {
 
   resetView(): void {
     this.distanceSpring.setTarget(this.defaultDistance);
-    this.targetSpring.setTarget(0, 0);
+    const cx = (this.panBounds.minX + this.panBounds.maxX) * 0.5;
+    const cz = (this.panBounds.minZ + this.panBounds.maxZ) * 0.5;
+    this.targetSpring.setTarget(cx, cz);
     this.elevationSpring.setTarget(this.defaultElevationRad);
 
     // 方位角沿最短角度回到默认朝向，避免旋转多圈后才复位。

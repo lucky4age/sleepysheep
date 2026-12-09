@@ -120,7 +120,8 @@ export class PastureLanterns {
     this.field = field;
     this.factory = factory ?? null;
     this.group.name = 'Pasture lanterns';
-    this.spots = [[0.45, 0.35], [-3.45, 1.35], [5.4, -2.35]].map(([x, z]) => besidePath(field, x, z));
+    // 1 盏在 1 阶下边缘路旁，1 盏在西北桥头，1 盏在东北通往村庄的路旁
+    this.spots = [[3.25, 1.45], [-3.85, 0.65], [7.8, -1.65]].map(([x, z]) => besidePath(field, x, z));
 
     if (factory) {
       // 原生路灯复用共享工厂的高精铁艺灯体，地面光晕仍按坡面贴合。

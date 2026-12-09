@@ -585,19 +585,19 @@ export class SheepFlock {
 
   /** 在草甸上找布点：主岛内缩、远离小溪、彼此间距 >= 1.6；前两只优先落在中央草甸。 */
   private findSpawn(placed: readonly { x: number; z: number }[], preferCenter: boolean): { x: number; z: number } {
-    const radius = Math.min(this.field.boundsRadius * 0.82, 7.2);
+    const radius = Math.min(this.field.boundsRadius * 0.85, 12.5);
     for (let attempt = 0; attempt < 320; attempt++) {
       let x: number;
       let z: number;
       if (preferCenter && attempt < 70) {
         const angle = this.random() * TAU;
-        const r = 0.4 + this.random() * 2.7;
-        x = Math.cos(angle) * r + 1.0;
-        z = Math.sin(angle) * r + 0.2;
+        const r = 0.4 + this.random() * 2.8;
+        x = Math.cos(angle) * r + 3.6;
+        z = Math.sin(angle) * r - 1.2;
       } else {
         const angle = this.random() * TAU;
         const r = Math.sqrt(this.random()) * radius;
-        x = Math.cos(angle) * r;
+        x = Math.cos(angle) * r + 2.0;
         z = Math.sin(angle) * r;
       }
       if (!this.field.isInsidePasture(x, z, 1.35)) continue;

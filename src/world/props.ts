@@ -482,6 +482,7 @@ export class PastureProps {
 
   private readonly expansionProgress: THREE.IUniform<number>;
   private readonly stagePaperColor = { value: new THREE.Color(0xf7f4ec) };
+  private bridgeMesh: THREE.Mesh | null = null;
 
   constructor(
     field: DioramaField,
@@ -503,19 +504,38 @@ export class PastureProps {
     this.buildDaisies();
     this.buildPetals();
     this.buildClouds();
-    const footings = this.buildBridge(wood);
+    const bridgeCarving = new Carving();
+    const footings = this.buildBridge(bridgeCarving);
     this.buildFences(wood);
     this.buildVillageSignpost(wood);
-    const timber = new THREE.Mesh(this.keep(wood.geometry()), this.woodMaterial());
+    const woodMat = this.woodMaterial();
+    const timber = new THREE.Mesh(this.keep(wood.geometry()), woodMat);
     timber.name = 'Pasture timber';
     timber.castShadow = timber.receiveShadow = true;
     this.group.add(timber);
+
+    // 独立桥体网格：1 阶与 2 阶隐藏无桥，进入 3 阶（修桥渡溪解锁西北樱花丘陵）时平滑显现。
+    const bridgeMesh = new THREE.Mesh(this.keep(bridgeCarving.geometry()), woodMat);
+    bridgeMesh.name = 'Pasture creek bridge';
+    bridgeMesh.castShadow = bridgeMesh.receiveShadow = true;
+    bridgeMesh.visible = this.expansionProgress.value > 2.06;
+    this.bridgeMesh = bridgeMesh;
+    this.group.add(bridgeMesh);
     this.buildBanks(footings);
     this.buildGrass();
   }
 
   update(dt: number, elapsed: number): void {
     this.time.value = elapsed;
+
+    if (this.bridgeMesh) {
+      const p = this.expansionProgress.value;
+      const reveal = THREE.MathUtils.smoothstep(p, 2.06, 2.65);
+      this.bridgeMesh.visible = reveal > 0.01;
+      if (this.bridgeMesh.visible) {
+        this.bridgeMesh.scale.set(1, Math.max(0.05, reveal), 1);
+      }
+    }
 
     this.updatePetals(dt, elapsed);
 
@@ -849,7 +869,7 @@ export class PastureProps {
 
   /** 东北村口「通往溪谷村庄」木指路牌：立在东北小路旁，作为村庄来访与远行的叙事路标。 */
   private buildVillageSignpost(wood: Carving): void {
-    const x = 8.15;
+    const x = 9.4;
     const roadCenter = this.roadZ(x);
     const z = roadCenter - 0.78;
     const y = this.groundY(x, z);
