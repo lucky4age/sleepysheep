@@ -8,6 +8,12 @@ import {
   resolveAdultBreed,
   type SheepTraitId,
 } from '../entities/sheepBreeds';
+import {
+  isDecorationType,
+  type DecorationType,
+  type ResidentWish,
+  type WishKind,
+} from './progression';
 
 /** 小羊在各生境 / 时段累计浸润的秒数，供 Step 2.2 的品种成长使用。 */
 export interface SheepEnvironmentExposure {
@@ -79,6 +85,12 @@ export interface PastureSaveData {
   discoveredBreeds: string[];
   /** 云端草甸休息中的小羊收纳槽 */
   cloudPasture: SavedSheep[];
+  /** 已购买但尚未摆放到画布的装饰库存（Step 2.3，旧存档缺省为 {}） */
+  decorationInventory?: Partial<Record<DecorationType, number>>;
+  /** 当前居民心愿看板上的心愿（Step 2.3，旧存档缺省为 []） */
+  wishes?: ResidentWish[];
+  /** 累计完成的居民心愿数（Step 2.3，旧存档缺省为 0） */
+  completedWishCount?: number;
 }
 
 export interface OfflineSettlementContext {
@@ -513,6 +525,63 @@ function sanitizeTimeMode(raw: unknown): TimeMode {
   return TIME_MODES.includes(raw as TimeMode) ? raw as TimeMode : 'auto';
 }
 
+function sanitizeDecorationInventory(raw: unknown): Partial<Record<DecorationType, number>> {
+  const inventory: Partial<Record<DecorationType, number>> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return inventory;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isDecorationType(key)) continue;
+    const count = nonNegativeInteger(value, 0);
+    if (count > 0) inventory[key] = count;
+  }
+  return inventory;
+}
+
+const DEFAULT_WISH_TINT = '#f3e3c8';
+
+function sanitizeWish(raw: unknown): ResidentWish | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const source = raw as Record<string, unknown>;
+
+  const id = typeof source.id === 'string' ? source.id.trim() : '';
+  const residentName = typeof source.residentName === 'string' ? source.residentName.trim() : '';
+  const title = typeof source.title === 'string' ? source.title.trim() : '';
+  const description = typeof source.description === 'string' ? source.description.trim() : '';
+  const kind: WishKind | null = source.kind === 'wool' || source.kind === 'adopt'
+    ? source.kind
+    : null;
+  if (!id || !residentName || !title || !description || kind === null) return null;
+
+  const rewardCoins = nonNegativeInteger(source.rewardCoins, 0);
+  if (rewardCoins <= 0) return null;
+
+  const noteTint = typeof source.noteTint === 'string' && source.noteTint.length > 0
+    ? source.noteTint
+    : DEFAULT_WISH_TINT;
+
+  if (kind === 'wool') {
+    const woolRequired = nonNegativeInteger(source.woolRequired, 0);
+    if (woolRequired <= 0) return null;
+    return { id, residentName, title, description, kind, woolRequired, rewardCoins, noteTint };
+  }
+
+  const breedRequired = typeof source.breedRequired === 'string' && source.breedRequired.length > 0
+    ? source.breedRequired
+    : undefined;
+  return breedRequired
+    ? { id, residentName, title, description, kind, breedRequired, rewardCoins, noteTint }
+    : { id, residentName, title, description, kind, rewardCoins, noteTint };
+}
+
+function sanitizeWishes(raw: unknown): ResidentWish[] {
+  if (!Array.isArray(raw)) return [];
+  const wishes: ResidentWish[] = [];
+  for (const item of raw) {
+    const wish = sanitizeWish(item);
+    if (wish) wishes.push(wish);
+  }
+  return wishes;
+}
+
 function sanitizeSave(raw: unknown): PastureSaveData | null {
   if (!raw || typeof raw !== 'object') return null;
   const source = raw as Record<string, unknown>;
@@ -547,7 +616,12 @@ function sanitizeSave(raw: unknown): PastureSaveData | null {
   }
 
   const stage = nonNegativeInteger(source.expansionStage, 1);
-  const expansionStage: 1 | 2 | 3 = stage === 3 ? 3 : stage === 2 ? 2 : 1;
+  let expansionStage: 1 | 2 | 3 = stage === 3 ? 3 : stage === 2 ? 2 : 1;
+  // Step 2.2 旧存档没有 wishes 字段：羊数已超过阶段 1 上限时自动提升阶段，
+  // 避免旧存档的小羊被困在 Stage 1 边界之外。
+  if (source.wishes === undefined && expansionStage === 1 && sheep.length > 4) {
+    expansionStage = sheep.length > 8 ? 3 : 2;
+  }
 
   const discovered = new Set<string>(['meadow_classic']);
   if (Array.isArray(source.discoveredBreeds)) {
@@ -590,6 +664,9 @@ function sanitizeSave(raw: unknown): PastureSaveData | null {
     decorations,
     discoveredBreeds,
     cloudPasture,
+    decorationInventory: sanitizeDecorationInventory(source.decorationInventory),
+    wishes: sanitizeWishes(source.wishes),
+    completedWishCount: nonNegativeInteger(source.completedWishCount, 0),
   };
 }
 

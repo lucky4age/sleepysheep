@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
-import type { DioramaField } from './diorama';
+import { STAGE_ENVELOPE_GLSL, type DioramaField } from './diorama';
 
 const TAU = Math.PI * 2;
 const V = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
@@ -480,8 +480,15 @@ export class PastureProps {
   private readonly sheepYaw = new Float32Array(12);
   private readonly sheepShake = new Uint8Array(12);
 
-  constructor(field: DioramaField, private readonly environment: THREE.Texture | null = null) {
+  private readonly expansionProgress: THREE.IUniform<number>;
+
+  constructor(
+    field: DioramaField,
+    private readonly environment: THREE.Texture | null = null,
+    expansionProgress: THREE.IUniform<number> = { value: 3 },
+  ) {
     this.field = field;
+    this.expansionProgress = expansionProgress;
     this.rng = mulberry32(0x51a9c0de);
     this.group.name = 'Pasture props';
 
@@ -563,11 +570,11 @@ export class PastureProps {
   }
 
   getSakuraSpots(): ReadonlyArray<{ x: number; z: number }> {
-    return this.sakuraSpots;
+    return this.sakuraSpots.filter((s) => this.field.getStageMask(s.x, s.z) > 0.35);
   }
 
   getDaisySpots(): ReadonlyArray<{ x: number; z: number }> {
-    return this.daisySpots;
+    return this.daisySpots.filter((s) => this.field.getStageMask(s.x, s.z) > 0.35);
   }
 
   /** 触发一圈从 (x, z) 向外扩散的温柔草浪/麦浪压痕波纹。 */
@@ -624,6 +631,29 @@ export class PastureProps {
     return geometry;
   }
 
+  private applyStageClip(shader: THREE.WebGLProgramParametersWithUniforms): void {
+    shader.uniforms.uExpansionProgress = this.expansionProgress;
+    shader.vertexShader = 'varying vec2 vStageXZ;\n' + shader.vertexShader;
+    shader.vertexShader = shader.vertexShader.replace('#include <project_vertex>', `
+      vec4 stageWorldPos = vec4(transformed, 1.0);
+      #ifdef USE_INSTANCING
+        stageWorldPos = instanceMatrix * stageWorldPos;
+      #endif
+      stageWorldPos = modelMatrix * stageWorldPos;
+      vStageXZ = stageWorldPos.xz;
+      #include <project_vertex>
+    `);
+    shader.fragmentShader = `
+      uniform float uExpansionProgress;
+      varying vec2 vStageXZ;
+      ${STAGE_ENVELOPE_GLSL}
+    ` + shader.fragmentShader;
+    shader.fragmentShader = shader.fragmentShader.replace('#include <clipping_planes_fragment>', `
+      #include <clipping_planes_fragment>
+      if (uExpansionProgress < 2.999 && dioramaStageEnvelope(vStageXZ, uExpansionProgress) < -0.14) discard;
+    `);
+  }
+
   private clay(color: THREE.ColorRepresentation, roughness = 0.92, envMapIntensity?: number): THREE.MeshStandardMaterial {
     const material = new THREE.MeshStandardMaterial({ color, roughness, metalness: 0 });
     // Three uses the scene intensity unless the material explicitly owns an envMap binding.
@@ -631,6 +661,9 @@ export class PastureProps {
       material.envMap = this.environment;
       material.envMapIntensity = envMapIntensity;
     }
+    material.onBeforeCompile = (shader) => {
+      this.applyStageClip(shader);
+    };
     this.materials.add(material);
     return material;
   }
@@ -641,7 +674,7 @@ export class PastureProps {
   }
 
   private clearGround(x: number, z: number, margin: number): boolean {
-    return this.field.isInsidePasture(x, z, margin)
+    return this.field.isInsideFullIsland(x, z, margin)
       && this.field.getStreamDistance(x, z) > 1.1
       && this.field.getPathDistance(x, z) > 0.85;
   }
@@ -678,6 +711,7 @@ export class PastureProps {
     const material = this.clay(0xffffff, 0.92, 0.42);
     material.vertexColors = true;
     material.onBeforeCompile = shader => {
+      this.applyStageClip(shader);
       shader.uniforms.uTime = this.time;
       shader.vertexShader = 'uniform float uTime;\n' + shader.vertexShader;
       shader.vertexShader = shader.vertexShader.replace('#include <begin_vertex>', `
@@ -791,6 +825,7 @@ export class PastureProps {
     material.side = THREE.DoubleSide;
     material.onBeforeCompile = shader => {
       this.applyGrassDeformation(shader);
+      this.applyStageClip(shader);
       shader.vertexShader = 'attribute vec2 aGrassTint;\nvarying vec2 vTint;\n' + shader.vertexShader;
       shader.vertexShader = shader.vertexShader.replace('#include <uv_vertex>', `
         #include <uv_vertex>
@@ -915,7 +950,7 @@ export class PastureProps {
       // Overlapping island lobes have a shallow interior saddle by the bridge.
       // Reserve the broad paper feather for the perimeter of the diorama.
       const margin = 0.72 * smoothstep(x * x + z * z, 3.2 ** 2, 4.4 ** 2);
-      if (!field.isInsidePasture(x, z, margin)) continue;
+      if (!field.isInsideFullIsland(x, z, margin)) continue;
       const bank = field.getStreamDistance(x, z) - streamLimit;
       const path = field.getPathDistance(x, z) - 0.36;
       const wheat = field.getWheatMask(x, z);
@@ -933,11 +968,11 @@ export class PastureProps {
 
       // The field exposes margin tests. Refine the distance only in the feather band.
       let edge = 1;
-      if (!field.isInsidePasture(x, z, margin + 0.66)) {
+      if (!field.isInsideFullIsland(x, z, margin + 0.66)) {
         let lo = margin, hi = margin + 0.66;
         for (let j = 0; j < 6; j++) {
           const mid = (lo + hi) * 0.5;
-          if (field.isInsidePasture(x, z, mid)) lo = mid;
+          if (field.isInsideFullIsland(x, z, mid)) lo = mid;
           else hi = mid;
         }
         edge = smoothstep(lo, margin, margin + 0.66);
@@ -1048,7 +1083,7 @@ export class PastureProps {
         const z = -6.4 + u * 12.8;
         const x = center(z) + sign * this.field.streamHalfWidth * (0.9 + 0.42 * this.rng());
         if (bend && Math.abs(center(z - 0.55) + center(z + 0.55) - 2 * center(z)) < 0.054) continue;
-        if (!this.field.isInsidePasture(x, z, 0.24) || this.field.getPathDistance(x, z) < 0.74
+        if (!this.field.isInsideFullIsland(x, z, 0.24) || this.field.getPathDistance(x, z) < 0.74
           || occupied.some(p => Math.hypot(x - p.x, z - p.z) < 0.28)) continue;
         const spot = V(x, this.field.getGroundHeight(x, z), z);
         occupied.push(spot);
@@ -1222,6 +1257,7 @@ export class PastureProps {
     material.side = THREE.DoubleSide;
     material.customProgramCacheKey = () => 'foliage-cards-crisp';
     material.onBeforeCompile = (shader) => {
+      this.applyStageClip(shader);
       shader.uniforms.uTime = this.time;
       shader.uniforms.uGlow = { value: new THREE.Color(kind === 'cherry' ? 0xffb7be : 0xd0e87e) };
       shader.vertexShader = `
@@ -1378,6 +1414,7 @@ export class PastureProps {
     const material = this.clay(0xffffff, 0.84, 0.42);
     material.vertexColors = true;
     material.onBeforeCompile = shader => {
+      this.applyStageClip(shader);
       Object.assign(shader.uniforms, this.grassUniforms);
       shader.vertexShader = `
         uniform float uTime;
