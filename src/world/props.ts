@@ -496,12 +496,9 @@ export class PastureProps {
 
     const wood = new Carving();
 
-    this.buildCherryTrees(wood);
-    this.buildGreenTrees(wood);
     this.buildHedge();
     this.buildFoliage();
     this.buildWheat();
-    this.buildDaisies();
     this.buildPetals();
     this.buildClouds();
     const bridgeCarving = new Carving();
@@ -602,6 +599,20 @@ export class PastureProps {
 
   getDaisySpots(): ReadonlyArray<{ x: number; z: number }> {
     return this.daisySpots.filter((s) => this.field.getStageMask(s.x, s.z) > 0.35);
+  }
+
+  /** 动态更新落樱花瓣来源树冠（由统一实体管理器驱动，搬走或新种樱花树时落樱自动跟随）。 */
+  setSakuraCanopies(canopies: ReadonlyArray<{ x: number; y: number; z: number; r: number }>): void {
+    this.canopies.length = 0;
+    for (const c of canopies) this.canopies.push({ ...c });
+    if (this.petalMesh) {
+      this.petalMesh.visible = this.canopies.length > 0;
+    }
+    if (this.canopies.length > 0) {
+      for (let i = 0; i < this.petals.length; i++) {
+        this.petals[i].canopy = this.canopies[i % this.canopies.length];
+      }
+    }
   }
 
   /** 触发一圈从 (x, z) 向外扩散的温柔草浪/麦浪压痕波纹。 */
@@ -1218,14 +1229,14 @@ export class PastureProps {
         return spot;
       }
     };
-    for (let i = 0; i < 24; i++) {
-      const footing = i < footings.length;
-      const p = footing ? footings[i] : shore(i - footings.length, 20, false);
+    // 仅保留桥头 4 块垫石（其余装饰青苔河石已统一实体化进入 PastureDecorations，支持自由移动/转向/收回）
+    for (let i = 0; i < footings.length; i++) {
+      const p = footings[i];
       if (!p) continue;
-      pose.position.set(p.x, this.field.getGroundHeight(p.x, p.z) + (footing ? -0.015 : 0.015), p.z);
+      pose.position.set(p.x, this.field.getGroundHeight(p.x, p.z) - 0.015, p.z);
       pose.rotation.set(0.09 * this.rng(), TAU * this.rng(), 0.13 * this.rng());
-      const size = footing ? 0.125 : 0.11 + this.rng() * 0.14;
-      pose.scale.set(size * 1.14, size * (footing ? 0.42 : 0.74), size * 0.88);
+      const size = 0.125;
+      pose.scale.set(size * 1.14, size * 0.42, size * 0.88);
       pose.updateMatrix();
       const mesh = stones[i % stones.length];
       mesh.setMatrixAt(mesh.count++, pose.matrix);
@@ -1786,7 +1797,7 @@ export class PastureProps {
 
   private updatePetals(dt: number, elapsed: number): void {
     const mesh = this.petalMesh;
-    if (!mesh) return;
+    if (!mesh || this.canopies.length === 0) return;
     const pose = this.dummy;
     for (let i = 0; i < this.petals.length; i++) {
       const p = this.petals[i];

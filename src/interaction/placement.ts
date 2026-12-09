@@ -5,7 +5,11 @@ import type {
   PastureDecorations,
   PlacedDecorationHandle,
 } from '../world/decorations';
-import { getDecorationCatalogItem, type DecorationType } from '../systems/progression';
+import {
+  getWorldEntityFootprintRadius,
+  type DecorationType,
+  type WorldEntityType,
+} from '../systems/progression';
 
 export interface DecorationPlacementOptions {
   domElement: HTMLElement;
@@ -13,13 +17,17 @@ export interface DecorationPlacementOptions {
   scene: THREE.Scene;
   field: DioramaField;
   decorations: PastureDecorations;
-  /** 固定禁止重叠的锚点（例如默认路灯、心愿看板、园艺推车坐标） */
+  /** 固定禁止重叠的锚点（例如不可移动的路标等） */
   getFixedObstacles: () => ReadonlyArray<{ x: number; z: number; radius?: number }>;
   /** 当新装饰物成功落地时回调（由 main.ts 扣减库存、触发草浪、存档） */
   onPlaceNew: (type: DecorationType, x: number, z: number, yaw: number) => void;
+  /** 当已摆放装饰物被轻点（非长按拖动）时回调（用于弹出头顶气泡动作条） */
+  onTapExisting?: (handle: PlacedDecorationHandle) => void;
+  /** 当已摆放装饰物开始长按拎起时回调（用于收起头顶动作条） */
+  onBeginLiftExisting?: (handle: PlacedDecorationHandle) => void;
   /** 当已摆放装饰物被移到新位置落地时回调 */
   onMoveExisting: (id: string, x: number, z: number) => void;
-  /** 当已摆放装饰物被拖出牧场边界松手收回时回调（由 main.ts 返还库存、存档） */
+  /** 当已摆放可回收物件被拖出牧场边界松手收回时回调（由 main.ts 返还库存、存档） */
   onRecallExisting: (id: string, type: DecorationType) => void;
   /** 取消新摆放模式（例如右键或 Esc） */
   onCancelPlacement?: () => void;
@@ -29,10 +37,13 @@ type DragMode = 'charging' | 'lifted' | 'returning';
 
 interface ActiveDrag {
   id: string;
-  type: DecorationType;
+  type: WorldEntityType;
+  removable: boolean;
   pointerId: number;
   mode: DragMode;
   startedAt: number;
+  startClientX: number;
+  startClientY: number;
   lastClientX: number;
   lastClientY: number;
   originX: number;
@@ -57,6 +68,7 @@ interface PlacementState {
   type: DecorationType;
   preview: DecorationPreview;
   yaw: number;
+  manualYawOffset: number;
   x: number;
   z: number;
   valid: boolean;
@@ -147,23 +159,23 @@ export class DecorationPlacementController {
     this.lastClientY = rect.top + rect.height / 2;
   }
 
-  /** 校验某类装饰物能否落在指定坐标（忽略 ignoreId 对应的已摆放装饰物）。 */
-  isValidPlacement(type: DecorationType, x: number, z: number, ignoreId?: string): boolean {
+  /** 校验某类物件能否落在指定坐标（忽略 ignoreId 对应的已摆放物件）。 */
+  isValidPlacement(type: WorldEntityType, x: number, z: number, ignoreId?: string): boolean {
     const { field, decorations } = this.options;
-    const item = getDecorationCatalogItem(type);
-    if (!field.isInPlaceableZone(x, z, { radius: item.footprintRadius })) return false;
+    const footprint = getWorldEntityFootprintRadius(type);
+    if (!field.isInPlaceableZone(x, z, { radius: footprint })) return false;
 
     for (const obstacle of this.options.getFixedObstacles()) {
       if (Math.hypot(x - obstacle.x, z - obstacle.z)
-        < (obstacle.radius ?? 0.72) + item.footprintRadius * 0.65) {
+        < (obstacle.radius ?? 0.72) + footprint * 0.65) {
         return false;
       }
     }
 
-    for (const other of decorations.getAll()) {
+    for (const other of decorations.getVisibleAll()) {
       if (other.id === ignoreId) continue;
       if (Math.hypot(x - other.x, z - other.z)
-        < (other.footprintRadius + item.footprintRadius) * 0.72) {
+        < (other.footprintRadius + footprint) * 0.72) {
         return false;
       }
     }
@@ -180,6 +192,7 @@ export class DecorationPlacementController {
       type,
       preview,
       yaw: 0,
+      manualYawOffset: 0,
       x: 0,
       z: 0,
       valid: false,
@@ -192,8 +205,8 @@ export class DecorationPlacementController {
     this.options.scene.add(preview.group);
 
     this.showPill(opts.hintText ?? (placement.continuous
-      ? '测试摆放中 · 左键点击草地连续放置 · 右键或 Esc 退出'
-      : '点击草地摆放 · 右键或 Esc 取消'));
+      ? '测试摆放中 · 左键连续放置 · Q/E 转向 · 右键或 Esc 退出'
+      : '点击草地摆放 · Q/E 转向 · 右键或 Esc 取消'));
     this.options.domElement.style.cursor = 'crosshair';
     this.refreshPlacementAim(this.lastClientX, this.lastClientY);
   }
@@ -217,11 +230,11 @@ export class DecorationPlacementController {
     this.clearPlacement(true);
   }
 
-  /** 查询射线命中的已摆放装饰物，供 pointer / camera 控制器解耦调用。 */
+  /** 查询射线命中的当前可见物件，供 pointer / camera 控制器解耦调用。 */
   hitDecorationAtRay(ray: THREE.Raycaster): PlacedDecorationHandle | null {
     const meshes: THREE.Object3D[] = [];
     const lookup = new Map<THREE.Object3D, PlacedDecorationHandle>();
-    for (const handle of this.options.decorations.getAll()) {
+    for (const handle of this.options.decorations.getVisibleAll()) {
       for (const mesh of handle.hitMeshes) {
         meshes.push(mesh);
         lookup.set(mesh, handle);
@@ -235,7 +248,7 @@ export class DecorationPlacementController {
   }
 
   /**
-   * 若本次指针按在已摆放装饰物上则接管：进入 0.5s 蓄力，返回 true；
+   * 若本次指针按在已摆放物件上则接管：进入 0.5s 蓄力（短按抬起视为轻点弹出动作条），返回 true；
    * 否则返回 false，让 pointer 控制器继续处理羊群 / 毛球 / 地面。
    */
   tryBeginExistingPointerDown(event: PointerEvent, ray: THREE.Raycaster): boolean {
@@ -248,9 +261,12 @@ export class DecorationPlacementController {
     this.drag = {
       id: handle.id,
       type: handle.type,
+      removable: handle.removable,
       pointerId: event.pointerId,
       mode: 'charging',
       startedAt: performance.now(),
+      startClientX: event.clientX,
+      startClientY: event.clientY,
       lastClientX: event.clientX,
       lastClientY: event.clientY,
       originX: handle.x,
@@ -276,6 +292,8 @@ export class DecorationPlacementController {
       this.options.decorations.setDecorationMotion(drag.id, { charge: progress });
       if (progress >= 1) {
         drag.mode = 'lifted';
+        const handle = this.options.decorations.getById(drag.id);
+        if (handle) this.options.onBeginLiftExisting?.(handle);
         this.options.decorations.setDecorationMotion(drag.id, { lifted: true, charge: 0 });
         this.options.domElement.style.cursor = 'grabbing';
         this.moveLiftedToClient(drag.lastClientX, drag.lastClientY);
@@ -330,9 +348,10 @@ export class DecorationPlacementController {
     placement.z = ground.z;
     placement.valid = this.isValidPlacement(placement.type, ground.x, ground.z);
 
-    // 预览与最终摆放同向：正面朝向镜头，落位后不会突兀转向。
+    // 预览与最终摆放同向：默认朝向镜头 + 叠加 Q/E/R 手动转向角度。
     this.options.camera.getWorldPosition(this.cameraWorld);
-    placement.yaw = Math.atan2(this.cameraWorld.x - ground.x, this.cameraWorld.z - ground.z);
+    placement.yaw = Math.atan2(this.cameraWorld.x - ground.x, this.cameraWorld.z - ground.z)
+      + placement.manualYawOffset;
 
     const y = this.options.field.getGroundHeight(ground.x, ground.z);
     placement.preview.group.rotation.y = placement.yaw;
@@ -417,11 +436,15 @@ export class DecorationPlacementController {
     const { field, decorations } = this.options;
     const { x, z } = ground;
 
-    // 拖出当前牧场边界松手：优雅收回推车（返还库存）。
+    // 拖出当前牧场边界松手：可回收物件优雅收回推车（返还库存）；不可回收的核心设施（看板/推车）平滑弹回原位。
     if (!field.isInsidePasture(x, z, 0.15)) {
-      decorations.removeDecoration(drag.id);
-      this.endDrag();
-      this.options.onRecallExisting(drag.id, drag.type);
+      if (drag.removable && drag.type !== 'wish_board' && drag.type !== 'garden_cart') {
+        decorations.removeDecoration(drag.id);
+        this.endDrag();
+        this.options.onRecallExisting(drag.id, drag.type);
+        return;
+      }
+      this.beginReturnToOrigin(drag);
       return;
     }
 
@@ -541,8 +564,13 @@ export class DecorationPlacementController {
     const drag = this.drag;
     if (!drag || drag.pointerId !== event.pointerId) return;
     if (drag.mode === 'charging') {
+      const moved = Math.hypot(event.clientX - drag.startClientX, event.clientY - drag.startClientY);
+      const handle = this.options.decorations.getById(drag.id);
       this.options.decorations.setDecorationMotion(drag.id, { lifted: false, charge: 0 });
       this.endDrag();
+      if (moved < 8 && handle) {
+        this.options.onTapExisting?.(handle);
+      }
     } else if (drag.mode === 'lifted') {
       this.dropLifted(event.clientX, event.clientY);
     }
@@ -562,6 +590,21 @@ export class DecorationPlacementController {
   };
 
   private readonly handleKeyDown = (event: KeyboardEvent): void => {
+    if (this.placement) {
+      const key = event.key.toLowerCase();
+      if (key === 'q') {
+        event.preventDefault();
+        this.placement.manualYawOffset += Math.PI / 4;
+        this.refreshPlacementAim(this.lastClientX, this.lastClientY);
+        return;
+      }
+      if (key === 'e' || key === 'r') {
+        event.preventDefault();
+        this.placement.manualYawOffset -= Math.PI / 4;
+        this.refreshPlacementAim(this.lastClientX, this.lastClientY);
+        return;
+      }
+    }
     if (event.key !== 'Escape') return;
     if (this.placement) {
       event.preventDefault();
