@@ -73,11 +73,12 @@ const { clamp, lerp, smoothstep } = THREE.MathUtils;
 // 四象限 1 : 1 : 1 等比大牧场轮廓：
 // 1 阶中央大草甸（1 份）→ 2 阶东南麦田谷地（+1 份）→ 3 阶西北樱花丘陵（+1 份）；东北村口留待任务，西南留白。
 const ISLAND_LEAVES = [
-  [3.4, -2.0, 7.6, 6.2, 0.10],      // 1 阶：中央大草甸（与麦田同等大小）
-  [10.2, -6.2, 5.4, 4.2, -0.32],    // 东北：通往村庄的小路坡（留待后续任务开启）
-  [9.2, 6.2, 7.6, 6.2, -0.18],      // 2 阶：东南金黄麦田谷地（+1 份）
-  [-10.2, -3.2, 7.8, 6.4, -0.24],   // 3 阶：西北连绵樱花丘陵（+1 份）
-  [-6.6, 1.4, 5.0, 4.2, 0.14],      // 3 阶：西岸桥头溪畔草坡
+  [2.6, -2.6, 6.6, 5.6, 0.08],      // 1 阶：中央大草甸（紧凑饱满，北侧主区）
+  [8.2, -5.8, 3.8, 3.2, -0.30],     // 东北：通往村庄的小路坡（紧凑收拢）
+  [4.6, 4.2, 6.4, 5.4, -0.08],      // 2 阶：东南金黄麦田谷地（紧贴中央草甸南缘）
+  [0.2, 4.6, 5.2, 4.8, 0.05],       // 2 阶：中南连贯草坡（衔接东西岸，拒绝长条与凹槽）
+  [-7.2, -2.2, 5.8, 5.6, -0.18],    // 3 阶：西北连绵樱花丘陵（紧靠溪畔，不再外飘）
+  [-5.8, 3.2, 5.4, 5.2, 0.12],      // 3 阶：西南桥头与溪畔缓坡（与南区圆润合拢成团）
 ].map(([x, z, rx, rz, angle]) => ({ x, z, rx, rz, cos: Math.cos(angle), sin: Math.sin(angle) }));
 
 function islandDistance(x: number, z: number): number {
@@ -97,8 +98,8 @@ function islandDistance(x: number, z: number): number {
 }
 
 function streamCenter(z: number): number {
-  // 蜿蜒小溪位于 1 阶大草甸西缘与 3 阶西北樱花丘陵之间（x ≈ -4.8），1/2 阶完全不露溪不露桥。
-  return -4.85 + 0.95 * Math.sin(0.46 * z + 0.36) + 0.22 * Math.sin(0.92 * z - 0.6) + 0.06 * z;
+  // 蜿蜒小溪位于 1 阶大草甸西缘与 3 阶西岸樱花丘陵之间（x ≈ -4.25），1/2 阶不露溪不露桥。
+  return -4.25 + 0.85 * Math.sin(0.46 * z + 0.36) + 0.20 * Math.sin(0.92 * z - 0.6) + 0.05 * z;
 }
 
 function streamWidth(z: number): number {
@@ -106,25 +107,25 @@ function streamWidth(z: number): number {
 }
 
 function pathOffset(x: number, z: number): number {
-  // 泥土小路在 1 阶大草甸下边缘（z ≈ 2.85）舒缓横向穿过；
-  // 西段跨过 x ≈ -4.8 的小溪通往西北樱花丘陵，东段过了 x > 8.5 向东北拐往村庄路牌。
-  const westCurve = -2.2 * (1 - smoothstep(x, -9.5, -2.5));
-  const neTurn = smoothstep(x, 8.2, 14.5);
-  const center = 2.85 + westCurve + 0.32 * Math.sin(0.32 * x + 0.45) - 7.4 * neTurn;
-  const westFrac = clamp((x + 9.5) / 7.0, 0, 1);
-  const westSlope = 2.2 * (6 * westFrac * (1 - westFrac) / 7.0);
-  const neFrac = clamp((x - 8.2) / 6.3, 0, 1);
-  const neSlope = -7.4 * (6 * neFrac * (1 - neFrac) / 6.3);
-  const slope = westSlope + 0.32 * 0.32 * Math.cos(0.32 * x + 0.45) + neSlope;
+  // 泥土小路在 1 阶大草甸下边缘（z ≈ 2.45）舒缓横向穿过；
+  // 西段跨过 x ≈ -4.25 的小溪通往西岸樱花丘陵，东段过了 x > 6.8 向东北拐往村庄路牌。
+  const westCurve = -1.8 * (1 - smoothstep(x, -8.5, -2.2));
+  const neTurn = smoothstep(x, 6.8, 12.2);
+  const center = 2.45 + westCurve + 0.28 * Math.sin(0.32 * x + 0.45) - 6.8 * neTurn;
+  const westFrac = clamp((x + 8.5) / 6.3, 0, 1);
+  const westSlope = 1.8 * (6 * westFrac * (1 - westFrac) / 6.3);
+  const neFrac = clamp((x - 6.8) / 5.4, 0, 1);
+  const neSlope = -6.8 * (6 * neFrac * (1 - neFrac) / 5.4);
+  const slope = westSlope + 0.28 * 0.32 * Math.cos(0.32 * x + 0.45) + neSlope;
   return (z - center) / Math.hypot(1, slope);
 }
 
 function wheatWeight(x: number, z: number): number {
-  // 东南谷地大片金黄麦田（Stage 2 单侧解锁）
-  const dx = x - 8.85;
-  const dz = z - 6.0;
-  const u = (0.95 * dx + 0.31 * dz) / 3.65;
-  const v = (-0.31 * dx + 0.95 * dz) / 3.05;
+  // 东南谷地金黄麦田（Stage 2 解锁，紧凑卧于南侧缓坡）
+  const dx = x - 5.4;
+  const dz = z - 4.8;
+  const u = (0.95 * dx + 0.31 * dz) / 3.1;
+  const v = (-0.31 * dx + 0.95 * dz) / 2.6;
   const rim = Math.hypot(u, v) + 0.08 * Math.sin(1.5 * x + 0.8 * z)
     + 0.06 * Math.sin(1.8 * z - 1.2 * x);
   return 1 - smoothstep(rim, 0.68, 1.06);
@@ -139,10 +140,10 @@ function hedgeWeight(x: number, z: number, edge: number): number {
 }
 
 function groundHeight(x: number, z: number, edge: number, channel: number, path: number): number {
-  const cherryHill = Math.exp(-(((x + 7.2) / 5.0) ** 2 + ((z + 4.2) / 4.2) ** 2));
-  const neHill = Math.exp(-(((x - 6.8) / 4.8) ** 2 + ((z + 4.8) / 3.4) ** 2));
-  const seValley = Math.exp(-(((x - 7.8) / 5.4) ** 2 + ((z - 5.4) / 4.4) ** 2));
-  const westBankHill = Math.exp(-(((x + 5.8) / 4.2) ** 2 + ((z - 1.8) / 3.4) ** 2));
+  const cherryHill = Math.exp(-(((x + 6.4) / 4.2) ** 2 + ((z + 3.2) / 3.8) ** 2));
+  const neHill = Math.exp(-(((x - 5.2) / 4.2) ** 2 + ((z + 4.4) / 3.2) ** 2));
+  const seValley = Math.exp(-(((x - 4.8) / 4.8) ** 2 + ((z - 4.4) / 3.8) ** 2));
+  const westBankHill = Math.exp(-(((x + 5.6) / 3.8) ** 2 + ((z - 2.6) / 3.4) ** 2));
   const grass = 0.19 + 0.44 * cherryHill + 0.34 * neHill + 0.20 * seValley + 0.22 * westBankHill
     + 0.045 * Math.sin(x * 0.56 + z * 0.42) + 0.032 * Math.cos(z * 0.84 - x * 0.26);
   const ford = 1 - smoothstep(path, 0.17, 0.58);
@@ -197,20 +198,20 @@ function smoothUnion(a: number, b: number, k = 1.15): number {
 export function evaluateStageEnvelope(x: number, z: number, progress: number): number {
   if (progress >= 2.999) return 100;
   const p = clamp(progress, 1, 3);
-  // Stage 1（1 份）：与东南麦田同等大小的完整中央大草甸，下边缘紧贴小路，西缘止于小溪东岸
-  let env = ellipseLobe(x, z, 3.4, -2.0, 7.4, 6.0);
+  // Stage 1（1 份）：北侧紧凑中央大草甸，下边缘紧贴小路，西缘止于小溪东岸
+  let env = ellipseLobe(x, z, 2.6, -2.6, 6.4, 5.4);
 
-  // Stage 1 → 2（+1 份）：单侧向东南展开同等大小的麦田大谷地
+  // Stage 1 → 2（+1 份）：沿小路南侧紧凑展开中南草坡与东南麦田谷地，西缘止于小溪东岸
   const tSE = smoothstep(p, 1.0, 2.0);
   if (tSE > 0.001) {
-    const seLeaf = ellipseLobe(x, z, lerp(6.2, 9.2, tSE), lerp(2.2, 6.2, tSE), lerp(1.4, 8.2, tSE), lerp(1.2, 6.8, tSE));
+    const seLeaf = ellipseLobe(x, z, lerp(4.2, 3.8, tSE), lerp(1.8, 4.4, tSE), lerp(1.4, 7.4, tSE), lerp(1.2, 5.6, tSE));
     env = smoothUnion(env, seLeaf, 1.45);
   }
 
-  // Stage 2 → 3（+1 份 = 3 倍）：修桥渡溪并单侧向西北展开连绵樱花丘陵
+  // Stage 2 → 3（+1 份 = 3 倍）：修桥渡溪并向西展开樱花丘陵与西南溪畔，三瓣紧凑相拥成饱满团块
   const tNW = smoothstep(p, 2.0, 3.0);
   if (tNW > 0.001) {
-    const nwLeaf = ellipseLobe(x, z, lerp(-3.6, -9.6, tNW), lerp(-0.8, -2.4, tNW), lerp(1.6, 11.4, tNW), lerp(1.4, 9.4, tNW));
+    const nwLeaf = ellipseLobe(x, z, lerp(-3.4, -6.8, tNW), lerp(0.2, 0.2, tNW), lerp(1.6, 7.8, tNW), lerp(1.4, 9.2, tNW));
     env = smoothUnion(env, nwLeaf, 1.55);
   }
 
@@ -231,19 +232,19 @@ export const STAGE_ENVELOPE_GLSL = /* glsl */ `
   float dioramaStageEnvelope(vec2 p, float progress) {
     if (progress >= 2.999) return 100.0;
     float pr = clamp(progress, 1.0, 3.0);
-    float env = stageEllipseLobe(p, vec2(3.4, -2.0), vec2(7.4, 6.0));
+    float env = stageEllipseLobe(p, vec2(2.6, -2.6), vec2(6.4, 5.4));
 
     float tSE = smoothstep(1.0, 2.0, pr);
     if (tSE > 0.001) {
-      vec2 seC = mix(vec2(6.2, 2.2), vec2(9.2, 6.2), tSE);
-      vec2 seR = mix(vec2(1.4, 1.2), vec2(8.2, 6.8), tSE);
+      vec2 seC = mix(vec2(4.2, 1.8), vec2(3.8, 4.4), tSE);
+      vec2 seR = mix(vec2(1.4, 1.2), vec2(7.4, 5.6), tSE);
       env = stageSmoothUnion(env, stageEllipseLobe(p, seC, seR), 1.45);
     }
 
     float tNW = smoothstep(2.0, 3.0, pr);
     if (tNW > 0.001) {
-      vec2 nwC = mix(vec2(-3.6, -0.8), vec2(-9.6, -2.4), tNW);
-      vec2 nwR = mix(vec2(1.6, 1.4), vec2(11.4, 9.4), tNW);
+      vec2 nwC = mix(vec2(-3.4, 0.2), vec2(-6.8, 0.2), tNW);
+      vec2 nwR = mix(vec2(1.6, 1.4), vec2(7.8, 9.2), tNW);
       env = stageSmoothUnion(env, stageEllipseLobe(p, nwC, nwR), 1.55);
     }
 

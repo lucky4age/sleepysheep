@@ -1050,7 +1050,7 @@ export class PastureProps {
 
   /** 东北村口「通往溪谷村庄」木指路牌：立在东北小路旁，作为村庄来访与远行的叙事路标。 */
   private buildVillageSignpost(wood: Carving): void {
-    const x = 11.4;
+    const x = 8.2;
     const roadCenter = this.roadZ(x);
     const z = roadCenter - 0.78;
     const y = this.groundY(x, z);
@@ -1779,7 +1779,7 @@ export class PastureProps {
     mesh.frustumCulled = false;
     let count = 0;
     for (let attempt = 0; count < 900 && attempt < 48000; attempt++) {
-      const x = 4.8 + this.rng() * 8.4, z = 2.6 + this.rng() * 7.2;
+      const x = 1.6 + this.rng() * 8.2, z = 1.8 + this.rng() * 6.8;
       if (this.field.getWheatMask(x, z) <= 0.25 || !this.field.isInPlaceableZone(x, z, { radius: 0.15, allowWheat: true, useFullIsland: true })) continue;
       this.dummy.position.set(x, this.groundY(x, z), z);
       this.dummy.rotation.set(0, this.rng() * TAU, 0);
