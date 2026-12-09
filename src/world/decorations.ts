@@ -409,6 +409,16 @@ export class PastureDecorations {
     return entry.yaw;
   }
 
+  /** 自由转向模式：将物件平滑转向任意目标角度（自动按最短弧差过渡，避免跨 ±π 绕一整圈）。 */
+  setDecorationYaw(id: string, targetYaw: number): number | null {
+    const entry = this.items.get(id);
+    if (!entry) return null;
+    const delta = Math.atan2(Math.sin(targetYaw - entry.yaw), Math.cos(targetYaw - entry.yaw));
+    entry.yaw += delta;
+    entry.yawSpring.setTarget(entry.yaw);
+    return entry.yaw;
+  }
+
   triggerTapBounce(id: string): void {
     const entry = this.items.get(id);
     if (!entry) return;
