@@ -220,7 +220,7 @@ export class Engine {
         ` + shader.fragmentShader;
         shader.fragmentShader = shader.fragmentShader.replace('#include <clipping_planes_fragment>', `
           #include <clipping_planes_fragment>
-          if (uExpansionProgress < 2.999 && dioramaStageEnvelope(vStageXZ, uExpansionProgress) < -0.95) discard;
+          if (uExpansionProgress < 2.995 && dioramaStageEnvelope(vStageXZ, uExpansionProgress) < -0.15) discard;
         `);
       };
       mat.needsUpdate = true;

@@ -207,6 +207,44 @@ export const STAGE_ENVELOPE_GLSL = /* glsl */ `
       + 0.16 * cos(1.17 * p.x - 0.82 * p.y);
     return base + wave;
   }
+
+  float stageFogHash(vec2 p) {
+    p = fract(p * vec2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+  }
+  float stageFogNoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(stageFogHash(i), stageFogHash(i + vec2(1.0, 0.0)), f.x),
+      mix(stageFogHash(i + vec2(0.0, 1.0)), stageFogHash(i + vec2(1.0, 1.0)), f.x),
+      f.y
+    );
+  }
+  float stageFogFbm(vec2 p) {
+    float v = 0.56 * stageFogNoise(p);
+    v += 0.28 * stageFogNoise(p * 2.07 + vec2(13.4, 7.9));
+    v += 0.16 * stageFogNoise(p * 4.19 + vec2(27.1, 19.3));
+    return v;
+  }
+  /** 连续 3D 体积战争迷雾因子 [0..1]：无平面切片，草地/树干/树冠/水面像素级同步入雾。 */
+  float dioramaStageFogFactor(vec3 worldPos, float progress, float time) {
+    if (progress >= 2.995) return 0.0;
+    float env = dioramaStageEnvelope(worldPos.xz, progress);
+    vec2 wind = vec2(time * 0.15, time * 0.065);
+    float n1 = stageFogFbm(worldPos.xz * 0.42 - wind + vec2(worldPos.y * 0.22, -worldPos.y * 0.17));
+    float n2 = stageFogFbm(worldPos.xz * 0.92 - wind * 1.35 + vec2(9.2, 4.7));
+    float mistWarp = (n1 * 0.68 + n2 * 0.32 - 0.5) * 1.18;
+    // 前沿贴地处雾气先漫过草脚与树根，外围雾墙自然抬高彻底吞没整棵大树
+    float heightLift = max(worldPos.y, 0.0) * 0.36 * smoothstep(-0.40, 1.15, env);
+    float fogDepth = -(env - 0.35) + mistWarp - heightLift;
+    float ramp = smoothstep(-0.55, 1.55, fogDepth);
+    float volumetric = 1.0 - exp(-ramp * ramp * 5.6);
+    float stageActive = 1.0 - smoothstep(2.76, 2.995, progress);
+    return clamp(volumetric * stageActive, 0.0, 1.0);
+  }
 `;
 
 class SampledDioramaField implements DioramaField {
@@ -444,6 +482,7 @@ function createTerrainMaterial(
   cloudShadows: THREE.IUniform<THREE.Vector4[]>,
   cloudShadowTint: THREE.IUniform<THREE.Color> = { value: new THREE.Color(0x889ab3) },
   expansionProgress: THREE.IUniform<number> = { value: 3 },
+  timeUniform: THREE.IUniform<number> = { value: 0 },
 ): THREE.MeshStandardMaterial {
   const material = new THREE.MeshStandardMaterial({ roughness: 0.92, metalness: 0 });
   const palette = {
@@ -461,6 +500,7 @@ function createTerrainMaterial(
       uCloudShadows: cloudShadows,
       uCloudShadowTint: cloudShadowTint,
       uExpansionProgress: expansionProgress,
+      uTime: timeUniform,
     });
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `
@@ -468,11 +508,13 @@ function createTerrainMaterial(
         ${FIELD_VERTEX_INPUT}
         attribute vec2 dioramaBiome;
         varying vec2 vDioramaBiome;
+        varying vec3 vDioramaWorldPos;
       `)
       .replace('#include <begin_vertex>', `
         #include <begin_vertex>
         ${FIELD_VERTEX_ASSIGN}
         vDioramaBiome = dioramaBiome;
+        vDioramaWorldPos = (modelMatrix * vec4(position, 1.0)).xyz;
       `);
 
     shader.fragmentShader = shader.fragmentShader
@@ -481,17 +523,18 @@ function createTerrainMaterial(
         ${FIELD_FRAGMENT}
         ${STAGE_ENVELOPE_GLSL}
         varying vec2 vDioramaBiome;
+        varying vec3 vDioramaWorldPos;
         uniform vec3 uPaperColor;
         uniform vec3 uGrassShade, uGrassLight, uSand, uWheat, uHedge, uBed, uBedDeep;
         uniform vec4 uCloudShadows[${MAX_CLOUD_SHADOWS}];
         uniform vec3 uCloudShadowTint;
         uniform float uExpansionProgress;
+        uniform float uTime;
       `)
       .replace('#include <color_fragment>', `
         #include <color_fragment>
         vec2 p = vDioramaXZ;
-        float stagedEdge = min(vDioramaShape.x, dioramaStageEnvelope(p, uExpansionProgress) + 1.05);
-        float edgeAlpha = dioramaBrushMask(p, stagedEdge);
+        float edgeAlpha = dioramaBrushMask(p, vDioramaShape.x);
         float washes = 0.55 * dioramaNoise(p * 0.55) + 0.29 * dioramaNoise(p * 1.42 + 12.0)
           + 0.16 * dioramaNoise(p * vec2(3.8, 5.6));
         float fibers = dioramaDetail(p * vec2(13.0, 21.0) + vec2(p.y * 4.0, 0.0));
@@ -552,6 +595,8 @@ function createTerrainMaterial(
         vec3 paper = linearToOutputTexel(vec4(uPaperColor, 1.0)).rgb;
         float paperBlend = smoothstep(0.08, 0.92, edgeAlpha);
         gl_FragColor.rgb = mix(paper, gl_FragColor.rgb, paperBlend);
+        float stageFog = dioramaStageFogFactor(vDioramaWorldPos, uExpansionProgress, uTime);
+        gl_FragColor.rgb = mix(gl_FragColor.rgb, paper, stageFog);
       `);
   };
   return material;
@@ -637,8 +682,7 @@ function createWaterMaterial(
         vec2 p = vDioramaXZ;
         float side = vDioramaShape.y / vDioramaShape.z;
         float channel = abs(side);
-        float stagedEdge = min(vDioramaShape.x, dioramaStageEnvelope(p, uExpansionProgress) + 1.05);
-        float island = dioramaBrushMask(p, stagedEdge);
+        float island = dioramaBrushMask(p, vDioramaShape.x);
         float flow = p.y - uTime * 0.43;
         vec2 along = vec2(side, flow);
         float curls = dioramaNoise(along * vec2(2.5, 1.7));
@@ -685,7 +729,8 @@ function createWaterMaterial(
         float edgeMask = (1.0 - smoothstep(0.76, 1.0, channel)) * smoothstep(0.38, 0.95, island);
         float baseAlpha = 0.06 + 0.40 * depthOptical * (1.0 - 0.25 * ford);
         float highlightAlpha = clamp(rippleRim * 0.45 + length(specGlow) * 0.25, 0.0, 0.65);
-        float opacity = clamp(baseAlpha + highlightAlpha + fresnel * 0.46, 0.0, 0.88) * edgeMask;
+        float stageFog = dioramaStageFogFactor(vWaterWorldPos, uExpansionProgress, uTime);
+        float opacity = clamp(baseAlpha + highlightAlpha + fresnel * 0.46, 0.0, 0.88) * edgeMask * (1.0 - stageFog);
         if (opacity < 0.005) discard;
         // Stay in linear HDR space: OutputPass handles final ACES tone mapping & sRGB encoding.
         gl_FragColor = vec4(water, opacity);
@@ -738,6 +783,7 @@ export class PastureDiorama {
         this.cloudShadows,
         this.cloudShadowTint,
         this.expansionProgressUniform,
+        this.time,
       ),
     );
     this.terrainMesh.receiveShadow = true;

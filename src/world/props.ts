@@ -637,27 +637,49 @@ export class PastureProps {
     return geometry;
   }
 
-  private applyStageClip(shader: THREE.WebGLProgramParametersWithUniforms): void {
+  private applyStageClip(shader: THREE.WebGLProgramParametersWithUniforms, clipOnly = false): void {
     shader.uniforms.uExpansionProgress = this.expansionProgress;
-    shader.vertexShader = 'varying vec2 vStageXZ;\n' + shader.vertexShader;
+    shader.uniforms.uStagePaperColor = this.stagePaperColor;
+    shader.uniforms.uStageFogTime = this.time;
+    shader.vertexShader = 'varying vec3 vStageWorldPos;\n' + shader.vertexShader;
     shader.vertexShader = shader.vertexShader.replace('#include <project_vertex>', `
       vec4 stageWorldPos = vec4(transformed, 1.0);
       #ifdef USE_INSTANCING
         stageWorldPos = instanceMatrix * stageWorldPos;
       #endif
       stageWorldPos = modelMatrix * stageWorldPos;
-      vStageXZ = stageWorldPos.xz;
+      vStageWorldPos = stageWorldPos.xyz;
       #include <project_vertex>
     `);
     shader.fragmentShader = `
       uniform float uExpansionProgress;
-      varying vec2 vStageXZ;
+      uniform float uStageFogTime;
+      uniform vec3 uStagePaperColor;
+      varying vec3 vStageWorldPos;
       ${STAGE_ENVELOPE_GLSL}
     ` + shader.fragmentShader;
     shader.fragmentShader = shader.fragmentShader.replace('#include <clipping_planes_fragment>', `
       #include <clipping_planes_fragment>
-      if (uExpansionProgress < 2.999 && dioramaStageEnvelope(vStageXZ, uExpansionProgress) < -1.15) discard;
+      if (uExpansionProgress < 2.995) {
+        float stageFogPre = dioramaStageFogFactor(vStageWorldPos, uExpansionProgress, uStageFogTime);
+        if (stageFogPre > ${'0.992'}) discard;
+      }
     `);
+    if (clipOnly) {
+      shader.fragmentShader = shader.fragmentShader.replace('#include <clipping_planes_fragment>', `
+        #include <clipping_planes_fragment>
+        if (uExpansionProgress < 2.995 && dioramaStageFogFactor(vStageWorldPos, uExpansionProgress, uStageFogTime) > 0.35) discard;
+      `);
+    } else {
+      shader.fragmentShader = shader.fragmentShader.replace('#include <dithering_fragment>', `
+        #include <dithering_fragment>
+        if (uExpansionProgress < 2.995) {
+          float stageFog = dioramaStageFogFactor(vStageWorldPos, uExpansionProgress, uStageFogTime);
+          vec3 stagePaper = linearToOutputTexel(vec4(uStagePaperColor, 1.0)).rgb;
+          gl_FragColor.rgb = mix(gl_FragColor.rgb, stagePaper, stageFog);
+        }
+      `);
+    }
   }
 
   private clay(color: THREE.ColorRepresentation, roughness = 0.92, envMapIntensity?: number): THREE.MeshStandardMaterial {
@@ -1006,7 +1028,7 @@ export class PastureProps {
     const normalMaterial = new THREE.MeshNormalMaterial({ side: THREE.DoubleSide });
     normalMaterial.onBeforeCompile = shader => {
       this.applyGrassDeformation(shader);
-      this.applyStageClip(shader);
+      this.applyStageClip(shader, true);
     };
     this.materials.add(normalMaterial);
     let normalPassCount = 0;
