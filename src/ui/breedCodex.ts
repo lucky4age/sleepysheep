@@ -91,6 +91,9 @@ const STYLE = `
   transform: translateY(10px) scale(0.985);
   transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1), background-color 300ms ease, border-color 300ms ease;
 }
+#${ROOT_ID} .bc-card:focus {
+  outline: none;
+}
 #${ROOT_ID}.bc-open .bc-card {
   transform: translateY(0) scale(1);
 }
@@ -201,14 +204,28 @@ const STYLE = `
   opacity: 0.82;
 }
 #${ROOT_ID} .bc-badge {
-  width: 42px;
-  height: 42px;
+  width: 52px;
+  height: 52px;
   border-radius: 50%;
   border: 1px solid var(--bc-line);
-  box-shadow: inset 0 2px 6px rgba(255, 255, 255, 0.42);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: radial-gradient(circle at 35% 28%, rgba(255, 255, 255, 0.72), rgba(229, 214, 188, 0.56));
+  box-shadow: inset 0 2px 6px rgba(255, 255, 255, 0.48);
+}
+#${ROOT_ID}.bc-night .bc-badge {
+  background: radial-gradient(circle at 35% 28%, rgba(74, 92, 126, 0.55), rgba(36, 48, 72, 0.75));
+}
+#${ROOT_ID} .bc-badge svg,
+#${ROOT_ID} .bc-dot svg {
+  width: 100%;
+  height: 100%;
+  display: block;
 }
 #${ROOT_ID} .bc-badge--locked {
-  background: linear-gradient(145deg, rgba(198, 191, 178, 0.5), rgba(162, 155, 142, 0.42));
+  background: linear-gradient(145deg, rgba(198, 191, 178, 0.42), rgba(162, 155, 142, 0.34));
   box-shadow: none;
 }
 #${ROOT_ID} .bc-name {
@@ -263,10 +280,15 @@ const STYLE = `
 }
 #${ROOT_ID} .bc-dot {
   flex: 0 0 auto;
-  width: 17px;
-  height: 17px;
+  width: 34px;
+  height: 34px;
   border-radius: 50%;
   border: 1px solid var(--bc-line);
+  overflow: hidden;
+  background: radial-gradient(circle at 35% 28%, rgba(255, 255, 255, 0.65), rgba(229, 214, 188, 0.48));
+}
+#${ROOT_ID}.bc-night .bc-dot {
+  background: radial-gradient(circle at 35% 28%, rgba(74, 92, 126, 0.52), rgba(36, 48, 72, 0.72));
 }
 #${ROOT_ID} .bc-row-main {
   flex: 1 1 auto;
@@ -352,6 +374,143 @@ function releaseStyle(): void {
 
 function hexToCss(value: number): string {
   return `#${(value >>> 0).toString(16).padStart(6, '0').slice(-6)}`;
+}
+
+let avatarGradSeq = 0;
+
+/** 绘本风小绵羊 SVG 头像：已发现呈现品种毛色、黑脸垂耳与专属微饰，未发现呈现柔和剪影。 */
+function renderSheepAvatarSvg(options: {
+  found: boolean;
+  woolColor: number;
+  tipColor: number;
+  sheenTint?: number;
+  ornament?: 'none' | 'daisy' | 'sakura' | 'droplet';
+  emissiveGlow?: number;
+  isLamb?: boolean;
+}): string {
+  if (!options.found) {
+    return `
+<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+  <g fill="rgba(128,116,102,0.34)">
+    <ellipse cx="14.5" cy="36" rx="5.5" ry="9" transform="rotate(24 14.5 36)" />
+    <ellipse cx="49.5" cy="36" rx="5.5" ry="9" transform="rotate(-24 49.5 36)" />
+    <circle cx="32" cy="21" r="10.5" />
+    <circle cx="21.5" cy="26" r="8.5" />
+    <circle cx="42.5" cy="26" r="8.5" />
+    <circle cx="19" cy="36" r="8" />
+    <circle cx="45" cy="36" r="8" />
+    <circle cx="25" cy="45" r="8" />
+    <circle cx="39" cy="45" r="8" />
+    <ellipse cx="32" cy="36" rx="13.5" ry="12.5" />
+  </g>
+</svg>`;
+  }
+
+  avatarGradSeq += 1;
+  const gid = `bc-wool-${avatarGradSeq}`;
+  const wool = hexToCss(options.woolColor);
+  const tip = hexToCss(options.tipColor);
+  const sheen = hexToCss(options.sheenTint ?? 0xfff1d6);
+  const scaleTransform = options.isLamb ? 'transform="translate(32 34) scale(0.88) translate(-32 -34)"' : '';
+
+  const glowRing = (options.emissiveGlow ?? 0) > 0.01
+    ? `<circle cx="32" cy="33" r="24" fill="${sheen}" opacity="0.34" />
+       <path d="M51 14l1.2 3 3 1.2-3 1.2-1.2 3-1.2-3-3-1.2 3-1.2z" fill="#f7c85c" />`
+    : '';
+
+  let ornamentSvg = '';
+  if (options.ornament === 'daisy') {
+    ornamentSvg = `
+      <g transform="translate(42 18) rotate(12)">
+        <ellipse cx="0" cy="-4.5" rx="2.1" ry="3.6" fill="#fffdf6" stroke="#c8b89a" stroke-width="0.6" />
+        <ellipse cx="4.2" cy="-1.5" rx="2.1" ry="3.6" transform="rotate(72 4.2 -1.5)" fill="#fffdf6" stroke="#c8b89a" stroke-width="0.6" />
+        <ellipse cx="2.6" cy="3.6" rx="2.1" ry="3.6" transform="rotate(144 2.6 3.6)" fill="#fffdf6" stroke="#c8b89a" stroke-width="0.6" />
+        <ellipse cx="-2.6" cy="3.6" rx="2.1" ry="3.6" transform="rotate(216 -2.6 3.6)" fill="#fffdf6" stroke="#c8b89a" stroke-width="0.6" />
+        <ellipse cx="-4.2" cy="-1.5" rx="2.1" ry="3.6" transform="rotate(288 -4.2 -1.5)" fill="#fffdf6" stroke="#c8b89a" stroke-width="0.6" />
+        <circle cx="0" cy="0" r="2.7" fill="#f4c542" />
+      </g>`;
+  } else if (options.ornament === 'sakura') {
+    ornamentSvg = `
+      <g>
+        <path d="M40 16c2.6-3.2 6.8-2.2 6.6 1.4-.2 2.9-3.6 4.4-6.4 3.4-.9-1.5-1.1-3.6-.2-4.8z" fill="#f6adc3" stroke="#d8869e" stroke-width="0.6" />
+        <path d="M20 20c-2.2-2.4-5.4-1.2-5 1.8.3 2.2 3 3.2 5.1 2.2.7-1.2.6-3-.1-4z" fill="#ffd2e0" stroke="#dfa0b3" stroke-width="0.55" />
+      </g>`;
+  } else if (options.ornament === 'droplet') {
+    ornamentSvg = `
+      <g>
+        <path d="M44 14c1.8 2.6 2.8 4.4 2.8 5.8a2.8 2.8 0 0 1-5.6 0c0-1.4 1-3.2 2.8-5.8z" fill="${sheen}" stroke="#8ebcd4" stroke-width="0.65" />
+        <circle cx="43.2" cy="19.3" r="0.9" fill="#ffffff" opacity="0.9" />
+      </g>`;
+  }
+
+  return `
+<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+  <defs>
+    <radialGradient id="${gid}" cx="36%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="${tip}" />
+      <stop offset="72%" stop-color="${wool}" />
+    </radialGradient>
+  </defs>
+  ${glowRing}
+  <g ${scaleTransform}>
+    <!-- 蓬松羊毛外轮廓 -->
+    <g fill="url(#${gid})" stroke="#9e8b76" stroke-width="1.35" stroke-linejoin="round">
+      <circle cx="21" cy="24" r="9.5" />
+      <circle cx="43" cy="24" r="9.5" />
+      <circle cx="17.5" cy="36" r="8.8" />
+      <circle cx="46.5" cy="36" r="8.8" />
+      <circle cx="24" cy="46.5" r="8.5" />
+      <circle cx="40" cy="46.5" r="8.5" />
+      <circle cx="32" cy="19.5" r="10.8" />
+      <circle cx="32" cy="47.5" r="8.2" />
+    </g>
+    <!-- 无描边内填圆，让蓬松毛团自然融合 -->
+    <g fill="url(#${gid})">
+      <circle cx="21" cy="24" r="9" />
+      <circle cx="43" cy="24" r="9" />
+      <circle cx="17.5" cy="36" r="8.2" />
+      <circle cx="46.5" cy="36" r="8.2" />
+      <circle cx="24" cy="46.5" r="8" />
+      <circle cx="40" cy="46.5" r="8" />
+      <circle cx="32" cy="20" r="10.2" />
+      <circle cx="32" cy="35" r="14" />
+    </g>
+    <!-- 软萌垂耳朵 -->
+    <g>
+      <ellipse cx="14.2" cy="35.8" rx="4.7" ry="8.4" transform="rotate(26 14.2 35.8)" fill="#5a4f49" stroke="#453b36" stroke-width="0.9" />
+      <ellipse cx="14.7" cy="36.5" rx="2.2" ry="5.1" transform="rotate(26 14.7 36.5)" fill="#e8adb3" opacity="0.85" />
+      <ellipse cx="49.8" cy="35.8" rx="4.7" ry="8.4" transform="rotate(-26 49.8 35.8)" fill="#5a4f49" stroke="#453b36" stroke-width="0.9" />
+      <ellipse cx="49.3" cy="36.5" rx="2.2" ry="5.1" transform="rotate(-26 49.3 36.5)" fill="#e8adb3" opacity="0.85" />
+    </g>
+    <!-- 暖灰绒面小脸蛋 -->
+    <ellipse cx="32" cy="37.5" rx="13.2" ry="11.6" fill="#5a4f49" />
+    <!-- 额前小刘海毛团 -->
+    <g fill="url(#${gid})" stroke="#9e8b76" stroke-width="0.9">
+      <circle cx="25.8" cy="27.2" r="4.8" />
+      <circle cx="32" cy="25.6" r="5.5" />
+      <circle cx="38.2" cy="27.2" r="4.8" />
+    </g>
+    <g fill="url(#${gid})">
+      <circle cx="26.2" cy="27.2" r="4.3" />
+      <circle cx="32" cy="25.8" r="5" />
+      <circle cx="37.8" cy="27.2" r="4.3" />
+    </g>
+    <!-- 暖粉腮红 -->
+    <ellipse cx="22.8" cy="40.6" rx="2.7" ry="1.5" fill="#ea9ca2" opacity="0.62" />
+    <ellipse cx="41.2" cy="40.6" rx="2.7" ry="1.5" fill="#ea9ca2" opacity="0.62" />
+    <!-- 亮晶晶双高光豆豆眼 -->
+    <circle cx="26.2" cy="36.6" r="2.6" fill="#1e1717" />
+    <circle cx="25.4" cy="35.7" r="0.95" fill="#fffaf1" />
+    <circle cx="27.0" cy="37.4" r="0.48" fill="#dbeeff" opacity="0.85" />
+    <circle cx="37.8" cy="36.6" r="2.6" fill="#1e1717" />
+    <circle cx="37.0" cy="35.7" r="0.95" fill="#fffaf1" />
+    <circle cx="38.6" cy="37.4" r="0.48" fill="#dbeeff" opacity="0.85" />
+    <!-- 粉色小鼻尖与微笑小嘴 -->
+    <ellipse cx="32" cy="40.3" rx="2.3" ry="1.55" fill="#efadb3" />
+    <path d="M29.4 42.6c1 1.1 2 1.2 2.6.4.6.8 1.6.7 2.6-.4" fill="none" stroke="#d8c8be" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" />
+    ${ornamentSvg}
+  </g>
+</svg>`;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -498,10 +657,14 @@ export class BreedCodexPanel {
       const found = discovered.has(breed.id);
       const card = el('div', `bc-breed ${found ? 'bc-breed--found' : 'bc-breed--locked'}`);
       const badge = el('div', `bc-badge${found ? '' : ' bc-badge--locked'}`);
-      if (found) {
-        badge.style.background =
-          `radial-gradient(circle at 34% 28%, ${hexToCss(breed.visual.tipColor)}, ${hexToCss(breed.visual.woolColor)} 72%)`;
-      }
+      badge.innerHTML = renderSheepAvatarSvg({
+        found,
+        woolColor: breed.visual.woolColor,
+        tipColor: breed.visual.tipColor,
+        sheenTint: breed.visual.sheenTint,
+        ornament: breed.visual.ornament,
+        emissiveGlow: breed.visual.emissiveGlow,
+      });
       card.append(badge);
 
       if (found) {
@@ -537,7 +700,16 @@ export class BreedCodexPanel {
       for (const agent of agents) {
         const row = el('div', 'bc-row');
         const dot = el('div', 'bc-dot');
-        dot.style.background = hexToCss(hexOf(agent.woolColor));
+        const breedDef = getBreedById(agent.breedId);
+        dot.innerHTML = renderSheepAvatarSvg({
+          found: true,
+          woolColor: hexOf(agent.woolColor),
+          tipColor: agent.lifeStage === 'lamb' ? hexOf(agent.woolColor) : breedDef.visual.tipColor,
+          sheenTint: breedDef.visual.sheenTint,
+          ornament: agent.lifeStage === 'lamb' ? 'none' : breedDef.visual.ornament,
+          emissiveGlow: agent.lifeStage === 'lamb' ? 0 : breedDef.visual.emissiveGlow,
+          isLamb: agent.lifeStage === 'lamb',
+        });
         const main = el('div', 'bc-row-main');
         const name = agent.lifeStage === 'lamb'
           ? `小羊羔 · 成长 ${Math.round(agent.growthProgress * 100)}%`
@@ -568,7 +740,16 @@ export class BreedCodexPanel {
       cloud.forEach((saved, index) => {
         const row = el('div', 'bc-row');
         const dot = el('div', 'bc-dot');
-        dot.style.background = hexToCss(saved.woolColor);
+        const breedDef = getBreedById(saved.breedId);
+        dot.innerHTML = renderSheepAvatarSvg({
+          found: true,
+          woolColor: saved.woolColor,
+          tipColor: saved.lifeStage === 'lamb' ? saved.woolColor : breedDef.visual.tipColor,
+          sheenTint: breedDef.visual.sheenTint,
+          ornament: saved.lifeStage === 'lamb' ? 'none' : breedDef.visual.ornament,
+          emissiveGlow: saved.lifeStage === 'lamb' ? 0 : breedDef.visual.emissiveGlow,
+          isLamb: saved.lifeStage === 'lamb',
+        });
         const main = el('div', 'bc-row-main');
         const name = saved.lifeStage === 'lamb'
           ? `小羊羔 · 成长 ${Math.round((saved.growthProgress ?? 0) * 100)}%`
