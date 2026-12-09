@@ -528,12 +528,13 @@ function createWaterMaterial(
         return sum;
       }
 
-      // Small travelling ripples in world XZ; their slope drives both the normal and the glints.
+      // Organic multi-directional ripples in world XZ; avoids parallel zebra bands under specular grazing.
       float waterWave(vec2 xz, out float rippleCrest) {
         float flow = xz.y - uTime * 0.43;
-        float w = sin(9.6 * flow + 2.7 * sin(xz.x * 1.7 + uTime * 0.31));
-        w += 0.5 * sin(15.2 * flow - 3.1 * xz.x + uTime * 0.62);
-        return w * 0.5 + rippleField(xz, rippleCrest);
+        float n1 = dioramaNoise(vec2(xz.x * 2.8 + uTime * 0.16, flow * 2.4)) * 2.0 - 1.0;
+        float n2 = dioramaNoise(vec2(xz.x * 5.6 - uTime * 0.22, flow * 4.7 + 3.1)) * 2.0 - 1.0;
+        float w = 0.55 * n1 + 0.35 * n2 + 0.22 * sin(8.2 * flow + 3.4 * xz.x + 2.2 * n1);
+        return w * 0.65 + rippleField(xz, rippleCrest);
       }
 
       void main() {
@@ -570,11 +571,12 @@ function createWaterMaterial(
         float skyBand = 0.78 + 0.22 * smoothstep(-0.1, 0.85, reflect(-V, N).y);
         water = mix(water, uSkyColor * skyBand, fresnel * 0.82);
 
-        // Crisp physical liquid specular highlights (no blocky low-freq white noise patches).
+        // Crisp, restrained liquid specular glints (broken up by curls so night/dusk never form white bands).
         vec3 H = normalize(uSunDir + V);
-        float sunSpec = pow(max(dot(N, H), 0.0), 180.0);
-        float sunReflection = pow(max(dot(reflect(-V, N), uSunDir), 0.0), 64.0);
-        vec3 specGlow = uSunGlint * (sunSpec * 0.72 + sunReflection * 0.28);
+        float sunSpec = pow(max(dot(N, H), 0.0), 260.0);
+        float sunReflection = pow(max(dot(reflect(-V, N), uSunDir), 0.0), 160.0);
+        float shimmer = smoothstep(0.18, 0.92, curls);
+        vec3 specGlow = uSunGlint * (sunSpec * 0.68 + sunReflection * 0.14) * (0.35 + 0.65 * shimmer);
         water += specGlow;
 
         // Subtle bright rim only on active interactive ripple rings (wading/taps).
