@@ -81,6 +81,7 @@ const ISLAND_LEAVES = [
   [-11.2, -3.2, 7.2, 6.2, -0.14],   // 3 阶：西北樱花主丘陵（溪西北半）
   [-10.6, 3.8, 7.0, 5.8, 0.14],     // 3 阶：西南樱花花谷（溪西南半，与西北合为 2 份）
   [-6.4, 0.4, 4.2, 5.6, 0.02],      // 3 阶：西岸桥头过渡草坡（饱满粘合南北）
+  [-3.2, 0.4, 4.6, 5.4, 0.0],       // 中央桥头内部粘合瓣（垫厚溪畔两岸交汇鞍部，消除内部空气墙）
 ].map(([x, z, rx, rz, angle]) => ({ x, z, rx, rz, cos: Math.cos(angle), sin: Math.sin(angle) }));
 
 function islandDistance(x: number, z: number): number {
