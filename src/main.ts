@@ -473,6 +473,7 @@ const flock = new SheepFlock(
     : undefined,
 );
 engine.scene.add(flock.group);
+flock.setBridgeHeightSampler((x, z) => props.getBridgeSurfaceHeight(x, z));
 const syncEnvironmentSpots = () => {
   flock.setEnvironmentSpots({
     sakura: getAllSakuraSpots(),
@@ -661,6 +662,7 @@ pointerController = new PasturePointerController({
 });
 
 const applyExpansionStage = (nextStage: ExpansionStage, instant = false): void => {
+  const prevStage = expansionStage;
   expansionStage = nextStage;
   const cfg = getStageConfig(nextStage);
   diorama.setExpansionStage(nextStage, instant);
@@ -671,6 +673,17 @@ const applyExpansionStage = (nextStage: ExpansionStage, instant = false): void =
   syncWishNotes();
   syncEnvironmentSpots();
   worldPanels?.refresh();
+
+  if (!instant && nextStage > prevStage) {
+    if (nextStage === 2) {
+      pastureCamera.focusOn(8.6, 4.4, 13.8);
+      woolHud.showNotice('东南麦田谷地已苏醒 · 牧场上限提升至 8 只小羊');
+    } else if (nextStage === 3) {
+      const bc = props.getBridgeCenter();
+      pastureCamera.focusOn(bc.x - 1.6, bc.z - 0.6, 13.6);
+      woolHud.showNotice('小木桥已落成 · 西北樱花丘陵开放 · 上限 12 只小羊');
+    }
+  }
 };
 
 const applyPowerSave = (enabled: boolean) => {

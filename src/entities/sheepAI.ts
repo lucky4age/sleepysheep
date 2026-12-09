@@ -139,6 +139,8 @@ export class SheepFlock {
     cloudShadows: [],
   };
   private breedMatureHandler: ((agent: SheepAgent, breedId: SheepBreedId) => void) | null = null;
+  /** 桥面高度采样器；返回非空表示该点位于桥上，走桥不涉水。 */
+  private bridgeHeightSampler: ((x: number, z: number) => number | null) | null = null;
 
   constructor(field: DioramaField, count = 7, initialSheep?: readonly SavedSheep[]) {
     this.field = field;
@@ -359,6 +361,13 @@ export class SheepFlock {
       daisy: spots.daisy ?? [],
       cloudShadows: spots.cloudShadows ?? [],
     };
+  }
+
+  /** 绑定桥面高度采样器：命中桥面时脚底贴桥、不涉水、不触发水花。 */
+  setBridgeHeightSampler(
+    sampler: ((x: number, z: number) => number | null) | null,
+  ): void {
+    this.bridgeHeightSampler = sampler;
   }
 
   /** 幼年小羊羔长大定型时触发，供图鉴记录已发现品种。 */
@@ -1034,7 +1043,8 @@ export class SheepFlock {
       }
       case 'walk':
       case 'wade': {
-        const inStream = this.field.getBiomeAt(a.x, a.z) === 'stream';
+        const bridgeY = this.bridgeHeightSampler ? this.bridgeHeightSampler(a.x, a.z) : null;
+        const inStream = bridgeY === null && this.field.getBiomeAt(a.x, a.z) === 'stream';
         if (a.state === 'walk' && inStream) this.enterWade(rt);
         else if (a.state === 'wade' && !inStream) a.state = 'walk';
 
@@ -1152,7 +1162,10 @@ export class SheepFlock {
     rt.squashY.setTarget(squashTarget);
     this.stepSprings(rt, dt);
 
-    const groundY = Math.max(this.field.getGroundHeight(a.x, a.z), this.field.waterLevel - 0.14);
+    const bridgeY = this.bridgeHeightSampler ? this.bridgeHeightSampler(a.x, a.z) : null;
+    const groundY = bridgeY !== null
+      ? bridgeY
+      : Math.max(this.field.getGroundHeight(a.x, a.z), this.field.waterLevel - 0.14);
     a.mesh.root.position.set(a.x, groundY, a.z);
     a.mesh.root.rotation.y = a.yaw;
     this.applyPose(rt, dt, elapsed);

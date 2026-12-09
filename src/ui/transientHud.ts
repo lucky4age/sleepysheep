@@ -7,6 +7,7 @@ export interface ViewportPoint {
 
 const HUD_ID = 'transient-wool-hud';
 const STYLE_ID = 'transient-wool-hud-style';
+const NOTICE_ID = 'transient-wool-notice';
 /** 无新毛球抵达后，胶囊停留多久开始退场。 */
 const HOLD_SECONDS = 2.4;
 /** 退场时额外上浮的像素量，制造「轻轻飘走」的感觉。 */
@@ -56,6 +57,35 @@ const HUD_STYLE = `
   font-variant-numeric: tabular-nums;
   font-feature-settings: 'tnum' 1;
 }
+#${NOTICE_ID} {
+  position: fixed;
+  top: 22px;
+  left: 50%;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  padding: 9px 18px;
+  border-radius: 999px;
+  background: rgba(255, 251, 243, 0.9);
+  border: 1px solid rgba(164, 144, 118, 0.24);
+  box-shadow: 0 6px 20px rgba(92, 74, 58, 0.12);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  color: #5c4a3a;
+  font-family: ui-rounded, 'Nunito', 'Quicksand', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.1;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transform: translate3d(-50%, -8px, 0);
+  transform-origin: 50% 0%;
+  will-change: transform, opacity;
+  user-select: none;
+  -webkit-user-select: none;
+}
 `;
 
 let styleUsers = 0;
@@ -99,6 +129,8 @@ const WOOL_ICON = `
 export class TransientWoolHud {
   private readonly root: HTMLDivElement;
   private readonly countLabel: HTMLSpanElement;
+  private readonly noticeRoot: HTMLDivElement;
+  private readonly noticeLabel: HTMLSpanElement;
   private readonly countSpring = new Spring1D(0, TACTILE_SNAP_PRESETS.smooth);
   private readonly popSpring = new Spring1D(1, TACTILE_SNAP_PRESETS.snappy);
   private readonly riseSpring = new Spring1D(0, TACTILE_SNAP_PRESETS.snappy);
@@ -109,6 +141,12 @@ export class TransientWoolHud {
   private hold = 0;
   private shown = false;
   private leaving = false;
+
+  private noticePresence = 0;
+  private noticeHold = 0;
+  private noticeHoldSeconds = 3.2;
+  private noticeShown = false;
+  private noticeLeaving = false;
 
   constructor(container?: HTMLElement) {
     acquireStyle();
@@ -128,6 +166,17 @@ export class TransientWoolHud {
 
     this.root.append(icon, this.countLabel);
     (container ?? document.body).appendChild(this.root);
+
+    this.noticeRoot = document.createElement('div');
+    this.noticeRoot.id = NOTICE_ID;
+    this.noticeRoot.setAttribute('aria-hidden', 'true');
+    this.noticeRoot.style.opacity = '0';
+
+    this.noticeLabel = document.createElement('span');
+    this.noticeLabel.className = 'wool-notice-label';
+
+    this.noticeRoot.append(this.noticeLabel);
+    (container ?? document.body).appendChild(this.noticeRoot);
   }
 
   /** 胶囊中心的视口像素坐标，供 3D 毛球飞顶瞄准。 */
@@ -166,10 +215,25 @@ export class TransientWoolHud {
     this.popSpring.impulse(POP_IMPULSE);
   }
 
+  /** 顶部暖米白毛玻璃提示条：默认完全隐身，调用时轻盈浮现，停留后自动淡出。 */
+  showNotice(text: string, holdSeconds = 3.2): void {
+    const label = typeof text === 'string' ? text : String(text ?? '');
+    if (!label) return;
+    this.noticeLabel.textContent = label;
+    this.noticeShown = true;
+    this.noticeLeaving = false;
+    this.noticeHold = 0;
+    this.noticeHoldSeconds = Number.isFinite(holdSeconds) ? Math.max(0.4, holdSeconds) : 3.2;
+    // 羊毛胶囊同时显示时柔和错开，避免两条胶囊叠在一起。
+    const offset = this.shown && this.presence > 0.02 ? 42 : 0;
+    this.noticeRoot.style.top = `${22 + offset}px`;
+  }
+
   /** 每帧驱动数字滚动、微弹与自动淡出。 */
   update(dt: number): void {
     if (!(dt > 0)) return;
     const step = Math.min(dt, 0.1);
+    this.updateNotice(step);
 
     if (this.shown) {
       if (this.leaving) {
@@ -207,6 +271,33 @@ export class TransientWoolHud {
       `translate3d(-50%, ${(rise + drift).toFixed(2)}px, 0) scale(${pop.toFixed(4)})`;
   }
 
+  /** 驱动提示条的浮现、停留与平滑淡出（完全由 update(dt) 推进）。 */
+  private updateNotice(step: number): void {
+    if (!this.noticeShown) return;
+
+    if (this.noticeLeaving) {
+      this.noticePresence += (0 - this.noticePresence) * (1 - Math.exp(-9 * step));
+      if (this.noticePresence < 0.012) {
+        this.noticePresence = 0;
+        this.noticeShown = false;
+        this.noticeLeaving = false;
+        this.noticeRoot.style.opacity = '0';
+        this.noticeRoot.style.transform = 'translate3d(-50%, -8px, 0)';
+        return;
+      }
+    } else {
+      this.noticeHold += step;
+      if (this.noticeHold >= this.noticeHoldSeconds) this.noticeLeaving = true;
+      this.noticePresence += (1 - this.noticePresence) * (1 - Math.exp(-18 * step));
+    }
+
+    const offset = this.shown && this.presence > 0.02 ? 42 : 0;
+    this.noticeRoot.style.top = `${22 + offset}px`;
+    const rise = (1 - this.noticePresence) * -8;
+    this.noticeRoot.style.opacity = this.noticePresence.toFixed(3);
+    this.noticeRoot.style.transform = `translate3d(-50%, ${rise.toFixed(2)}px, 0)`;
+  }
+
   /** 启动读档时静默恢复计数；不改变显示状态，保证 0 HUD 完全隐身。 */
   setInitialCount(count: number): void {
     const n = Number.isFinite(count) ? Math.max(0, Math.round(count)) : 0;
@@ -234,6 +325,7 @@ export class TransientWoolHud {
 
   dispose(): void {
     this.root.remove();
+    this.noticeRoot.remove();
     releaseStyle();
   }
 }

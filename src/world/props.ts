@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
 import { STAGE_ENVELOPE_GLSL, type DioramaField } from './diorama';
+import { Spring1D, TACTILE_SNAP_PRESETS } from '../core/spring';
 
 const TAU = Math.PI * 2;
 const V = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
@@ -297,6 +298,30 @@ interface CloudState {
   phase: number;
 }
 
+/** 逐节搭建的小木桥组件：每段独立弹簧驱动，按 triggerProgress 依次落位。 */
+interface BridgePart {
+  mesh: THREE.Mesh;
+  basePos: THREE.Vector3;
+  triggerProgress: number;
+  spring: Spring1D;
+  triggered: boolean;
+  splashed: boolean;
+  splashPos: THREE.Vector3 | null;
+  isBankFoot: boolean;
+}
+
+/** 桥面几何元数据：供镜头取景与桥面高度查询复用。 */
+interface BridgeMeta {
+  start: number;
+  end: number;
+  y0: number;
+  y1: number;
+  roll0: number;
+  roll1: number;
+  centerX: number;
+  crossingZ: number;
+}
+
 // Paint several small sprigs into each stamp so the silhouette has gaps even at close range.
 function paintCluster(cherry: boolean): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
@@ -482,7 +507,9 @@ export class PastureProps {
 
   private readonly expansionProgress: THREE.IUniform<number>;
   private readonly stagePaperColor = { value: new THREE.Color(0xf7f4ec) };
-  private bridgeMesh: THREE.Mesh | null = null;
+  private readonly bridgeGroup = new THREE.Group();
+  private bridgeParts: BridgePart[] = [];
+  private bridgeMeta: BridgeMeta | null = null;
 
   constructor(
     field: DioramaField,
@@ -501,23 +528,19 @@ export class PastureProps {
     this.buildWheat();
     this.buildPetals();
     this.buildClouds();
-    const bridgeCarving = new Carving();
-    const footings = this.buildBridge(bridgeCarving);
+    // 木纹材质自带的种子 RNG 独立，提前创建不影响桥/篱笆的布点序列。
+    const woodMat = this.woodMaterial();
+    const footings = this.buildBridge(woodMat);
     this.buildFences(wood);
     this.buildVillageSignpost(wood);
-    const woodMat = this.woodMaterial();
     const timber = new THREE.Mesh(this.keep(wood.geometry()), woodMat);
     timber.name = 'Pasture timber';
     timber.castShadow = timber.receiveShadow = true;
     this.group.add(timber);
 
-    // 独立桥体网格：1 阶与 2 阶隐藏无桥，进入 3 阶（修桥渡溪解锁西北樱花丘陵）时平滑显现。
-    const bridgeMesh = new THREE.Mesh(this.keep(bridgeCarving.geometry()), woodMat);
-    bridgeMesh.name = 'Pasture creek bridge';
-    bridgeMesh.castShadow = bridgeMesh.receiveShadow = true;
-    bridgeMesh.visible = this.expansionProgress.value > 2.06;
-    this.bridgeMesh = bridgeMesh;
-    this.group.add(bridgeMesh);
+    // 逐节搭建的桥体：1 阶与 2 阶隐藏无桥，进入 3 阶（修桥渡溪解锁西北樱花丘陵）时按序落位。
+    this.bridgeGroup.name = 'Pasture creek bridge';
+    this.group.add(this.bridgeGroup);
     this.buildBanks(footings);
     this.buildGrass();
   }
@@ -525,14 +548,7 @@ export class PastureProps {
   update(dt: number, elapsed: number): void {
     this.time.value = elapsed;
 
-    if (this.bridgeMesh) {
-      const p = this.expansionProgress.value;
-      const reveal = THREE.MathUtils.smoothstep(p, 2.06, 2.65);
-      this.bridgeMesh.visible = reveal > 0.01;
-      if (this.bridgeMesh.visible) {
-        this.bridgeMesh.scale.set(1, Math.max(0.05, reveal), 1);
-      }
-    }
+    this.updateBridgeBuild(dt);
 
     this.updatePetals(dt, elapsed);
 
@@ -659,7 +675,8 @@ export class PastureProps {
     this.petalMesh = null;
     this.grassMesh = null;
     this.grassFullCount = 0;
-
+    this.bridgeParts.length = 0;
+    this.bridgeGroup.clear();
   }
 
   // ---------------------------------------------------------------- helpers
@@ -789,7 +806,7 @@ export class PastureProps {
     return minimum(z => this.field.getPathDistance(x, z), -10, 8, 36);
   }
 
-  private buildBridge(wood: Carving): THREE.Vector3[] {
+  private buildBridge(woodMat: THREE.Material): THREE.Vector3[] {
     const field = this.field;
     const crossingZ = minimum(z => {
       const x = field.getStreamCenterX(z);
@@ -819,6 +836,7 @@ export class PastureProps {
         - field.getGroundHeight(x + side * slope, z - side)) / 0.76;
     };
     const roll0 = bankSlope(start), roll1 = bankSlope(end);
+    this.bridgeMeta = { start, end, y0, y1, roll0, roll1, centerX, crossingZ };
     // Follow the measured road tangent in plan and ease into each bank vertically.
     const deck = (t: number, lateral: number, lift = 0) => {
       const x = THREE.MathUtils.lerp(start, end, t);
@@ -831,21 +849,82 @@ export class PastureProps {
       return V(x - side * slope, bank + arch * 0.28 + crossfall * (1 - arch) ** 4 + lift, z + side);
     };
 
+    const built = this.expansionProgress.value >= 2.95;
+    this.bridgeParts = [];
+
+    /** 把一段 Carving 烘焙为独立网格并登记搭建动画。 */
+    const addPart = (
+      carving: Carving,
+      triggerProgress: number,
+      splashPos: THREE.Vector3 | null,
+      isBankFoot = false,
+    ) => {
+      const geo = this.keep(carving.geometry());
+      geo.computeBoundingBox();
+      const center = geo.boundingBox!.getCenter(new THREE.Vector3());
+      // 以质心为原点，便于各段独立缩放与落位。
+      geo.translate(-center.x, -center.y, -center.z);
+      const mesh = new THREE.Mesh(geo, woodMat);
+      mesh.position.copy(center);
+      mesh.castShadow = mesh.receiveShadow = true;
+      const spring = new Spring1D(0, TACTILE_SNAP_PRESETS.snappy);
+      if (built) {
+        spring.snapTo(1);
+        mesh.visible = true;
+      } else {
+        spring.snapTo(0);
+        mesh.visible = false;
+      }
+      this.bridgeGroup.add(mesh);
+      this.bridgeParts.push({
+        mesh,
+        basePos: center.clone(),
+        triggerProgress,
+        spring,
+        triggered: built,
+        splashed: built,
+        splashPos: splashPos ? splashPos.clone() : null,
+        isBankFoot,
+      });
+    };
+
     const footings: THREE.Vector3[] = [];
     for (const side of [-1, 1]) {
-      for (const [offset, lift, radius] of [[0.285, -0.083, 0.065], [0.365, 0.4, 0.034]]) {
-        const line = Array.from({ length: 15 }, (_, j) => deck(j / 14, side * offset, lift));
-        wood.stem(line, line.map(() => radius), 7, 0x996c49);
-      }
-      for (const t of [0.025, 0.34, 0.66, 0.975]) {
-        const foot = deck(t, side * 0.35, -0.105);
-        const neck = deck(t, side * 0.365, 0.424);
-        wood.stem([foot, neck, neck.clone().add(V(0, 0.021, 0))], [0.055, 0.044, 0.032], 7, 0xb9895b);
-      }
       for (const t of [0.025, 0.975]) footings.push(deck(t, side * 0.36));
     }
 
+    // 两侧下纵梃拆成东→中→西 3 段（t 从 1 → 0 为东岸→西岸推进）。
+    const addBeamSegment = (t0: number, t1: number, triggerProgress: number) => {
+      const carving = new Carving();
+      const steps = 6;
+      for (const side of [-1, 1]) {
+        const line = Array.from({ length: steps + 1 }, (_, j) =>
+          deck(THREE.MathUtils.lerp(t0, t1, j / steps), side * 0.285, -0.083));
+        carving.stem(line, line.map(() => 0.065), 7, 0x996c49);
+      }
+      addPart(carving, triggerProgress, null);
+    };
+    addBeamSegment(1.0, 0.66, 2.08);
+    addBeamSegment(0.66, 0.34, 2.34);
+    addBeamSegment(0.34, 0.0, 2.60);
+
+    // 4 对桥柱按中→西顺序落位（每对含左右两根）。
+    const pierTs = [0.975, 0.66, 0.34, 0.025];
+    const pierTriggers = [2.16, 2.38, 2.62, 2.82];
+    for (let k = 0; k < pierTs.length; k++) {
+      const t = pierTs[k];
+      const carving = new Carving();
+      for (const side of [-1, 1]) {
+        const foot = deck(t, side * 0.35, -0.105);
+        const neck = deck(t, side * 0.365, 0.424);
+        carving.stem([foot, neck, neck.clone().add(V(0, 0.021, 0))], [0.055, 0.044, 0.032], 7, 0xb9895b);
+      }
+      addPart(carving, pierTriggers[k], null);
+    }
+
+    // 12 块木桥板：保持原有 RNG 取样顺序，落位却按东岸(i=11)→西岸(i=0)逐块推进。
     const palette = [0xb9895b, 0xa8784d, 0xc7996b];
+    const planks: Array<{ carving: Carving; t: number }> = [];
     for (let i = 0; i < 12; i++) {
       const t = (i + 0.5) / 12;
       const half = (0.48 + 0.012 * this.rng()) / 12;
@@ -855,9 +934,100 @@ export class PastureProps {
       const rings = [[1, -0.062], [1, -0.009], [0.95, 0.004]].map(([inset, lift]) =>
         [[-1,-0.92], [-1,0.92], [-0.87,1], [0.87,1], [1,0.92], [1,-0.92], [0.87,-1], [-0.87,-1]]
           .map(([u, v]) => deck(t + u * half * inset, v * (width - (1 - inset) * 0.1), lift + v * tilt)));
-      wood.loft(rings, palette[(i + Math.floor(this.rng() * 2)) % 3]);
+      const carving = new Carving();
+      carving.loft(rings, palette[(i + Math.floor(this.rng() * 2)) % 3]);
+      planks.push({ carving, t });
     }
+    for (let i = 11; i >= 0; i--) {
+      const plank = planks[i];
+      const triggerProgress = 2.12 + ((11 - i) / 11) * 0.64;
+      addPart(plank.carving, triggerProgress, deck(plank.t, 0, 0), i === 11 || i === 0);
+    }
+
+    // 两侧扶手栏杆拆成东→中→西 3 段，与桥板/桥柱错峰落位。
+    const addRailSegment = (t0: number, t1: number, triggerProgress: number) => {
+      const carving = new Carving();
+      const steps = 6;
+      for (const side of [-1, 1]) {
+        const line = Array.from({ length: steps + 1 }, (_, j) =>
+          deck(THREE.MathUtils.lerp(t0, t1, j / steps), side * 0.365, 0.4));
+        carving.stem(line, line.map(() => 0.034), 7, 0x996c49);
+      }
+      addPart(carving, triggerProgress, null);
+    };
+    addRailSegment(1.0, 0.66, 2.26);
+    addRailSegment(0.66, 0.34, 2.52);
+    addRailSegment(0.34, 0.0, 2.78);
+
     return footings;
+  }
+
+  /** 桥面中心（跨溪点）的世界坐标，供 3 阶扩张镜头取景。 */
+  getBridgeCenter(): { x: number; z: number } {
+    if (!this.bridgeMeta) return { x: 0, z: 0 };
+    return { x: this.bridgeMeta.centerX, z: this.bridgeMeta.crossingZ };
+  }
+
+  /** 查询 (x, z) 处的桥面高度；桥尚未搭起或不在桥宽范围内时返回 null。 */
+  getBridgeSurfaceHeight(x: number, z: number): number | null {
+    const meta = this.bridgeMeta;
+    if (!meta || this.expansionProgress.value < 2.65) return null;
+    if (x < meta.start - 0.15 || x > meta.end + 0.15) return null;
+    const span = meta.end - meta.start;
+    const t = THREE.MathUtils.clamp(span === 0 ? 0 : (x - meta.start) / span, 0, 1);
+    const rz = this.roadZ(x);
+    const lateral = z - rz;
+    if (Math.abs(lateral) > 0.48) return null;
+    const bank = THREE.MathUtils.lerp(meta.y0, meta.y1, t);
+    const arch = Math.sin(Math.PI * t) ** 2;
+    const crossfall = lateral * THREE.MathUtils.lerp(meta.roll0, meta.roll1, t);
+    return bank + arch * 0.28 + crossfall * (1 - arch) ** 4 + 0.01;
+  }
+
+  /** 逐帧驱动各桥段的搭建弹簧、落位缩放与入水/草浪反馈。 */
+  private updateBridgeBuild(dt: number): void {
+    const p = this.expansionProgress.value;
+    if (p < 2.04) {
+      this.bridgeGroup.visible = false;
+      for (const part of this.bridgeParts) {
+        part.spring.snapTo(0);
+        part.triggered = false;
+        part.splashed = false;
+        part.mesh.visible = false;
+      }
+      return;
+    }
+
+    this.bridgeGroup.visible = true;
+    for (const part of this.bridgeParts) {
+      if (!part.triggered && p >= part.triggerProgress) {
+        part.triggered = true;
+        part.spring.setTarget(1);
+      }
+      if (part.triggered && !part.spring.isSettled()) {
+        part.spring.step(dt);
+      }
+      const v = part.spring.value;
+      part.mesh.visible = v > 0.02;
+      if (part.mesh.visible) {
+        part.mesh.position.set(
+          part.basePos.x,
+          part.basePos.y + Math.max(0, 1 - v) * 0.28,
+          part.basePos.z,
+        );
+        const sXZ = 0.58 + 0.42 * v;
+        part.mesh.scale.set(sXZ, Math.max(0.05, v), sXZ);
+      }
+      if (!part.splashed && v >= 0.88) {
+        part.splashed = true;
+        if (part.splashPos) {
+          this.waterSplashHandler?.(part.splashPos.x, part.splashPos.z, 0.48);
+          if (part.isBankFoot) {
+            this.addGrassImpulse(part.splashPos.x, part.splashPos.z, 0.72);
+          }
+        }
+      }
+    }
   }
 
   private buildFences(wood: Carving): void {
