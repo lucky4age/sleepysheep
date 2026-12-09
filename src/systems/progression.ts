@@ -527,40 +527,40 @@ export interface ExpansionCheckResult {
 const STAGE_CONFIGS: Record<ExpansionStage, StageConfig> = {
   1: {
     stage: 1,
-    name: '迷你草甸',
-    subtitle: '中央嫩绿草坡，近距离陪伴毛绒小羊',
+    name: '中央大草甸',
+    subtitle: '宽敞草坡与东北村口小路，近距离陪伴毛绒小羊',
     maxSheep: 4,
-    defaultCameraDistance: 10.2,
-    panBounds: { minX: -3.6, maxX: 3.6, minZ: -2.8, maxZ: 2.8 },
+    defaultCameraDistance: 12.0,
+    panBounds: { minX: -2.8, maxX: 9.2, minZ: -7.2, maxZ: 4.2 },
   },
   2: {
     stage: 2,
-    name: '溪畔牧场',
-    subtitle: '沿水彩弧线晕染出钴蓝小溪与樱花小径',
+    name: '东南麦田谷地',
+    subtitle: '向东南翻开柔雾，迎来大片金黄麦浪与自由耕作谷地',
     maxSheep: 8,
-    defaultCameraDistance: 11.6,
-    panBounds: { minX: -7.0, maxX: 6.8, minZ: -5.2, maxZ: 5.2 },
+    defaultCameraDistance: 12.8,
+    panBounds: { minX: -2.8, maxX: 13.8, minZ: -7.6, maxZ: 10.2 },
   },
   3: {
     stage: 3,
     name: '春樱溪谷完整牧场',
-    subtitle: '金黄麦田与宽阔田园边界尽收眼底，可自由拖动漫游',
+    subtitle: '跨溪解锁西北樱花丘陵，三倍大田园自由拖动漫游',
     maxSheep: 12,
-    defaultCameraDistance: 12.6,
-    panBounds: { minX: -10.5, maxX: 10.5, minZ: -8.2, maxZ: 8.2 },
+    defaultCameraDistance: 13.4,
+    panBounds: { minX: -14.2, maxX: 14.0, minZ: -10.5, maxZ: 10.5 },
   },
 };
 
 const EXPANSION_REQUIREMENTS: Record<2 | 3, ExpansionRequirement> = {
   2: {
     targetStage: 2,
-    targetName: '溪畔牧场',
+    targetName: '东南麦田谷地',
     targetMaxSheep: 8,
     wishesRequired: 2,
     breedsRequired: 2,
     decorationsRequired: 1,
     coinCost: 80,
-    storyText: '草甸悄悄向外晕开，钴蓝小溪与小木桥正温柔浮现',
+    storyText: '东南方的晨雾缓缓退散，一片金黄摇曳的麦田谷地正在苏醒',
   },
   3: {
     targetStage: 3,
@@ -570,7 +570,7 @@ const EXPANSION_REQUIREMENTS: Record<2 | 3, ExpansionRequirement> = {
     breedsRequired: 4,
     decorationsRequired: 3,
     coinCost: 180,
-    storyText: '风吹过金黄麦浪，整座春樱溪谷牧场终于完整舒展',
+    storyText: '小木桥跨过钴蓝溪流，西北方的连绵樱花丘陵为你敞开怀抱',
   },
 };
 

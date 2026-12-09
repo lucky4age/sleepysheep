@@ -352,7 +352,7 @@ const pastureCamera = new PastureCamera({
   aspect: Math.max(1, app.clientWidth) / Math.max(1, app.clientHeight),
   defaultDistance: initialStageConfig.defaultCameraDistance,
   minDistance: 3.2,
-  maxDistance: 32,
+  maxDistance: 38,
   minElevationDeg: 8,
   panBounds: initialStageConfig.panBounds,
   canStartOrbit: (event) => pointerController?.canStartOrbit(event) ?? true,
@@ -389,10 +389,10 @@ sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
 sun.shadow.camera.near = 1;
 sun.shadow.camera.far = 50;
-sun.shadow.camera.left = -18;
-sun.shadow.camera.right = 18;
-sun.shadow.camera.top = 16;
-sun.shadow.camera.bottom = -16;
+sun.shadow.camera.left = -16;
+sun.shadow.camera.right = 16;
+sun.shadow.camera.top = 15;
+sun.shadow.camera.bottom = -15;
 sun.shadow.camera.updateProjectionMatrix();
 sun.shadow.bias = -0.0004;
 sun.shadow.normalBias = 0.022;
@@ -845,7 +845,16 @@ const applyDayNightFrame = (frame: DayNightFrame) => {
   fog.color.copy(frame.paperColor);
   fog.density = frame.fogDensity;
 
-  sun.position.copy(frame.lightPosition);
+  // 动态阴影相机跟随镜头观察中心（按 0.25m 纹素步进对齐防抖），大地图任何角落阴影都刀锋高清。
+  const camTarget = pastureCamera.getTarget();
+  const snapX = Math.round(camTarget.x * 4) / 4;
+  const snapZ = Math.round(camTarget.z * 4) / 4;
+  sun.target.position.set(snapX, 0, snapZ);
+  sun.position.set(
+    snapX + frame.lightPosition.x,
+    frame.lightPosition.y,
+    snapZ + frame.lightPosition.z,
+  );
   sun.color.copy(frame.sunColor);
   sun.intensity = frame.sunIntensity;
 
@@ -887,12 +896,14 @@ const findDebugSpotForDecoration = (
   type: DecorationType,
   avoid: ReadonlyArray<{ x: number; z: number; minGap: number }> = [],
 ): { x: number; z: number } | null => {
-  const radius = expansionStage === 1 ? 3.8 : expansionStage === 2 ? 6.2 : 9.4;
-  for (let attempt = 0; attempt < 180; attempt++) {
+  const cx = expansionStage === 1 ? 2.4 : expansionStage === 2 ? 4.8 : 0;
+  const cz = expansionStage === 1 ? -1.0 : expansionStage === 2 ? 1.5 : 0;
+  const radius = expansionStage === 1 ? 5.6 : expansionStage === 2 ? 9.6 : 13.8;
+  for (let attempt = 0; attempt < 220; attempt++) {
     const angle = Math.random() * Math.PI * 2;
     const r = Math.sqrt(Math.random()) * radius;
-    const x = Math.cos(angle) * r;
-    const z = Math.sin(angle) * r * 0.85;
+    const x = cx + Math.cos(angle) * r;
+    const z = cz + Math.sin(angle) * r * 0.82;
     if (!placementController.isValidPlacement(type, x, z)) continue;
     let ok = true;
     for (const a of avoid) {
