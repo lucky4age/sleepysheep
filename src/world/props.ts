@@ -869,7 +869,7 @@ export class PastureProps {
 
   /** 东北村口「通往溪谷村庄」木指路牌：立在东北小路旁，作为村庄来访与远行的叙事路标。 */
   private buildVillageSignpost(wood: Carving): void {
-    const x = 9.4;
+    const x = 11.4;
     const roadCenter = this.roadZ(x);
     const z = roadCenter - 0.78;
     const y = this.groundY(x, z);
@@ -1250,14 +1250,14 @@ export class PastureProps {
   private buildCherryTrees(wood: Carving): void {
     // 西北樱花丘陵（Stage 3 单侧解锁的核心景观）
     const anchors: Array<[number, number, number]> = [
-      [-6.2, -3.4, 1.05],
-      [-5.0, -2.0, 0.92],
-      [-7.8, -2.4, 1.0],
-      [-6.6, -5.2, 0.96],
-      [-9.2, -4.6, 1.08],
-      [-10.4, -2.8, 0.94],
-      [-8.4, -6.4, 0.88],
-      [-5.4, -6.2, 0.86],
+      [-8.4, -2.8, 1.06],
+      [-7.2, -1.4, 0.94],
+      [-10.2, -2.0, 1.02],
+      [-9.0, -5.0, 0.98],
+      [-12.0, -4.2, 1.08],
+      [-13.4, -2.2, 0.96],
+      [-11.2, -6.2, 0.92],
+      [-7.8, -6.0, 0.88],
     ];
     const bark = 0xa8795e;
     const blossoms = [0xf7b7c8, 0xfad0dc, 0xf29eb6, 0xffe3ec];
@@ -1598,7 +1598,7 @@ export class PastureProps {
     mesh.frustumCulled = false;
     let count = 0;
     for (let attempt = 0; count < 900 && attempt < 48000; attempt++) {
-      const x = 3.4 + this.rng() * 8.0, z = 1.6 + this.rng() * 6.8;
+      const x = 4.8 + this.rng() * 8.4, z = 2.6 + this.rng() * 7.2;
       if (this.field.getWheatMask(x, z) <= 0.25 || !this.field.isInPlaceableZone(x, z, { radius: 0.15, allowWheat: true, useFullIsland: true })) continue;
       this.dummy.position.set(x, this.groundY(x, z), z);
       this.dummy.rotation.set(0, this.rng() * TAU, 0);
