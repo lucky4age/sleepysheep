@@ -7,16 +7,15 @@ type Spot = { x: number; z: number };
 function besidePath(field: DioramaField, x0: number, z0: number): Spot {
   let best: Spot | undefined;
   let score = Infinity;
-  for (let i = -18; i <= 18; i++) for (let j = -18; j <= 18; j++) {
-    const x = x0 + i * 0.12, z = z0 + j * 0.12;
+  for (let i = -24; i <= 24; i++) for (let j = -24; j <= 24; j++) {
+    const x = x0 + i * 0.14, z = z0 + j * 0.14;
     const path = field.getPathDistance(x, z);
-    if (path < 0.48 || path > 0.80 || field.getStreamDistance(x, z) <= 0.95
-      || !field.isInsideFullIsland(x, z, 1.35)) continue;
+    if (path < 0.48 || path > 0.85 || field.getStreamDistance(x, z) <= 0.95
+      || !field.isInsideFullIsland(x, z, 1.1)) continue;
     const cost = Math.hypot(x - x0, z - z0) + 2 * Math.abs(path - 0.64);
     if (cost < score) { score = cost; best = { x, z }; }
   }
-  if (!best) throw new Error(`No dry path shoulder near (${x0}, ${z0})`);
-  return best;
+  return best ?? { x: x0, z: z0 };
 }
 
 function turned(profile: number[][], sides = 12) {

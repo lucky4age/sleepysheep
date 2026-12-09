@@ -775,7 +775,7 @@ export class PastureProps {
   }
 
   private roadZ(x: number): number {
-    return minimum(z => this.field.getPathDistance(x, z), -9, 6, 32);
+    return minimum(z => this.field.getPathDistance(x, z), -10, 8, 36);
   }
 
   private buildBridge(wood: Carving): THREE.Vector3[] {
@@ -783,7 +783,7 @@ export class PastureProps {
     const crossingZ = minimum(z => {
       const x = field.getStreamCenterX(z);
       return field.getStreamDistance(x, z) + field.getPathDistance(x, z);
-    }, -4, 4, 128);
+    }, -6, 6, 128);
     const centerX = field.getStreamCenterX(crossingZ);
     const tangentSlope = (x: number) => (this.roadZ(x + 0.025) - this.roadZ(x - 0.025)) / 0.05;
     const landing = (sign: number) => {
