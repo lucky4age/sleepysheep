@@ -460,6 +460,8 @@ export class PastureProps {
   private grassFullCount = 0;
   private readonly lobes: Record<FoliageKind, CrownLobe[]> = { cherry: [], green: [], hedge: [] };
   private readonly canopies: Canopy[] = [];
+  private readonly sakuraSpots: Array<{ x: number; z: number }> = [];
+  private readonly daisySpots: Array<{ x: number; z: number }> = [];
   private readonly clouds: CloudState[] = [];
   private readonly cloudSunDir = { value: new THREE.Vector3(-13, 8.5, 6.5).normalize() };
   private readonly cloudLitColor = { value: new THREE.Color().setRGB(2.48, 2.32, 2.06) };
@@ -558,6 +560,14 @@ export class PastureProps {
   /** 返回逐帧原地更新的云影槽位（x, z, radius, fadeOpacity）。 */
   getCloudShadows(): ReadonlyArray<THREE.Vector4> {
     return this.cloudShadows;
+  }
+
+  getSakuraSpots(): ReadonlyArray<{ x: number; z: number }> {
+    return this.sakuraSpots;
+  }
+
+  getDaisySpots(): ReadonlyArray<{ x: number; z: number }> {
+    return this.daisySpots;
   }
 
   /** 触发一圈从 (x, z) 向外扩散的温柔草浪/麦浪压痕波纹。 */
@@ -1088,6 +1098,7 @@ export class PastureProps {
       const x = ax + (this.rng() - 0.5) * 0.12;
       const z = az + (this.rng() - 0.5) * 0.12;
       if (!this.clearGround(x, z, 0.8)) continue;
+      this.sakuraSpots.push({ x, z });
       this.addTree(x, z, scale, bark, blossoms, wood, true);
     }
 
@@ -1095,6 +1106,7 @@ export class PastureProps {
     const sx = -1.5;
     const sz = -3.8;
     if (this.clearGround(sx, sz, 0.5)) {
+      this.sakuraSpots.push({ x: sx, z: sz });
       this.addTree(sx, sz, 0.62, bark, blossoms, wood, true);
     }
   }
@@ -1437,6 +1449,7 @@ export class PastureProps {
       if (this.field.getWheatMask(x, z) > 0.25) continue;
       if (clusters.some((c) => Math.hypot(c.x - x, c.z - z) < 1.1)) continue;
       clusters.push({ x, y: this.groundY(x, z), z });
+      this.daisySpots.push({ x, z });
     }
 
     const flowers: DaisyState[] = [];
