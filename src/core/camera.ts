@@ -24,20 +24,27 @@ export interface PastureCameraOptions {
   minDistance?: number;
   maxDistance?: number;
   panBounds?: PanBounds;
+  /** 可选自定义注视点安全区约束（如按实际不规则岛屿轮廓回夹，防止拖到空白区）。 */
+  clampTarget?: (x: number, z: number) => { x: number; z: number };
   /** 左键旋转准入钩子，供后续 Step 1.4 命中检测解耦。 */
   canStartOrbit?: (event: PointerEvent) => boolean;
   /** 中键平移准入钩子。 */
   canStartPan?: (event: PointerEvent) => boolean;
 }
 
-const RUBBER_BAND_FACTOR = 0.3;
+const RUBBER_BAND_FACTOR = 0.14;
+const MAX_RUBBER_OVERSHOOT = 0.9;
 const DOUBLE_CLICK_MS = 320;
 const DOUBLE_CLICK_MAX_DIST = 6;
 
-/** 超出边界的位移按系数衰减，形成柔和的橡皮筋手感。 */
+/** 超出边界的位移按系数衰减并封顶，保留柔和阻力感同时绝不允许拖出大片空白。 */
 function rubberBand(value: number, min: number, max: number): number {
-  if (value < min) return min + (value - min) * RUBBER_BAND_FACTOR;
-  if (value > max) return max + (value - max) * RUBBER_BAND_FACTOR;
+  if (value < min) {
+    return min + Math.max(-MAX_RUBBER_OVERSHOOT, (value - min) * RUBBER_BAND_FACTOR);
+  }
+  if (value > max) {
+    return max + Math.min(MAX_RUBBER_OVERSHOOT, (value - max) * RUBBER_BAND_FACTOR);
+  }
   return value;
 }
 
@@ -63,6 +70,7 @@ export class PastureCamera {
   private readonly maxDistance: number;
   private readonly canStartOrbit?: (event: PointerEvent) => boolean;
   private readonly canStartPan?: (event: PointerEvent) => boolean;
+  private readonly clampTargetFn?: (x: number, z: number) => { x: number; z: number };
 
   private panBounds: PanBounds;
   private viewportHeight = 1;
@@ -106,6 +114,7 @@ export class PastureCamera {
     };
     this.canStartOrbit = options.canStartOrbit;
     this.canStartPan = options.canStartPan;
+    this.clampTargetFn = options.clampTarget;
 
     this.camera = new THREE.PerspectiveCamera(this.fov, options.aspect, 0.1, 1000);
     this.viewportHeight = Math.max(1, options.domElement.clientHeight || window.innerHeight || 1);
@@ -200,6 +209,15 @@ export class PastureCamera {
 
   setPanBounds(bounds: PanBounds): void {
     this.panBounds = { ...bounds };
+    // 边界收紧时（如切回早期阶段）自动把当前目标温和拉回新边界内。
+    const clamped = this.clampToSafeTarget(this.targetSpring.x, this.targetSpring.y);
+    this.targetSpring.setTarget(clamped.x, clamped.z);
+  }
+
+  private clampToSafeTarget(x: number, z: number): { x: number; z: number } {
+    const bx = THREE.MathUtils.clamp(x, this.panBounds.minX, this.panBounds.maxX);
+    const bz = THREE.MathUtils.clamp(z, this.panBounds.minZ, this.panBounds.maxZ);
+    return this.clampTargetFn ? this.clampTargetFn(bx, bz) : { x: bx, z: bz };
   }
 
   getTarget(): { x: number; z: number } {
@@ -216,13 +234,12 @@ export class PastureCamera {
 
   /**
    * 平滑引导镜头聚焦到世界坐标 (x, z)，可选同时调整推拉距离。
-   * 目标点夹紧到当前平移边界内、距离夹紧到 [minDistance, maxDistance]；
+   * 目标点夹紧到当前平移边界与岛屿安全区内、距离夹紧到 [minDistance, maxDistance]；
    * 仅设置弹簧目标，用户左键旋转 / 中键平移 / 滚轮缩放仍可随时打断。
    */
   focusOn(x: number, z: number, distance?: number): void {
-    const clampedX = THREE.MathUtils.clamp(x, this.panBounds.minX, this.panBounds.maxX);
-    const clampedZ = THREE.MathUtils.clamp(z, this.panBounds.minZ, this.panBounds.maxZ);
-    this.targetSpring.setTarget(clampedX, clampedZ);
+    const safe = this.clampToSafeTarget(x, z);
+    this.targetSpring.setTarget(safe.x, safe.z);
     if (typeof distance === 'number' && Number.isFinite(distance)) {
       const clampedDist = THREE.MathUtils.clamp(distance, this.minDistance, this.maxDistance);
       this.distanceSpring.setTarget(clampedDist);
@@ -339,10 +356,17 @@ export class PastureCamera {
       const x = this.startTargetX + panRight * rightX + panForward * forwardX;
       const z = this.startTargetZ + panRight * rightZ + panForward * forwardZ;
 
-      this.targetSpring.snapTo(
-        rubberBand(x, this.panBounds.minX, this.panBounds.maxX),
-        rubberBand(z, this.panBounds.minZ, this.panBounds.maxZ),
-      );
+      const safe = this.clampToSafeTarget(x, z);
+      const dxOver = x - safe.x;
+      const dzOver = z - safe.z;
+      const overDist = Math.hypot(dxOver, dzOver);
+      if (overDist > 0.0001) {
+        const damped = Math.min(MAX_RUBBER_OVERSHOOT, overDist * RUBBER_BAND_FACTOR);
+        const scale = damped / overDist;
+        this.targetSpring.snapTo(safe.x + dxOver * scale, safe.z + dzOver * scale);
+      } else {
+        this.targetSpring.snapTo(safe.x, safe.z);
+      }
     }
   };
 
@@ -365,18 +389,9 @@ export class PastureCamera {
       );
       this.elevationSpring.setTarget(elevation);
     } else {
-      // 平移回夹到边界内，由 gentle 弹簧克制回弹落锁。
-      const x = THREE.MathUtils.clamp(
-        this.targetSpring.x,
-        this.panBounds.minX,
-        this.panBounds.maxX,
-      );
-      const z = THREE.MathUtils.clamp(
-        this.targetSpring.y,
-        this.panBounds.minZ,
-        this.panBounds.maxZ,
-      );
-      this.targetSpring.setTarget(x, z);
+      // 平移回夹到当前已解锁岛屿安全边界内，由 gentle 弹簧克制回弹落锁。
+      const safe = this.clampToSafeTarget(this.targetSpring.x, this.targetSpring.y);
+      this.targetSpring.setTarget(safe.x, safe.z);
     }
   };
 }
