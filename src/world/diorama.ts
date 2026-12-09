@@ -237,11 +237,11 @@ export const STAGE_ENVELOPE_GLSL = /* glsl */ `
     float n1 = stageFogFbm(worldPos.xz * 0.42 - wind + vec2(worldPos.y * 0.22, -worldPos.y * 0.17));
     float n2 = stageFogFbm(worldPos.xz * 0.92 - wind * 1.35 + vec2(9.2, 4.7));
     float mistWarp = (n1 * 0.68 + n2 * 0.32 - 0.5) * 1.18;
-    // 前沿贴地处雾气先漫过草脚与树根，外围雾墙自然抬高彻底吞没整棵大树
-    float heightLift = max(worldPos.y, 0.0) * 0.36 * smoothstep(-0.40, 1.15, env);
+    // 前沿贴地处雾气先漫过草脚与树根，一旦进入未开放区雾墙立刻吞没整棵大树不露树梢
+    float heightLift = max(worldPos.y, 0.0) * 0.34 * smoothstep(0.08, 1.25, env);
     float fogDepth = -(env - 0.35) + mistWarp - heightLift;
-    float ramp = smoothstep(-0.55, 1.55, fogDepth);
-    float volumetric = 1.0 - exp(-ramp * ramp * 5.6);
+    float ramp = smoothstep(-0.55, 1.45, fogDepth);
+    float volumetric = 1.0 - exp(-ramp * ramp * 5.8);
     float stageActive = 1.0 - smoothstep(2.76, 2.995, progress);
     return clamp(volumetric * stageActive, 0.0, 1.0);
   }
@@ -593,10 +593,10 @@ function createTerrainMaterial(
         #include <dithering_fragment>
         // The solid scene background bypasses tone mapping in r172.
         vec3 paper = linearToOutputTexel(vec4(uPaperColor, 1.0)).rgb;
-        float paperBlend = smoothstep(0.08, 0.92, edgeAlpha);
-        gl_FragColor.rgb = mix(paper, gl_FragColor.rgb, paperBlend);
         float stageFog = dioramaStageFogFactor(vDioramaWorldPos, uExpansionProgress, uTime);
-        gl_FragColor.rgb = mix(gl_FragColor.rgb, paper, stageFog);
+        if (stageFog > 0.988) discard;
+        float paperBlend = smoothstep(0.08, 0.92, edgeAlpha) * (1.0 - stageFog);
+        gl_FragColor.rgb = mix(paper, gl_FragColor.rgb, paperBlend);
       `);
   };
   return material;
