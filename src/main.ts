@@ -16,6 +16,13 @@ import { PasturePointerController } from './interaction/pointer';
 import { CornerControls } from './ui/cornerControls';
 import { SheepToolbar } from './ui/sheepToolbar';
 import { TransientWoolHud } from './ui/transientHud';
+import {
+  SaveSystem,
+  MIN_OFFLINE_SECONDS,
+  settleOfflineProgress,
+  type OfflineSettlementSummary,
+  type PastureSaveData,
+} from './systems/saveSystem';
 
 const DEFAULT_SUN_DIRECTION = new THREE.Vector3(-13, 8.5, 6.5).normalize();
 
@@ -243,6 +250,10 @@ interface SheepDebug {
   setHour(hour: number | null): void;
   getHour(): number;
   captureScreenshot(): string | null;
+  saveNow(): void;
+  getSaveData(): PastureSaveData | null;
+  simulateOffline(seconds: number): OfflineSettlementSummary;
+  resetSave(): void;
 }
 
 declare global {
@@ -256,7 +267,18 @@ if (!app) {
   throw new Error('缺少 #app 容器');
 }
 
-const engine = new Engine({ container: app });
+// 启动首帧前同步读档：localStorage 主存储保证 0 HUD 静默恢复且不闪烁。
+const saveSystem = new SaveSystem();
+const loadedSave = saveSystem.loadSync();
+const initialTimeMode: TimeMode = loadedSave?.settings.timeMode ?? 'auto';
+const initialPowerSave = loadedSave?.settings.powerSave ?? false;
+let coins = loadedSave?.coins ?? 0;
+let expansionStage: 1 | 2 | 3 = loadedSave?.expansionStage ?? 1;
+let grassHealth = loadedSave?.grassHealth ?? 1;
+let totalPlaySeconds = loadedSave?.totalPlaySeconds ?? 0;
+const savedDecorations = loadedSave?.decorations ? loadedSave.decorations.map((d) => ({ ...d })) : [];
+
+const engine = new Engine({ container: app, powerSave: initialPowerSave });
 let pointerController: PasturePointerController | null = null;
 const pastureCamera = new PastureCamera({
   domElement: engine.domElement,
@@ -269,8 +291,8 @@ const pastureCamera = new PastureCamera({
   canStartOrbit: (event) => pointerController?.canStartOrbit(event) ?? true,
 });
 
-// IBL 环境光 + 同步系统时间的昼夜系统（默认跟随本机时间）
-const dayNight = new DayNightSystem('auto');
+// IBL 环境光 + 同步系统时间的昼夜系统（读取存档时段或默认跟随本机时间）
+const dayNight = new DayNightSystem(initialTimeMode);
 const initialFrame = dayNight.frame;
 const backgroundColor = initialFrame.paperColor.clone();
 const fog = new THREE.FogExp2(backgroundColor, initialFrame.fogDensity);
@@ -319,18 +341,38 @@ engine.scene.add(diorama.group);
 
 const props = new PastureProps(diorama.field, environmentTarget.texture);
 props.setSunDirection(initialFrame.lightDirection);
+if (initialPowerSave) props.setGrassDensityScale(0.55);
 diorama.setCloudShadows(props.getCloudShadows());
 props.setWaterSplashHandler((x, z, strength) => diorama.addWaterRipple(x, z, strength));
 engine.scene.add(props.group);
 
 const lanterns = new PastureLanterns(diorama.field);
 engine.scene.add(lanterns.group);
+const lanternSpots = lanterns.getLanternSpots();
 
 const windTrails = new WindTrails(diorama.field);
+if (initialPowerSave) windTrails.setPowerSave(true);
 engine.scene.add(windTrails.group);
 
+// 启动时先做一次离线结算：得到新的羊群快照与草地恢复后的健康度。
+let startupSettlement: OfflineSettlementSummary | null = null;
+if (loadedSave) {
+  startupSettlement = settleOfflineProgress(loadedSave, {
+    field: diorama.field,
+    lanternSpots,
+    timeMode: initialTimeMode,
+  });
+  if (startupSettlement.applied) grassHealth = startupSettlement.grassHealthAfter;
+}
+
 setSheepSunDirection(initialFrame.lightDirection);
-const flock = new SheepFlock(diorama.field, 7);
+const flock = new SheepFlock(
+  diorama.field,
+  7,
+  loadedSave
+    ? (startupSettlement?.applied ? startupSettlement.updatedSheep : loadedSave.sheep)
+    : undefined,
+);
 engine.scene.add(flock.group);
 const grassContacts = flock.agents.slice(0, 12).map(() => ({
   x: 0, y: 0, z: 0, weight: 0, centerY: 0, yaw: 0, shake: false,
@@ -343,9 +385,24 @@ const woolHud = new TransientWoolHud(app);
 const woolBalls = new WoolBallSystem({
   field: diorama.field,
   getTargetViewportPoint: () => woolHud.getTargetViewportPoint(),
-  onArrive: (amount) => woolHud.onWoolArrived(amount),
+  onArrive: (amount) => {
+    woolHud.onWoolArrived(amount);
+    scheduleSave();
+  },
 });
 engine.scene.add(woolBalls.group);
+
+if (loadedSave) {
+  woolHud.setInitialCount(loadedSave.woolCount);
+  for (const ball of loadedSave.restingWoolBalls) {
+    woolBalls.spawnResting(ball.x, ball.z, ball.color);
+  }
+  if (startupSettlement?.applied) {
+    for (const ball of startupSettlement.newDrops) {
+      woolBalls.spawnResting(ball.x, ball.z, ball.color);
+    }
+  }
+}
 
 flock.setNaturalDropHandler((agent, origin) => {
   woolBalls.spawnNaturalDrop(origin, agent.woolColor);
@@ -356,6 +413,7 @@ const sheepToolbar = new SheepToolbar({
   onPet: (agent) => pointerController?.petAgent(agent),
   onShear: (agent) => {
     pointerController?.shearAgent(agent);
+    scheduleSave();
   },
 });
 
@@ -369,6 +427,7 @@ pointerController = new PasturePointerController({
   onSheepLand: (x, z, biome) => {
     if (biome === 'stream') diorama.addWaterRipple(x, z, 0.72);
     else props.addGrassImpulse(x, z, 1.15);
+    scheduleSave();
   },
   onGroundTap: (x, z, biome) => {
     if (biome === 'stream') diorama.addWaterRipple(x, z, 0.58);
@@ -398,8 +457,12 @@ const cornerControls = new CornerControls({
   onTimeModeChange: (mode) => {
     dayNight.setCustomHour(null);
     dayNight.setMode(mode);
+    scheduleSave();
   },
-  onPowerSaveChange: (enabled) => applyPowerSave(enabled),
+  onPowerSaveChange: (enabled) => {
+    applyPowerSave(enabled);
+    scheduleSave();
+  },
   onCaptureScreenshot: () => {
     const dataUrl = captureCleanScreenshot();
     if (!dataUrl) return;
@@ -412,7 +475,9 @@ const cornerControls = new CornerControls({
   },
 });
 
-const lanternSpots = lanterns.getLanternSpots();
+// 启动时同步存档里的省电偏好到草地密度 / 风线 / 角落开关。
+if (initialPowerSave) applyPowerSave(true);
+
 const waterLightingPayload = {
   sunDirection: initialFrame.lightDirection,
   skyColor: initialFrame.waterSkyColor,
@@ -461,6 +526,7 @@ const applyDayNightFrame = (frame: DayNightFrame) => {
   sunbeams.setLighting(frame.lightDirection, frame.sunbeamColor, frame.sunbeamOpacity);
   sunMotes.setAppearance(frame.moteColor, frame.moteIntensity);
   flock.setNightContext(frame.nightFactor, lanternSpots);
+  flock.setPeriodContext(frame.period);
   cornerControls.setNightTheme(frame.nightFactor > 0.45);
 };
 
@@ -468,8 +534,100 @@ window.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') sheepToolbar.hide();
 });
 
+/* ------------------------------------------------------------------ */
+/* 无感自动存档与离线结算                                                */
+/* ------------------------------------------------------------------ */
+
+const AUTO_SAVE_INTERVAL_SECONDS = 15;
+const SAVE_DEBOUNCE_MS = 1500;
+
+let autoSaveElapsed = 0;
+let saveTimer: number | null = null;
+let hiddenAtMs: number | null = null;
+let saveSuspendedAfterReset = false;
+
+function buildSaveSnapshot(): PastureSaveData {
+  return {
+    version: 1,
+    savedAt: Date.now(),
+    totalPlaySeconds,
+    woolCount: woolHud.getCount(),
+    coins,
+    expansionStage,
+    grassHealth,
+    settings: {
+      timeMode: dayNight.getMode(),
+      powerSave: engine.isPowerSave(),
+    },
+    sheep: flock.exportState(),
+    restingWoolBalls: woolBalls.exportResting(),
+    decorations: savedDecorations,
+  };
+}
+
+/** 立即同步落盘；同时取消待执行的防抖任务，避免短时间内重复写入。 */
+function persistSaveNow(): void {
+  if (saveSuspendedAfterReset) return;
+  if (saveTimer !== null) {
+    window.clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  autoSaveElapsed = 0;
+  saveSystem.saveSync(buildSaveSnapshot());
+}
+
+/** 交互防抖存档：1.5s 内的连续剪毛 / 拾取 / 切换只合并为一次写入。 */
+function scheduleSave(): void {
+  if (saveSuspendedAfterReset) return;
+  if (saveTimer !== null) window.clearTimeout(saveTimer);
+  saveTimer = window.setTimeout(() => {
+    saveTimer = null;
+    persistSaveNow();
+  }, SAVE_DEBOUNCE_MS);
+}
+
+/** 对当前牧场快照做一次离线结算，并把结果原地应用到羊群 / 毛球 / 草地。 */
+function settleAndApply(elapsedSeconds: number): OfflineSettlementSummary {
+  const summary = settleOfflineProgress(buildSaveSnapshot(), {
+    field: diorama.field,
+    lanternSpots,
+    elapsedSecondsOverride: elapsedSeconds,
+    timeMode: dayNight.getMode(),
+  });
+  if (summary.applied) {
+    flock.applyOfflineState(summary.updatedSheep);
+    grassHealth = summary.grassHealthAfter;
+    for (const drop of summary.newDrops) {
+      woolBalls.spawnResting(drop.x, drop.z, drop.color);
+    }
+  }
+  return summary;
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    hiddenAtMs = Date.now();
+    persistSaveNow();
+    return;
+  }
+  if (hiddenAtMs === null) return;
+  const elapsedSeconds = (Date.now() - hiddenAtMs) / 1000;
+  hiddenAtMs = null;
+  if (elapsedSeconds >= MIN_OFFLINE_SECONDS) {
+    settleAndApply(elapsedSeconds);
+    persistSaveNow();
+  }
+});
+
+window.addEventListener('pagehide', () => persistSaveNow());
+window.addEventListener('beforeunload', () => persistSaveNow());
+
 engine.onResize((width, height) => pastureCamera.resize(width, height));
 engine.onUpdate((dt, elapsed) => {
+  autoSaveElapsed += dt;
+  totalPlaySeconds += dt;
+  if (autoSaveElapsed >= AUTO_SAVE_INTERVAL_SECONDS) persistSaveNow();
+
   motesTime.value = elapsed;
   const dnFrame = dayNight.update(dt, elapsed);
   applyDayNightFrame(dnFrame);
@@ -517,6 +675,8 @@ engine.onUpdate((dt, elapsed) => {
 engine.start(pastureCamera.camera);
 applyDayNightFrame(initialFrame);
 lanterns.update(0, 0, initialFrame.lampGlow);
+// 启动离线结算完成后立即静默落盘一次，刷新 savedAt 基准。
+persistSaveNow();
 
 // 开发期控制台调试入口（0 HUD，不创建任何界面 DOM）
 window.__sheepDebug = {
@@ -547,4 +707,19 @@ window.__sheepDebug = {
   setHour: (hour) => dayNight.setCustomHour(hour),
   getHour: () => dayNight.frame.hour,
   captureScreenshot: () => captureCleanScreenshot(),
+  saveNow: () => persistSaveNow(),
+  getSaveData: () => saveSystem.loadSync(),
+  simulateOffline: (seconds) => {
+    const summary = settleAndApply(seconds);
+    persistSaveNow();
+    return summary;
+  },
+  resetSave: () => {
+    saveSuspendedAfterReset = true;
+    if (saveTimer !== null) {
+      window.clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+    saveSystem.clear();
+  },
 };

@@ -1,0 +1,637 @@
+import type { TimeMode } from '../world/dayNight';
+import type { BiomeType, DioramaField } from '../world/diorama';
+
+/** 小羊在各生境 / 时段累计浸润的秒数，供 Step 2.2 的品种成长使用。 */
+export interface SheepEnvironmentExposure {
+  meadow: number;
+  stream: number;
+  wheat: number;
+  path: number;
+  sakura: number;
+  daisy: number;
+  dawn: number;
+  dusk: number;
+  nightLantern: number;
+}
+
+export type SheepLifeStage = 'lamb' | 'adult';
+
+export interface SavedSheep {
+  id: number;
+  seed: number;
+  scale: number;
+  woolColor: number; // 24-bit RGB hex integer, e.g. 0xfaf5ea
+  x: number;
+  z: number;
+  yaw: number;
+  woolGrowth: number; // 0..1
+  personality: number; // 0..1
+  breedId: string; // 默认 'meadow_classic'，为 Step 2.2 预留
+  lifeStage: SheepLifeStage; // 默认 'adult'，为 Step 2.2 预留
+  growthProgress: number; // 0..1，为 Step 2.2 预留
+  environmentSeconds: SheepEnvironmentExposure;
+}
+
+export interface SavedWoolBall {
+  x: number;
+  z: number;
+  color: number; // 24-bit RGB hex integer
+}
+
+export interface SavedDecoration {
+  id: string;
+  type: string;
+  x: number;
+  z: number;
+  yaw: number;
+}
+
+export interface SaveSettings {
+  timeMode: TimeMode;
+  powerSave: boolean;
+}
+
+export interface PastureSaveData {
+  version: 1;
+  savedAt: number; // Date.now() ms
+  totalPlaySeconds: number;
+  woolCount: number;
+  coins: number;
+  expansionStage: 1 | 2 | 3;
+  grassHealth: number; // 0..1
+  settings: SaveSettings;
+  sheep: SavedSheep[];
+  restingWoolBalls: SavedWoolBall[];
+  decorations: SavedDecoration[];
+}
+
+export interface OfflineSettlementContext {
+  field: DioramaField;
+  lanternSpots: ReadonlyArray<{ x: number; z: number }>;
+  /** 可选，默认 Date.now() */
+  nowMs?: number;
+  /** 可选，直接指定离线秒数（供控制台模拟调试） */
+  elapsedSecondsOverride?: number;
+  /** 可选，若锁定时段则按该时段统计；'auto' 按真实系统时钟区间积分 */
+  timeMode?: TimeMode;
+}
+
+export interface OfflineSettlementSummary {
+  applied: boolean;
+  elapsedSeconds: number;
+  totalWoolGrowthGained: number;
+  newDrops: SavedWoolBall[];
+  grassHealthBefore: number;
+  grassHealthAfter: number;
+  updatedSheep: SavedSheep[];
+}
+
+export const SAVE_STORAGE_KEY = '108_sheep_save_v1';
+export const MIN_OFFLINE_SECONDS = 5;
+export const MAX_OFFLINE_SECONDS = 7 * 24 * 3600;
+
+/** 离线长毛速率：每小时 +0.45（约 2.2 小时从 0 长满）。 */
+const OFFLINE_WOOL_RATE = 0.45 / 3600;
+/** 满毛自然掉毛间隔：平均每 25 分钟掉 1 颗。 */
+const OFFLINE_DROP_INTERVAL_SECONDS = 1500;
+/** 单次离线全牧场最多新增毛球数。 */
+const MAX_OFFLINE_DROPS = 6;
+/** 草地待捡毛球 + 本次新增的软上限。 */
+const MAX_TOTAL_RESTING_BALLS = 14;
+/** 距离路灯多近算「浸润在暖光里」。 */
+const LANTERN_INFLUENCE_RADIUS = 3.0;
+
+const DAY_SECONDS = 86400;
+const DAWN_START = 5 * 3600;
+const DAWN_END = 8 * 3600;
+const DUSK_START = 17 * 3600;
+const DUSK_END = 19.5 * 3600;
+const NIGHT_WINDOWS: ReadonlyArray<readonly [number, number]> = [
+  [0, 4.5 * 3600],
+  [20 * 3600, DAY_SECONDS],
+];
+
+const EXPOSURE_KEYS: ReadonlyArray<keyof SheepEnvironmentExposure> = [
+  'meadow', 'stream', 'wheat', 'path', 'sakura', 'daisy', 'dawn', 'dusk', 'nightLantern',
+];
+
+const TIME_MODES: ReadonlyArray<TimeMode> = ['auto', 'dawn', 'noon', 'dusk', 'night'];
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
+function finiteNumber(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function clampNumber(value: unknown, min: number, max: number, fallback = 0): number {
+  return clamp(finiteNumber(value, fallback), min, max);
+}
+
+function nonNegativeInteger(value: unknown, fallback = 0): number {
+  const n = finiteNumber(value, fallback);
+  return Math.max(0, Math.round(n));
+}
+
+function hexColor(value: unknown, fallback = 0xfaf5ea): number {
+  const n = finiteNumber(value, fallback);
+  return Math.floor(clamp(n, 0, 0xffffff));
+}
+
+export function createEmptyExposure(): SheepEnvironmentExposure {
+  return {
+    meadow: 0,
+    stream: 0,
+    wheat: 0,
+    path: 0,
+    sakura: 0,
+    daisy: 0,
+    dawn: 0,
+    dusk: 0,
+    nightLantern: 0,
+  };
+}
+
+export function cloneExposure(src?: Partial<SheepEnvironmentExposure>): SheepEnvironmentExposure {
+  const out = createEmptyExposure();
+  if (!src) return out;
+  for (const key of EXPOSURE_KEYS) out[key] = clampNumber(src[key], 0, Number.MAX_SAFE_INTEGER);
+  return out;
+}
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function localSecondsOfDay(ms: number): number {
+  const date = new Date(ms);
+  return date.getHours() * 3600
+    + date.getMinutes() * 60
+    + date.getSeconds()
+    + date.getMilliseconds() / 1000;
+}
+
+function intersection(aStart: number, aEnd: number, bStart: number, bEnd: number): number {
+  return Math.max(0, Math.min(aEnd, bEnd) - Math.max(aStart, bStart));
+}
+
+/** 把不足一天的区间与每日窗口求交；区间最多跨 1 个午夜，因此只需检查 ±1 天偏移。 */
+function overlapDailyWindow(startSec: number, endSec: number, winStart: number, winEnd: number): number {
+  let total = 0;
+  for (let shift = -DAY_SECONDS; shift <= DAY_SECONDS; shift += DAY_SECONDS) {
+    total += intersection(startSec, endSec, winStart + shift, winEnd + shift);
+  }
+  return total;
+}
+
+interface PeriodSeconds {
+  dawn: number;
+  dusk: number;
+  night: number;
+}
+
+/** O(1) 解析：按完整天数 + 至多跨一次午夜的余数区间，计算清晨/黄昏/夜晚重叠秒数。 */
+function autoPeriodSeconds(elapsedSeconds: number, endMs: number): PeriodSeconds {
+  const fullDays = Math.floor(elapsedSeconds / DAY_SECONDS);
+  const remSec = elapsedSeconds - fullDays * DAY_SECONDS;
+  const endSec = localSecondsOfDay(endMs);
+  const startSec = endSec - remSec;
+
+  let dawn = fullDays * (DAWN_END - DAWN_START) + overlapDailyWindow(startSec, endSec, DAWN_START, DAWN_END);
+  let dusk = fullDays * (DUSK_END - DUSK_START) + overlapDailyWindow(startSec, endSec, DUSK_START, DUSK_END);
+  let night = fullDays * ((NIGHT_WINDOWS[0][1] - NIGHT_WINDOWS[0][0])
+    + (NIGHT_WINDOWS[1][1] - NIGHT_WINDOWS[1][0]));
+  for (const [winStart, winEnd] of NIGHT_WINDOWS) {
+    night += overlapDailyWindow(startSec, endSec, winStart, winEnd);
+  }
+
+  return { dawn, dusk, night };
+}
+
+function exposureKeyForBiome(biome: BiomeType): keyof SheepEnvironmentExposure {
+  switch (biome) {
+    case 'stream':
+      return 'stream';
+    case 'wheat':
+      return 'wheat';
+    case 'path':
+      return 'path';
+    default:
+      return 'meadow';
+  }
+}
+
+function isNearLantern(
+  x: number,
+  z: number,
+  spots: ReadonlyArray<{ x: number; z: number }>,
+): boolean {
+  const r2 = LANTERN_INFLUENCE_RADIUS * LANTERN_INFLUENCE_RADIUS;
+  for (const spot of spots) {
+    const dx = spot.x - x;
+    const dz = spot.z - z;
+    if (dx * dx + dz * dz < r2) return true;
+  }
+  return false;
+}
+
+function findDryDropSpot(
+  field: DioramaField,
+  x: number,
+  z: number,
+  rand: () => number,
+): { x: number; z: number } | null {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const angle = rand() * Math.PI * 2;
+    const radius = 0.35 + rand() * 0.5;
+    const px = x + Math.cos(angle) * radius;
+    const pz = z + Math.sin(angle) * radius;
+    if (!field.isInsidePasture(px, pz, 0.45)) continue;
+    if (field.getBiomeAt(px, pz) === 'stream') continue;
+    if (field.getStreamDistance(px, pz) <= 0.78) continue;
+    return { x: px, z: pz };
+  }
+  return null;
+}
+
+function cloneSheep(sheep: SavedSheep): SavedSheep {
+  return { ...sheep, environmentSeconds: cloneExposure(sheep.environmentSeconds) };
+}
+
+/**
+ * 离线时间结算：纯函数，不修改入参 save，返回新的 sheep 快照与新掉落的毛球。
+ */
+export function settleOfflineProgress(
+  save: PastureSaveData,
+  context: OfflineSettlementContext,
+): OfflineSettlementSummary {
+  const nowMs = context.nowMs ?? Date.now();
+  const grassHealthBefore = clamp(finiteNumber(save.grassHealth, 1), 0, 1);
+
+  let elapsedSeconds: number;
+  if (context.elapsedSecondsOverride !== undefined) {
+    const override = finiteNumber(context.elapsedSecondsOverride, 0);
+    elapsedSeconds = clamp(override, 0, MAX_OFFLINE_SECONDS);
+  } else {
+    const raw = (nowMs - finiteNumber(save.savedAt, nowMs)) / 1000;
+    elapsedSeconds = Number.isFinite(raw) && raw > 0 ? Math.min(raw, MAX_OFFLINE_SECONDS) : 0;
+  }
+
+  if (elapsedSeconds < MIN_OFFLINE_SECONDS) {
+    return {
+      applied: false,
+      elapsedSeconds,
+      totalWoolGrowthGained: 0,
+      newDrops: [],
+      grassHealthBefore,
+      grassHealthAfter: grassHealthBefore,
+      updatedSheep: save.sheep.map(cloneSheep),
+    };
+  }
+
+  const mode: TimeMode = context.timeMode ?? 'auto';
+  let dawnSec = 0;
+  let duskSec = 0;
+  let nightSec = 0;
+  if (mode === 'dawn') dawnSec = elapsedSeconds;
+  else if (mode === 'dusk') duskSec = elapsedSeconds;
+  else if (mode === 'night') nightSec = elapsedSeconds;
+  else if (mode === 'auto') {
+    const periods = autoPeriodSeconds(elapsedSeconds, nowMs);
+    dawnSec = periods.dawn;
+    duskSec = periods.dusk;
+    nightSec = periods.night;
+  }
+
+  const updatedSheep: SavedSheep[] = [];
+  const newDrops: SavedWoolBall[] = [];
+  let totalWoolGrowthGained = 0;
+
+  for (const source of save.sheep) {
+    const sheep = cloneSheep(source);
+    const env = sheep.environmentSeconds;
+
+    const biome = context.field.getBiomeAt(sheep.x, sheep.z);
+    env[exposureKeyForBiome(biome)] += elapsedSeconds;
+    env.dawn += dawnSec;
+    env.dusk += duskSec;
+    if (nightSec > 0 && isNearLantern(sheep.x, sheep.z, context.lanternSpots)) {
+      env.nightLantern += nightSec;
+    }
+
+    const beforeWool = clamp(finiteNumber(sheep.woolGrowth, 0), 0, 1);
+    const toFullSec = beforeWool < 0.95 ? (0.95 - beforeWool) / OFFLINE_WOOL_RATE : 0;
+
+    if (elapsedSeconds <= toFullSec) {
+      sheep.woolGrowth = clamp(beforeWool + elapsedSeconds * OFFLINE_WOOL_RATE, 0, 1);
+    } else {
+      const fullSec = elapsedSeconds - toFullSec;
+      sheep.woolGrowth = Math.min(
+        1,
+        Math.max(beforeWool, 0.95) + Math.min(fullSec, 300) * OFFLINE_WOOL_RATE,
+      );
+
+      if (fullSec > 0 && newDrops.length < MAX_OFFLINE_DROPS) {
+        const rand = mulberry32((Math.trunc(sheep.seed) ^ Math.floor(nowMs / 60000)) >>> 0);
+        const expected = fullSec / OFFLINE_DROP_INTERVAL_SECONDS;
+        const base = Math.floor(expected);
+        const fractional = expected - base;
+        let drops = base + (rand() < fractional ? 1 : 0);
+
+        const remainingGlobal = MAX_OFFLINE_DROPS - newDrops.length;
+        const remainingResting = MAX_TOTAL_RESTING_BALLS - save.restingWoolBalls.length - newDrops.length;
+        drops = Math.max(0, Math.min(drops, remainingGlobal, remainingResting));
+
+        const dropsBefore = newDrops.length;
+        for (let i = 0; i < drops; i++) {
+          const spot = findDryDropSpot(context.field, sheep.x, sheep.z, rand);
+          if (!spot) continue;
+          newDrops.push({ x: spot.x, z: spot.z, color: hexColor(sheep.woolColor) });
+        }
+
+        if (newDrops.length > dropsBefore) {
+          sheep.woolGrowth = clamp(sheep.woolGrowth - 0.08, 0.86, 0.96);
+        }
+      }
+    }
+
+    totalWoolGrowthGained += Math.max(0, sheep.woolGrowth - beforeWool);
+    updatedSheep.push(sheep);
+  }
+
+  const grassHealthAfter = clamp(grassHealthBefore + elapsedSeconds / 1800, 0, 1);
+
+  return {
+    applied: true,
+    elapsedSeconds,
+    totalWoolGrowthGained,
+    newDrops,
+    grassHealthBefore,
+    grassHealthAfter,
+    updatedSheep,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* 存档校验 / 清洗                                                      */
+/* ------------------------------------------------------------------ */
+
+function sanitizeSheep(raw: unknown): SavedSheep | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const source = raw as Record<string, unknown>;
+  return {
+    id: nonNegativeInteger(source.id, 0),
+    seed: nonNegativeInteger(source.seed, 0) >>> 0,
+    scale: clampNumber(source.scale, 0.5, 1.6, 1),
+    woolColor: hexColor(source.woolColor),
+    x: finiteNumber(source.x, 0),
+    z: finiteNumber(source.z, 0),
+    yaw: finiteNumber(source.yaw, 0),
+    woolGrowth: clampNumber(source.woolGrowth, 0, 1, 0.55),
+    personality: clampNumber(source.personality, 0, 1, 0.5),
+    breedId: typeof source.breedId === 'string' && source.breedId.length > 0
+      ? source.breedId
+      : 'meadow_classic',
+    lifeStage: source.lifeStage === 'lamb' ? 'lamb' : 'adult',
+    growthProgress: clampNumber(source.growthProgress, 0, 1, 1),
+    environmentSeconds: cloneExposure(
+      source.environmentSeconds && typeof source.environmentSeconds === 'object'
+        ? source.environmentSeconds as Partial<SheepEnvironmentExposure>
+        : undefined,
+    ),
+  };
+}
+
+function sanitizeWoolBall(raw: unknown): SavedWoolBall | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const source = raw as Record<string, unknown>;
+  return {
+    x: finiteNumber(source.x, 0),
+    z: finiteNumber(source.z, 0),
+    color: hexColor(source.color, 0xfdf7ea),
+  };
+}
+
+function sanitizeDecoration(raw: unknown): SavedDecoration | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const source = raw as Record<string, unknown>;
+  if (typeof source.id !== 'string' || typeof source.type !== 'string') return null;
+  return {
+    id: source.id,
+    type: source.type,
+    x: finiteNumber(source.x, 0),
+    z: finiteNumber(source.z, 0),
+    yaw: finiteNumber(source.yaw, 0),
+  };
+}
+
+function sanitizeTimeMode(raw: unknown): TimeMode {
+  return TIME_MODES.includes(raw as TimeMode) ? raw as TimeMode : 'auto';
+}
+
+function sanitizeSave(raw: unknown): PastureSaveData | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const source = raw as Record<string, unknown>;
+  if (source.version !== 1) return null;
+
+  const settingsRaw = source.settings && typeof source.settings === 'object'
+    ? source.settings as Record<string, unknown>
+    : {};
+
+  const sheep: SavedSheep[] = [];
+  if (Array.isArray(source.sheep)) {
+    for (const item of source.sheep) {
+      const sheepData = sanitizeSheep(item);
+      if (sheepData) sheep.push(sheepData);
+    }
+  }
+
+  const restingWoolBalls: SavedWoolBall[] = [];
+  if (Array.isArray(source.restingWoolBalls)) {
+    for (const item of source.restingWoolBalls) {
+      const ball = sanitizeWoolBall(item);
+      if (ball) restingWoolBalls.push(ball);
+    }
+  }
+
+  const decorations: SavedDecoration[] = [];
+  if (Array.isArray(source.decorations)) {
+    for (const item of source.decorations) {
+      const decoration = sanitizeDecoration(item);
+      if (decoration) decorations.push(decoration);
+    }
+  }
+
+  const stage = nonNegativeInteger(source.expansionStage, 1);
+  const expansionStage: 1 | 2 | 3 = stage === 3 ? 3 : stage === 2 ? 2 : 1;
+
+  const savedAt = finiteNumber(source.savedAt, 0);
+
+  return {
+    version: 1,
+    savedAt: savedAt > 0 ? savedAt : Date.now(),
+    totalPlaySeconds: Math.max(0, finiteNumber(source.totalPlaySeconds, 0)),
+    woolCount: nonNegativeInteger(source.woolCount, 0),
+    coins: nonNegativeInteger(source.coins, 0),
+    expansionStage,
+    grassHealth: clampNumber(source.grassHealth, 0, 1, 1),
+    settings: {
+      timeMode: sanitizeTimeMode(settingsRaw.timeMode),
+      powerSave: settingsRaw.powerSave === true,
+    },
+    sheep,
+    restingWoolBalls,
+    decorations,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* 存储：localStorage 主存储 + IndexedDB 异步镜像                        */
+/* ------------------------------------------------------------------ */
+
+const DB_NAME = '108_sheep_save';
+const DB_STORE = 'backups';
+const DB_KEY = 'latest';
+
+export class SaveSystem {
+  constructor(private readonly storageKey: string = SAVE_STORAGE_KEY) {}
+
+  /** 同步读取主存档，严格校验清洗；任何异常都静默返回 null。 */
+  loadSync(): PastureSaveData | null {
+    try {
+      const storage = this.getStorage();
+      if (!storage) return null;
+      const text = storage.getItem(this.storageKey);
+      if (!text) return null;
+      return sanitizeSave(JSON.parse(text));
+    } catch {
+      return null;
+    }
+  }
+
+  /** 同步写入 localStorage，并静默触发 IndexedDB 镜像备份（不阻塞调用方）。 */
+  saveSync(data: PastureSaveData): boolean {
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(data);
+    } catch {
+      return false;
+    }
+
+    let written = false;
+    try {
+      const storage = this.getStorage();
+      if (storage) {
+        storage.setItem(this.storageKey, serialized);
+        written = true;
+      }
+    } catch {
+      written = false;
+    }
+
+    void this.writeBackup(serialized);
+    return written;
+  }
+
+  /** 仅在需要时异步读取 IndexedDB 镜像备份。 */
+  async loadFromIndexedDBBackup(): Promise<PastureSaveData | null> {
+    try {
+      const serialized = await this.readBackup();
+      if (!serialized) return null;
+      return sanitizeSave(JSON.parse(serialized));
+    } catch {
+      return null;
+    }
+  }
+
+  /** 清空主存档与镜像备份。 */
+  clear(): void {
+    try {
+      this.getStorage()?.removeItem(this.storageKey);
+    } catch {
+      // 隐私模式等情况下忽略。
+    }
+    void this.deleteBackup();
+  }
+
+  private getStorage(): Storage | null {
+    try {
+      return typeof window !== 'undefined' ? window.localStorage : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private openDatabase(): Promise<IDBDatabase> {
+    return new Promise((resolve, reject) => {
+      if (typeof indexedDB === 'undefined') {
+        reject(new Error('IndexedDB unavailable'));
+        return;
+      }
+      const request = indexedDB.open(DB_NAME, 1);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(DB_STORE)) db.createObjectStore(DB_STORE);
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error ?? new Error('IndexedDB open failed'));
+    });
+  }
+
+  private async writeBackup(serialized: string): Promise<void> {
+    try {
+      const db = await this.openDatabase();
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(DB_STORE, 'readwrite');
+        tx.objectStore(DB_STORE).put(serialized, DB_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'));
+        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB write aborted'));
+      });
+      db.close();
+    } catch {
+      // 镜像备份失败不影响主存档。
+    }
+  }
+
+  private async readBackup(): Promise<string | null> {
+    const db = await this.openDatabase();
+    try {
+      return await new Promise<string | null>((resolve, reject) => {
+        const tx = db.transaction(DB_STORE, 'readonly');
+        const request = tx.objectStore(DB_STORE).get(DB_KEY);
+        request.onsuccess = () => {
+          const value = request.result;
+          resolve(typeof value === 'string' ? value : null);
+        };
+        request.onerror = () => reject(request.error ?? new Error('IndexedDB read failed'));
+      });
+    } finally {
+      db.close();
+    }
+  }
+
+  private async deleteBackup(): Promise<void> {
+    try {
+      const db = await this.openDatabase();
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(DB_STORE, 'readwrite');
+        tx.objectStore(DB_STORE).delete(DB_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error('IndexedDB delete failed'));
+        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB delete aborted'));
+      });
+      db.close();
+    } catch {
+      // 忽略镜像清理异常。
+    }
+  }
+}

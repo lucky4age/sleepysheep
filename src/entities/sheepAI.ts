@@ -2,6 +2,13 @@ import * as THREE from 'three';
 import { SheepMesh, type SheepAppearance, type SheepExpression, type SheepPoseInput } from './sheepMesh';
 import type { DioramaField } from '../world/diorama';
 import { Spring1D, TACTILE_SNAP_PRESETS } from '../core/spring';
+import {
+  createEmptyExposure,
+  cloneExposure,
+  type SavedSheep,
+  type SheepEnvironmentExposure,
+  type SheepLifeStage,
+} from '../systems/saveSystem';
 
 export type SheepAIState = 'idle' | 'graze' | 'walk' | 'wade' | 'hop';
 
@@ -9,6 +16,9 @@ export interface SheepAgent {
   readonly id: number;
   readonly mesh: SheepMesh;
   readonly woolColor: THREE.ColorRepresentation;
+  /** 程序化外观种子与体型，存档时原样带回。 */
+  readonly seed: number;
+  readonly scale: number;
   x: number;
   z: number;
   yaw: number;
@@ -17,6 +27,10 @@ export interface SheepAgent {
   woolGrowth: number;
   /** true 时暂停 AI 的位置/状态更新，为 Step 1.4 的撸毛/拎起接管预留。 */
   externalControl: boolean;
+  breedId: string;
+  lifeStage: SheepLifeStage;
+  growthProgress: number;
+  environmentSeconds: SheepEnvironmentExposure;
 }
 
 const clamp = THREE.MathUtils.clamp;
@@ -92,10 +106,18 @@ export class SheepFlock {
   private nightFactor = 0;
   /** 路灯坐标引用，避免每帧或每次规划散步时重新分配数组。 */
   private lanternSpots: ReadonlyArray<{ x: number; z: number }> = [];
+  /** 当前锁定的昼夜时段，仅用于按帧累计环境浸润秒数。 */
+  private period: 'dawn' | 'noon' | 'dusk' | 'night' = 'noon';
 
-  constructor(field: DioramaField, count = 7) {
+  constructor(field: DioramaField, count = 7, initialSheep?: readonly SavedSheep[]) {
     this.field = field;
     this.group.name = 'Sheep Flock';
+    if (initialSheep && initialSheep.length > 0) this.restoreFromSave(initialSheep);
+    else this.spawnDefault(count);
+  }
+
+  /** 原有确定性初始生成逻辑：7 只随机布点、外观与初始行为完全保持不变。 */
+  private spawnDefault(count: number): void {
     const total = Math.max(1, Math.floor(count));
     const placed: { x: number; z: number }[] = [];
 
@@ -104,14 +126,16 @@ export class SheepFlock {
       placed.push(point);
 
       const woolColor = WOOL_COLORS[Math.floor(this.random() * WOOL_COLORS.length)];
+      const seed = Math.floor(this.random() * 0xffffffff);
+      const scale = 0.93 + this.random() * 0.14;
       const appearance: SheepAppearance = {
-        seed: Math.floor(this.random() * 0xffffffff),
-        scale: 0.93 + this.random() * 0.14,
+        seed,
+        scale,
         woolColor,
         initialWoolGrowth: 0.35 + this.random() * 0.55,
       };
       const mesh = new SheepMesh(appearance);
-      mesh.root.position.set(point.x, field.getGroundHeight(point.x, point.z), point.z);
+      mesh.root.position.set(point.x, this.field.getGroundHeight(point.x, point.z), point.z);
       mesh.root.rotation.y = this.random() * TAU;
       this.group.add(mesh.root);
 
@@ -119,16 +143,116 @@ export class SheepFlock {
         id: i,
         mesh,
         woolColor,
+        seed,
+        scale,
         x: point.x,
         z: point.z,
         yaw: mesh.root.rotation.y,
         state: 'idle',
         woolGrowth: appearance.initialWoolGrowth ?? 0.55,
         externalControl: false,
+        breedId: 'meadow_classic',
+        lifeStage: 'adult',
+        growthProgress: 1,
+        environmentSeconds: createEmptyExposure(),
       };
       this.agents.push(agent);
       this.runtimes.push(this.createRuntime(agent));
     }
+  }
+
+  /** 从存档逐只恢复小羊；非法坐标静默回退到常规布点。 */
+  private restoreFromSave(initialSheep: readonly SavedSheep[]): void {
+    const placed: { x: number; z: number }[] = [];
+
+    initialSheep.forEach((saved, index) => {
+      let x = Number.isFinite(saved.x) ? saved.x : NaN;
+      let z = Number.isFinite(saved.z) ? saved.z : NaN;
+      if (!Number.isFinite(x) || !Number.isFinite(z) || !this.field.isInsidePasture(x, z, 1.05)) {
+        const point = this.findSpawn(placed, false);
+        x = point.x;
+        z = point.z;
+      }
+      placed.push({ x, z });
+
+      const woolColor = Number.isFinite(saved.woolColor) ? saved.woolColor : WOOL_COLORS[0];
+      const woolGrowth = clamp(Number.isFinite(saved.woolGrowth) ? saved.woolGrowth : 0.55, 0, 1);
+      const scale = Number.isFinite(saved.scale) ? saved.scale : 1;
+      const seed = Number.isFinite(saved.seed) ? saved.seed : Math.floor(this.random() * 0xffffffff);
+      const yaw = Number.isFinite(saved.yaw) ? saved.yaw : this.random() * TAU;
+
+      const mesh = new SheepMesh({ seed, scale, woolColor, initialWoolGrowth: woolGrowth });
+      mesh.root.position.set(x, this.field.getGroundHeight(x, z), z);
+      mesh.root.rotation.y = yaw;
+      mesh.setWoolGrowth(woolGrowth);
+      this.group.add(mesh.root);
+
+      const personality = clamp(Number.isFinite(saved.personality) ? saved.personality : 0.5, 0, 1);
+      const agent: SheepAgent = {
+        id: Number.isFinite(saved.id) ? Math.max(0, Math.round(saved.id)) : index,
+        mesh,
+        woolColor,
+        seed,
+        scale,
+        x,
+        z,
+        yaw,
+        state: 'idle',
+        woolGrowth,
+        externalControl: false,
+        breedId: saved.breedId || 'meadow_classic',
+        lifeStage: saved.lifeStage === 'lamb' ? 'lamb' : 'adult',
+        growthProgress: clamp(Number.isFinite(saved.growthProgress) ? saved.growthProgress : 1, 0, 1),
+        environmentSeconds: cloneExposure(saved.environmentSeconds),
+      };
+      this.agents.push(agent);
+      this.runtimes.push(this.createRuntime(agent, personality));
+    });
+  }
+
+  /** 导出当前每只小羊的存档快照。 */
+  exportState(): SavedSheep[] {
+    return this.agents.map((agent, index) => {
+      const runtime = this.runtimes[index];
+      return {
+        id: agent.id,
+        seed: agent.seed,
+        scale: agent.scale,
+        woolColor: new THREE.Color(agent.woolColor).getHex(),
+        x: agent.x,
+        z: agent.z,
+        yaw: agent.yaw,
+        woolGrowth: clamp(agent.woolGrowth, 0, 1),
+        personality: runtime ? runtime.personality : 0.5,
+        breedId: agent.breedId,
+        lifeStage: agent.lifeStage,
+        growthProgress: agent.growthProgress,
+        environmentSeconds: cloneExposure(agent.environmentSeconds),
+      };
+    });
+  }
+
+  /** 原地区块应用离线结算结果：移动端不重建 mesh，保持画面与交互状态稳定。 */
+  applyOfflineState(updatedSheep: readonly SavedSheep[]): void {
+    const byId = new Map<number, SavedSheep>();
+    for (const sheep of updatedSheep) byId.set(sheep.id, sheep);
+
+    for (const agent of this.agents) {
+      const saved = byId.get(agent.id);
+      if (!saved) continue;
+      const woolGrowth = clamp(saved.woolGrowth, 0, 1);
+      agent.woolGrowth = woolGrowth;
+      agent.mesh.setWoolGrowth(woolGrowth);
+      agent.breedId = saved.breedId || 'meadow_classic';
+      agent.lifeStage = saved.lifeStage === 'lamb' ? 'lamb' : 'adult';
+      agent.growthProgress = clamp(saved.growthProgress, 0, 1);
+      agent.environmentSeconds = cloneExposure(saved.environmentSeconds);
+    }
+  }
+
+  /** 每帧由昼夜系统写入当前时段，供环境浸润秒数累计。 */
+  setPeriodContext(period: 'dawn' | 'noon' | 'dusk' | 'night'): void {
+    this.period = period;
   }
 
   update(dt: number, elapsed: number): void {
@@ -261,10 +385,10 @@ export class SheepFlock {
     return { x: 2.4, z: -1.0 };
   }
 
-  private createRuntime(agent: SheepAgent): SheepRuntime {
+  private createRuntime(agent: SheepAgent, personalityOverride?: number): SheepRuntime {
     const runtime: SheepRuntime = {
       agent,
-      personality: this.random(),
+      personality: personalityOverride ?? this.random(),
       stateTime: 0,
       stateDuration: 0,
       nextLook: 0,
@@ -434,8 +558,27 @@ export class SheepFlock {
     return false;
   }
 
+  /** 按帧累计生境与时段浸润秒数：全部是纯数字加法，不产生对象分配。 */
+  private accumulateEnvironment(agent: SheepAgent, dt: number): void {
+    if (!(dt > 0)) return;
+    const env = agent.environmentSeconds;
+    const biome = this.field.getBiomeAt(agent.x, agent.z);
+    if (biome === 'stream') env.stream += dt;
+    else if (biome === 'wheat') env.wheat += dt;
+    else if (biome === 'path') env.path += dt;
+    else env.meadow += dt;
+
+    if (this.period === 'dawn') env.dawn += dt;
+    else if (this.period === 'dusk') env.dusk += dt;
+    else if (this.period === 'night' && this.isNearLantern(agent.x, agent.z, 3)) {
+      env.nightLantern += dt;
+    }
+  }
+
   private updateAgent(rt: SheepRuntime, dt: number, elapsed: number): void {
     const a = rt.agent;
+
+    this.accumulateEnvironment(a, dt);
 
     if (a.externalControl) {
       // 交互接管期间完全交出位置与姿态控制权，由交互控制器驱动。
