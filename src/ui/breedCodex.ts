@@ -579,6 +579,7 @@ export class BreedCodexPanel {
 
     this.root.addEventListener('click', this.handleOverlayClick);
     document.addEventListener('keydown', this.handleKeyDown);
+    this.maxPastureLimit = options.maxPasture ?? 12;
   }
 
   open(tab: BreedCodexTab = 'codex'): void {
@@ -633,8 +634,15 @@ export class BreedCodexPanel {
     releaseStyle();
   }
 
+  private maxPastureLimit: number;
+
   private maxPasture(): number {
-    return this.options.maxPasture ?? 12;
+    return this.maxPastureLimit;
+  }
+
+  setMaxPasture(max: number): void {
+    this.maxPastureLimit = Math.max(1, Math.round(max));
+    if (this.openFlag) this.refresh();
   }
 
   private discoveredCount(): number {

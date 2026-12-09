@@ -10,7 +10,7 @@ function besidePath(field: DioramaField, x0: number, z0: number): Spot {
     const x = x0 + i * 0.09, z = z0 + j * 0.09;
     const path = field.getPathDistance(x, z);
     if (path < 0.48 || path > 0.80 || field.getStreamDistance(x, z) <= 0.95
-      || !field.isInsidePasture(x, z, 1.35)) continue;
+      || !field.isInsideFullIsland(x, z, 1.35)) continue;
     const cost = Math.hypot(x - x0, z - z0) + 2 * Math.abs(path - 0.64);
     if (cost < score) { score = cost; best = { x, z }; }
   }
@@ -99,13 +99,20 @@ function groundGlow(field: DioramaField, spot: Spot) {
 
 export class PastureLanterns {
   readonly group = new THREE.Group();
+  private readonly field: DioramaField;
   private readonly spots: Spot[];
-  private readonly lamps: { light: THREE.PointLight; disc: ReturnType<typeof groundGlow> }[] = [];
+  private readonly lamps: {
+    lamp: THREE.Object3D;
+    spot: Spot;
+    light: THREE.PointLight;
+    disc: ReturnType<typeof groundGlow>;
+  }[] = [];
   private readonly wick = new THREE.MeshStandardMaterial({
     color: 0xffe5b3, emissive: 0xffc76e, emissiveIntensity: 0, roughness: 0.75,
   });
 
   constructor(field: DioramaField) {
+    this.field = field;
     this.group.name = 'Pasture lanterns';
     this.spots = [[0.45, 0.35], [-3.45, 1.55], [3.45, 0.75]].map(([x, z]) => besidePath(field, x, z));
     // All three silhouettes share the same four meshes and materials.
@@ -137,22 +144,30 @@ export class PastureLanterns {
       lamp.add(light);
       const disc = groundGlow(field, spot);
       this.group.add(lamp, disc);
-      this.lamps.push({ light, disc });
+      this.lamps.push({ lamp, spot, light, disc });
     });
     this.update(0, 0, 0);
   }
 
-  getLanternSpots(): ReadonlyArray<{ x: number; z: number }> { return this.spots; }
+  getLanternSpots(): ReadonlyArray<{ x: number; z: number }> {
+    return this.spots.filter((s) => this.field.getStageMask(s.x, s.z) > 0.35);
+  }
 
   update(_dt: number, elapsed: number, lampGlow: number): void {
     const glow = THREE.MathUtils.clamp(lampGlow, 0, 1);
     this.wick.emissiveIntensity = glow * 3.2;
     for (let i = 0; i < this.lamps.length; i++) {
-      const { light, disc } = this.lamps[i];
+      const { lamp, spot, light, disc } = this.lamps[i];
+      const stageVis = this.field.getStageMask(spot.x, spot.z);
+      lamp.visible = stageVis > 0.02;
+      if (lamp.visible) {
+        lamp.scale.setScalar(Math.max(0.01, stageVis));
+      }
       const breath = 1 + 0.021 * Math.sin(elapsed * 1.7 + i * 2.1) + 0.009 * Math.sin(elapsed * 3.1 + i);
-      light.intensity = glow * breath * 2.4;
-      light.visible = disc.visible = glow > 0;
-      disc.material.uniforms.uGlow.value = glow * breath;
+      const effectiveGlow = glow * stageVis;
+      light.intensity = effectiveGlow * breath * 2.4;
+      light.visible = disc.visible = effectiveGlow > 0.01;
+      disc.material.uniforms.uGlow.value = effectiveGlow * breath;
     }
   }
 

@@ -1,4 +1,7 @@
 import * as THREE from 'three';
+import { Spring1D, TACTILE_SNAP_PRESETS } from '../core/spring';
+
+export type ExpansionStage = 1 | 2 | 3;
 
 export interface WaterLighting {
   sunDirection?: THREE.Vector3;
@@ -15,8 +18,12 @@ export interface DioramaField {
   readonly boundsRadius: number;
   readonly streamHalfWidth: number;
   readonly waterLevel: number;
+  readonly expansionProgress: number;
   getIslandMask(x: number, z: number): number;
   isInsidePasture(x: number, z: number, margin?: number): boolean;
+  /** 不受当前扩张阶段裁剪的原始全岛边界检测，供静态地形初始化使用。 */
+  isInsideFullIsland(x: number, z: number, margin?: number): boolean;
+  getStageMask(x: number, z: number): number;
   getGroundHeight(x: number, z: number): number;
   getStreamCenterX(z: number): number;
   getStreamDistance(x: number, z: number): number;
@@ -147,9 +154,65 @@ function brushMask(edge: number, x: number, z: number): number {
   return clamp(base + grain * 1.65 * base * (1 - base), 0, 1);
 }
 
+/**
+ * 3 阶不规则有机扩张包络（CPU/GLSL 完全一致）：
+ * progress = 1（迷你草甸）→ 2（溪畔牧场）→ 3（完整牧场，返回极大正值完全退化为原岛屿）。
+ */
+export function evaluateStageEnvelope(x: number, z: number, progress: number): number {
+  if (progress >= 2.999) return 100;
+  const p = clamp(progress, 1, 3);
+  let cx: number;
+  let cz: number;
+  let rx: number;
+  let rz: number;
+  if (p <= 2) {
+    const t = smoothstep(p, 1, 2);
+    cx = lerp(1.15, -0.55, t);
+    cz = lerp(0.25, -0.05, t);
+    rx = lerp(4.15, 7.35, t);
+    rz = lerp(3.45, 5.95, t);
+  } else {
+    const t = smoothstep(p, 2, 3);
+    cx = lerp(-0.55, 0.0, t);
+    cz = lerp(-0.05, 0.0, t);
+    rx = lerp(7.35, 16.5, t);
+    rz = lerp(5.95, 14.5, t);
+  }
+  const u = (x - cx) / rx;
+  const v = (z - cz) / rz;
+  const base = (1 - Math.hypot(u, v)) * Math.min(rx, rz);
+  const wave = 0.28 * Math.sin(0.71 * x + 0.63 * z)
+    + 0.16 * Math.cos(1.17 * x - 0.82 * z);
+  return base + wave;
+}
+
+export const STAGE_ENVELOPE_GLSL = /* glsl */ `
+  float dioramaStageEnvelope(vec2 p, float progress) {
+    if (progress >= 2.999) return 100.0;
+    float pr = clamp(progress, 1.0, 3.0);
+    vec2 center;
+    vec2 radii;
+    if (pr <= 2.0) {
+      float t = smoothstep(1.0, 2.0, pr);
+      center = mix(vec2(1.15, 0.25), vec2(-0.55, -0.05), t);
+      radii = mix(vec2(4.15, 3.45), vec2(7.35, 5.95), t);
+    } else {
+      float t = smoothstep(2.0, 3.0, pr);
+      center = mix(vec2(-0.55, -0.05), vec2(0.0, 0.0), t);
+      radii = mix(vec2(7.35, 5.95), vec2(16.5, 14.5), t);
+    }
+    vec2 q = (p - center) / radii;
+    float base = (1.0 - length(q)) * min(radii.x, radii.y);
+    float wave = 0.28 * sin(0.71 * p.x + 0.63 * p.y)
+      + 0.16 * cos(1.17 * p.x - 0.82 * p.y);
+    return base + wave;
+  }
+`;
+
 class SampledDioramaField implements DioramaField {
   readonly streamHalfWidth = STREAM_HALF_WIDTH;
   readonly waterLevel = WATER_LEVEL;
+  private _expansionProgress = 3;
 
   constructor(
     readonly boundsRadius: number,
@@ -158,12 +221,36 @@ class SampledDioramaField implements DioramaField {
     private readonly biomes: THREE.BufferAttribute,
   ) {}
 
+  get expansionProgress(): number {
+    return this._expansionProgress;
+  }
+
+  setExpansionProgress(progress: number): void {
+    this._expansionProgress = clamp(progress, 1, 3);
+  }
+
+  private effectiveEdge(x: number, z: number): number {
+    const raw = this.sample(this.shapes, ISLAND, x, z) ?? -Infinity;
+    if (this._expansionProgress >= 2.999) return raw;
+    return Math.min(raw, evaluateStageEnvelope(x, z, this._expansionProgress));
+  }
+
   getIslandMask(x: number, z: number): number {
-    return brushMask(this.sample(this.shapes, ISLAND, x, z) ?? -Infinity, x, z);
+    return brushMask(this.effectiveEdge(x, z), x, z);
   }
 
   isInsidePasture(x: number, z: number, margin = 0): boolean {
+    return this.effectiveEdge(x, z) >= margin;
+  }
+
+  isInsideFullIsland(x: number, z: number, margin = 0): boolean {
     return (this.sample(this.shapes, ISLAND, x, z) ?? -Infinity) >= margin;
+  }
+
+  getStageMask(x: number, z: number): number {
+    if (this._expansionProgress >= 2.999) return 1;
+    const env = evaluateStageEnvelope(x, z, this._expansionProgress);
+    return smoothstep(env, -0.32, 0.38);
   }
 
   getGroundHeight(x: number, z: number): number {
@@ -356,6 +443,7 @@ function createTerrainMaterial(
   paperColor: THREE.IUniform<THREE.Color>,
   cloudShadows: THREE.IUniform<THREE.Vector4[]>,
   cloudShadowTint: THREE.IUniform<THREE.Color> = { value: new THREE.Color(0x889ab3) },
+  expansionProgress: THREE.IUniform<number> = { value: 3 },
 ): THREE.MeshStandardMaterial {
   const material = new THREE.MeshStandardMaterial({ roughness: 0.92, metalness: 0 });
   const palette = {
@@ -372,6 +460,7 @@ function createTerrainMaterial(
       uPaperColor: paperColor,
       uCloudShadows: cloudShadows,
       uCloudShadowTint: cloudShadowTint,
+      uExpansionProgress: expansionProgress,
     });
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `
@@ -390,16 +479,19 @@ function createTerrainMaterial(
       .replace('#include <common>', `
         #include <common>
         ${FIELD_FRAGMENT}
+        ${STAGE_ENVELOPE_GLSL}
         varying vec2 vDioramaBiome;
         uniform vec3 uPaperColor;
         uniform vec3 uGrassShade, uGrassLight, uSand, uWheat, uHedge, uBed, uBedDeep;
         uniform vec4 uCloudShadows[${MAX_CLOUD_SHADOWS}];
         uniform vec3 uCloudShadowTint;
+        uniform float uExpansionProgress;
       `)
       .replace('#include <color_fragment>', `
         #include <color_fragment>
         vec2 p = vDioramaXZ;
-        float edgeAlpha = dioramaBrushMask(p, vDioramaShape.x);
+        float stagedEdge = min(vDioramaShape.x, dioramaStageEnvelope(p, uExpansionProgress));
+        float edgeAlpha = dioramaBrushMask(p, stagedEdge);
         float washes = 0.55 * dioramaNoise(p * 0.55) + 0.29 * dioramaNoise(p * 1.42 + 12.0)
           + 0.16 * dioramaNoise(p * vec2(3.8, 5.6));
         float fibers = dioramaDetail(p * vec2(13.0, 21.0) + vec2(p.y * 4.0, 0.0));
@@ -471,6 +563,7 @@ function createWaterMaterial(
   time: THREE.IUniform<number>,
   ripples: THREE.IUniform<THREE.Vector4[]>,
   sunDirection = new THREE.Vector3(0, 1, 0),
+  expansionProgress: THREE.IUniform<number> = { value: 3 },
 ): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     transparent: true,
@@ -479,6 +572,7 @@ function createWaterMaterial(
     uniforms: {
       uTime: time,
       uRipples: ripples,
+      uExpansionProgress: expansionProgress,
       uSunDir: { value: sunDirection.clone() },
       uSunGlint: { value: new THREE.Color(0xffefd6).multiplyScalar(4.2) },
       uDeepBlue: { value: new THREE.Color(0x1b6d96) },
@@ -501,7 +595,9 @@ function createWaterMaterial(
     `,
     fragmentShader: /* glsl */ `
       ${FIELD_FRAGMENT}
+      ${STAGE_ENVELOPE_GLSL}
       uniform float uTime;
+      uniform float uExpansionProgress;
       uniform vec4 uRipples[${MAX_WATER_RIPPLES}];
       uniform vec3 uDeepBlue, uShallowBlue, uFoam, uSkyColor, uSunDir, uSunGlint;
       varying vec3 vWaterWorldPos;
@@ -541,7 +637,8 @@ function createWaterMaterial(
         vec2 p = vDioramaXZ;
         float side = vDioramaShape.y / vDioramaShape.z;
         float channel = abs(side);
-        float island = dioramaBrushMask(p, vDioramaShape.x);
+        float stagedEdge = min(vDioramaShape.x, dioramaStageEnvelope(p, uExpansionProgress));
+        float island = dioramaBrushMask(p, stagedEdge);
         float flow = p.y - uTime * 0.43;
         vec2 along = vec2(side, flow);
         float curls = dioramaNoise(along * vec2(2.5, 1.7));
@@ -603,8 +700,15 @@ export class PastureDiorama {
   readonly terrainMesh: THREE.Mesh<THREE.PlaneGeometry, THREE.MeshStandardMaterial>;
   readonly waterMesh: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
 
+  private readonly sampledField: SampledDioramaField;
   private readonly paperColor = { value: new THREE.Color(DEFAULT_PAPER) };
   private readonly time = { value: 0 };
+  private readonly expansionProgressUniform = { value: 3 };
+  private readonly expansionSpring = new Spring1D(3, {
+    ...TACTILE_SNAP_PRESETS.gentle,
+    stiffness: 26,
+    damping: 9.2,
+  });
   private readonly waterRipples = {
     value: Array.from({ length: MAX_WATER_RIPPLES }, () => new THREE.Vector4(0, 0, -10, 0)),
   };
@@ -614,18 +718,37 @@ export class PastureDiorama {
   private readonly cloudShadowTint = { value: new THREE.Color(0x889ab3) };
   private rippleCursor = 0;
 
-  constructor(options?: { paperColor?: THREE.ColorRepresentation; sunDirection?: THREE.Vector3 }) {
+  constructor(options?: {
+    paperColor?: THREE.ColorRepresentation;
+    sunDirection?: THREE.Vector3;
+    initialStage?: ExpansionStage;
+  }) {
     if (options?.paperColor !== undefined) this.setPaperColor(options.paperColor);
     const { geometry, field } = buildTerrain();
+    this.sampledField = field as SampledDioramaField;
     this.field = field;
+    const startStage = options?.initialStage ?? 3;
+    this.expansionSpring.snapTo(startStage);
+    this.expansionProgressUniform.value = startStage;
+    this.sampledField.setExpansionProgress(startStage);
     this.terrainMesh = new THREE.Mesh(
       geometry,
-      createTerrainMaterial(this.paperColor, this.cloudShadows, this.cloudShadowTint),
+      createTerrainMaterial(
+        this.paperColor,
+        this.cloudShadows,
+        this.cloudShadowTint,
+        this.expansionProgressUniform,
+      ),
     );
     this.terrainMesh.receiveShadow = true;
     this.waterMesh = new THREE.Mesh(
       buildWater(geometry),
-      createWaterMaterial(this.time, this.waterRipples, options?.sunDirection),
+      createWaterMaterial(
+        this.time,
+        this.waterRipples,
+        options?.sunDirection,
+        this.expansionProgressUniform,
+      ),
     );
     this.waterMesh.userData.skipAO = true;
     this.group.name = 'Spring Blossom Creek Pasture';
@@ -634,8 +757,29 @@ export class PastureDiorama {
     this.group.add(this.terrainMesh, this.waterMesh);
   }
 
-  update(_dt: number, elapsed: number): void {
+  getExpansionProgressUniform(): THREE.IUniform<number> {
+    return this.expansionProgressUniform;
+  }
+
+  setExpansionStage(stage: ExpansionStage, instant = false): void {
+    const target = clamp(stage, 1, 3);
+    if (instant) {
+      this.expansionSpring.snapTo(target);
+      this.expansionProgressUniform.value = target;
+      this.sampledField.setExpansionProgress(target);
+    } else {
+      this.expansionSpring.setTarget(target);
+    }
+  }
+
+  update(dt: number, elapsed: number): void {
     this.time.value = elapsed;
+    if (!this.expansionSpring.isSettled()) {
+      this.expansionSpring.step(dt);
+      const val = clamp(this.expansionSpring.value, 1, 3);
+      this.expansionProgressUniform.value = val;
+      this.sampledField.setExpansionProgress(val);
+    }
   }
 
   /** 在小溪附近触发一圈柔和扩散的水面涟漪/涉水尾流。 */

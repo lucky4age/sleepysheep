@@ -1,0 +1,574 @@
+import * as THREE from 'three';
+import type { DioramaField } from '../world/diorama';
+import type {
+  DecorationPreview,
+  PastureDecorations,
+  PlacedDecorationHandle,
+} from '../world/decorations';
+import { getDecorationCatalogItem, type DecorationType } from '../systems/progression';
+
+export interface DecorationPlacementOptions {
+  domElement: HTMLElement;
+  camera: THREE.Camera;
+  scene: THREE.Scene;
+  field: DioramaField;
+  decorations: PastureDecorations;
+  /** 固定禁止重叠的锚点（例如默认路灯、心愿看板、园艺推车坐标） */
+  getFixedObstacles: () => ReadonlyArray<{ x: number; z: number; radius?: number }>;
+  /** 当新装饰物成功落地时回调（由 main.ts 扣减库存、触发草浪、存档） */
+  onPlaceNew: (type: DecorationType, x: number, z: number, yaw: number) => void;
+  /** 当已摆放装饰物被移到新位置落地时回调 */
+  onMoveExisting: (id: string, x: number, z: number) => void;
+  /** 当已摆放装饰物被拖出牧场边界松手收回时回调（由 main.ts 返还库存、存档） */
+  onRecallExisting: (id: string, type: DecorationType) => void;
+  /** 取消新摆放模式（例如右键或 Esc） */
+  onCancelPlacement?: () => void;
+}
+
+type DragMode = 'charging' | 'lifted' | 'returning';
+
+interface ActiveDrag {
+  id: string;
+  type: DecorationType;
+  pointerId: number;
+  mode: DragMode;
+  startedAt: number;
+  lastClientX: number;
+  lastClientY: number;
+  originX: number;
+  originZ: number;
+  returnFromX: number;
+  returnFromZ: number;
+  returnElapsed: number;
+}
+
+interface PlacementState {
+  type: DecorationType;
+  preview: DecorationPreview;
+  yaw: number;
+  x: number;
+  z: number;
+  valid: boolean;
+}
+
+const HOLD_SECONDS = 0.5;
+const RETURN_SECONDS = 0.34;
+const PILL_ID = 'decoration-placement-hint';
+const STYLE_ID = 'decoration-placement-style';
+
+const STYLE = `
+#${PILL_ID} {
+  position: fixed;
+  left: 50%;
+  bottom: 78px;
+  z-index: 26;
+  display: flex;
+  align-items: center;
+  padding: 9px 16px;
+  box-sizing: border-box;
+  border-radius: 999px;
+  background: rgba(255, 251, 243, 0.92);
+  color: #7a6753;
+  font-family: ui-rounded, 'Nunito', 'Quicksand', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  box-shadow: 0 10px 26px rgba(92, 74, 58, 0.16);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(-50%, 8px);
+  transition: opacity 200ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+#${PILL_ID}.dp-visible {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+`;
+
+const clamp = THREE.MathUtils.clamp;
+const lerp = THREE.MathUtils.lerp;
+
+/**
+ * 装饰物摆放与搬家控制器：
+ * - 从园艺小推车进入摆放模式，预览随指针实时贴地，合法落点呈现绿色薄环；
+ * - 已摆放装饰物长按 0.5s 蓄力轻颤后浮起跟随鼠标，松手落位；
+ * - 拖出牧场边界松手则优雅收回，落在水面/障碍等非法位置则平滑弹回原位。
+ */
+export class DecorationPlacementController {
+  private readonly options: DecorationPlacementOptions;
+  private readonly ray = new THREE.Raycaster();
+  private readonly plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -0.2);
+  private readonly ndc = new THREE.Vector2();
+  private readonly point = new THREE.Vector3();
+  private readonly cameraWorld = new THREE.Vector3();
+  private readonly events = new AbortController();
+
+  private placement: PlacementState | null = null;
+  private drag: ActiveDrag | null = null;
+  private pill: HTMLDivElement | null = null;
+  private lastClientX = 0;
+  private lastClientY = 0;
+  private disposed = false;
+
+  constructor(options: DecorationPlacementOptions) {
+    this.options = options;
+    acquireStyle();
+
+    const { domElement } = options;
+    const listener = { signal: this.events.signal };
+    domElement.addEventListener('pointerdown', this.handlePointerDown, { ...listener, capture: true });
+    domElement.addEventListener('pointermove', this.handlePointerMove, { ...listener, capture: true });
+    domElement.addEventListener('contextmenu', this.handleContextMenu, listener);
+    window.addEventListener('pointerup', this.handlePointerUp, listener);
+    window.addEventListener('pointercancel', this.handlePointerCancel, listener);
+    window.addEventListener('keydown', this.handleKeyDown, listener);
+    window.addEventListener('blur', this.handleBlur, listener);
+
+    const rect = domElement.getBoundingClientRect();
+    this.lastClientX = rect.left + rect.width / 2;
+    this.lastClientY = rect.top + rect.height / 2;
+  }
+
+  /** 校验某类装饰物能否落在指定坐标（忽略 ignoreId 对应的已摆放装饰物）。 */
+  isValidPlacement(type: DecorationType, x: number, z: number, ignoreId?: string): boolean {
+    const { field, decorations } = this.options;
+    if (!field.isInsidePasture(x, z, 0.55)) return false;
+    if (field.getStreamDistance(x, z) <= field.streamHalfWidth + 0.52) return false;
+    if (field.getPathDistance(x, z) <= 0.42) return false;
+
+    const item = getDecorationCatalogItem(type);
+    for (const obstacle of this.options.getFixedObstacles()) {
+      if (Math.hypot(x - obstacle.x, z - obstacle.z)
+        < (obstacle.radius ?? 0.72) + item.footprintRadius * 0.65) {
+        return false;
+      }
+    }
+
+    for (const other of decorations.getAll()) {
+      if (other.id === ignoreId) continue;
+      if (Math.hypot(x - other.x, z - other.z)
+        < (other.footprintRadius + item.footprintRadius) * 0.72) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /** 从园艺小推车进入新摆放模式，显示底部克制提示胶囊与半透明预览。 */
+  startPlacement(type: DecorationType): void {
+    if (this.disposed || this.drag) return;
+    this.clearPlacement(false);
+
+    const preview = this.options.decorations.createPreview(type);
+    const placement: PlacementState = {
+      type,
+      preview,
+      yaw: 0,
+      x: 0,
+      z: 0,
+      valid: false,
+    };
+    this.placement = placement;
+    preview.group.name = `DecorationPlacement:${type}`;
+    this.options.scene.add(preview.group);
+
+    this.showPill();
+    this.options.domElement.style.cursor = 'crosshair';
+    this.refreshPlacementAim(this.lastClientX, this.lastClientY);
+  }
+
+  isPlacing(): boolean {
+    return this.placement !== null;
+  }
+
+  /** 当前是否正在摆放预览，或正在蓄力 / 拖拽 / 回弹已摆放装饰物。 */
+  isBusy(): boolean {
+    return this.placement !== null || this.drag !== null;
+  }
+
+  /** 取消新摆放模式（不处理已摆放装饰物的拖拽）。 */
+  cancelPlacement(): void {
+    if (!this.placement) return;
+    this.clearPlacement(true);
+  }
+
+  /** 查询射线命中的已摆放装饰物，供 pointer / camera 控制器解耦调用。 */
+  hitDecorationAtRay(ray: THREE.Raycaster): PlacedDecorationHandle | null {
+    const meshes: THREE.Object3D[] = [];
+    const lookup = new Map<THREE.Object3D, PlacedDecorationHandle>();
+    for (const handle of this.options.decorations.getAll()) {
+      for (const mesh of handle.hitMeshes) {
+        meshes.push(mesh);
+        lookup.set(mesh, handle);
+      }
+    }
+    if (meshes.length === 0) return null;
+
+    const hit = ray.intersectObjects(meshes, false)[0];
+    if (!hit) return null;
+    return lookup.get(hit.object) ?? null;
+  }
+
+  /**
+   * 若本次指针按在已摆放装饰物上则接管：进入 0.5s 蓄力，返回 true；
+   * 否则返回 false，让 pointer 控制器继续处理羊群 / 毛球 / 地面。
+   */
+  tryBeginExistingPointerDown(event: PointerEvent, ray: THREE.Raycaster): boolean {
+    if (this.disposed || this.placement || this.drag) return false;
+    if (event.button !== 0 || !event.isPrimary) return false;
+
+    const handle = this.hitDecorationAtRay(ray);
+    if (!handle) return false;
+
+    this.drag = {
+      id: handle.id,
+      type: handle.type,
+      pointerId: event.pointerId,
+      mode: 'charging',
+      startedAt: performance.now(),
+      lastClientX: event.clientX,
+      lastClientY: event.clientY,
+      originX: handle.x,
+      originZ: handle.z,
+      returnFromX: handle.x,
+      returnFromZ: handle.z,
+      returnElapsed: 0,
+    };
+    this.lastClientX = event.clientX;
+    this.lastClientY = event.clientY;
+    this.options.decorations.setDecorationMotion(handle.id, { charge: 0, lifted: false });
+    this.capturePointer(event.pointerId);
+    this.options.domElement.style.cursor = 'grab';
+    return true;
+  }
+
+  update(dt: number): void {
+    const drag = this.drag;
+    if (!drag) return;
+
+    if (drag.mode === 'charging') {
+      const progress = clamp((performance.now() - drag.startedAt) / (HOLD_SECONDS * 1000), 0, 1);
+      this.options.decorations.setDecorationMotion(drag.id, { charge: progress });
+      if (progress >= 1) {
+        drag.mode = 'lifted';
+        this.options.decorations.setDecorationMotion(drag.id, { lifted: true, charge: 0 });
+        this.options.domElement.style.cursor = 'grabbing';
+        this.moveLiftedToClient(drag.lastClientX, drag.lastClientY);
+      }
+    } else if (drag.mode === 'returning') {
+      drag.returnElapsed += dt;
+      const t = clamp(drag.returnElapsed / RETURN_SECONDS, 0, 1);
+      const eased = t * t * (3 - 2 * t);
+      this.options.decorations.setDecorationPosition(
+        drag.id,
+        lerp(drag.returnFromX, drag.originX, eased),
+        lerp(drag.returnFromZ, drag.originZ, eased),
+      );
+      if (t >= 1) {
+        this.options.decorations.setDecorationMotion(drag.id, {
+          lifted: false,
+          charge: 0,
+          bounceDrop: true,
+        });
+        this.endDrag();
+      }
+    }
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.clearPlacement(false);
+    if (this.drag) {
+      this.options.decorations.setDecorationPosition(this.drag.id, this.drag.originX, this.drag.originZ);
+      this.options.decorations.setDecorationMotion(this.drag.id, { lifted: false, charge: 0 });
+      this.endDrag();
+    }
+    this.events.abort();
+    this.options.domElement.style.cursor = '';
+    releaseStyle();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 摆放预览                                                            */
+  /* ------------------------------------------------------------------ */
+
+  private refreshPlacementAim(clientX: number, clientY: number): void {
+    const placement = this.placement;
+    if (!placement) return;
+    const ground = this.groundPointFromClient(clientX, clientY);
+    if (!ground) return;
+
+    this.lastClientX = clientX;
+    this.lastClientY = clientY;
+    placement.x = ground.x;
+    placement.z = ground.z;
+    placement.valid = this.isValidPlacement(placement.type, ground.x, ground.z);
+
+    // 预览与最终摆放同向：正面朝向镜头，落位后不会突兀转向。
+    this.options.camera.getWorldPosition(this.cameraWorld);
+    placement.yaw = Math.atan2(this.cameraWorld.x - ground.x, this.cameraWorld.z - ground.z);
+
+    const y = this.options.field.getGroundHeight(ground.x, ground.z);
+    placement.preview.group.rotation.y = placement.yaw;
+    placement.preview.setPosition(ground.x, y, ground.z);
+    placement.preview.setValid(placement.valid);
+  }
+
+  private placeAtCurrentAim(clientX: number, clientY: number): void {
+    const placement = this.placement;
+    if (!placement) return;
+    this.refreshPlacementAim(clientX, clientY);
+    if (!placement.valid) return;
+
+    const { type, x, z, yaw } = placement;
+    this.clearPlacement(false);
+    this.options.onPlaceNew(type, x, z, yaw);
+  }
+
+  private clearPlacement(notify: boolean): void {
+    const placement = this.placement;
+    if (!placement) return;
+    this.placement = null;
+    placement.preview.dispose();
+    this.hidePill();
+    this.options.domElement.style.cursor = '';
+    if (notify) this.options.onCancelPlacement?.();
+  }
+
+  private showPill(): void {
+    if (this.pill) return;
+    const pill = document.createElement('div');
+    pill.id = PILL_ID;
+    pill.textContent = '点击草地摆放 · 右键或 Esc 取消';
+    pill.setAttribute('aria-hidden', 'true');
+    document.body.appendChild(pill);
+    this.pill = pill;
+    requestAnimationFrame(() => {
+      if (this.pill === pill) pill.classList.add('dp-visible');
+    });
+  }
+
+  private hidePill(): void {
+    const pill = this.pill;
+    if (!pill) return;
+    this.pill = null;
+    pill.remove();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 已摆放装饰物：蓄力拎起 / 跟随 / 落位 / 收回                         */
+  /* ------------------------------------------------------------------ */
+
+  private moveLiftedToClient(clientX: number, clientY: number): void {
+    const drag = this.drag;
+    if (!drag || drag.mode !== 'lifted') return;
+    const ground = this.groundPointFromClient(clientX, clientY);
+    if (!ground) return;
+    drag.lastClientX = clientX;
+    drag.lastClientY = clientY;
+    this.options.decorations.setDecorationPosition(drag.id, ground.x, ground.z);
+  }
+
+  private dropLifted(clientX: number, clientY: number): void {
+    const drag = this.drag;
+    if (!drag) return;
+
+    const ground = this.groundPointFromClient(clientX, clientY);
+    if (!ground) {
+      this.beginReturnToOrigin(drag);
+      return;
+    }
+
+    const { field, decorations } = this.options;
+    const { x, z } = ground;
+
+    // 拖出当前牧场边界松手：优雅收回推车（返还库存）。
+    if (!field.isInsidePasture(x, z, 0.15)) {
+      decorations.removeDecoration(drag.id);
+      this.endDrag();
+      this.options.onRecallExisting(drag.id, drag.type);
+      return;
+    }
+
+    // 落在水面 / 小路 / 障碍物等非法位置：平滑弹回原位，不打断玩家。
+    if (!this.isValidPlacement(drag.type, x, z, drag.id)) {
+      this.beginReturnToOrigin(drag);
+      return;
+    }
+
+    decorations.setDecorationPosition(drag.id, x, z);
+    decorations.setDecorationMotion(drag.id, {
+      lifted: false,
+      charge: 0,
+      bounceDrop: true,
+    });
+    this.endDrag();
+    this.options.onMoveExisting(drag.id, x, z);
+  }
+
+  private beginReturnToOrigin(drag: ActiveDrag): void {
+    const handle = this.options.decorations.getById(drag.id);
+    drag.mode = 'returning';
+    drag.returnElapsed = 0;
+    drag.returnFromX = handle?.x ?? drag.originX;
+    drag.returnFromZ = handle?.z ?? drag.originZ;
+    this.options.decorations.setDecorationMotion(drag.id, { lifted: true, charge: 0 });
+    this.options.domElement.style.cursor = '';
+  }
+
+  private cancelDrag(): void {
+    const drag = this.drag;
+    if (!drag) return;
+    // 回弹途中保持动画完成，避免装饰物停在半路。
+    if (drag.mode === 'returning') return;
+    if (drag.mode === 'lifted') {
+      this.beginReturnToOrigin(drag);
+      return;
+    }
+    this.options.decorations.setDecorationMotion(drag.id, { lifted: false, charge: 0 });
+    this.endDrag();
+  }
+
+  private endDrag(): void {
+    const drag = this.drag;
+    if (!drag) return;
+    this.drag = null;
+    this.releasePointer(drag.pointerId);
+    this.options.domElement.style.cursor = '';
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 射线与指针工具                                                      */
+  /* ------------------------------------------------------------------ */
+
+  private groundPointFromClient(clientX: number, clientY: number): { x: number; z: number } | null {
+    const { domElement, camera } = this.options;
+    const rect = domElement.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+
+    this.ndc.set(
+      2 * (clientX - rect.left) / rect.width - 1,
+      1 - 2 * (clientY - rect.top) / rect.height,
+    );
+    camera.updateWorldMatrix(true, false);
+    this.ray.setFromCamera(this.ndc, camera);
+    this.plane.constant = -0.2;
+    if (!this.ray.ray.intersectPlane(this.plane, this.point)) return null;
+    return { x: this.point.x, z: this.point.z };
+  }
+
+  private capturePointer(pointerId: number): void {
+    try {
+      this.options.domElement.setPointerCapture(pointerId);
+    } catch {
+      // 指针可能已释放（触屏快速抬起），忽略即可。
+    }
+  }
+
+  private releasePointer(pointerId: number): void {
+    const element = this.options.domElement;
+    try {
+      if (element.hasPointerCapture(pointerId)) element.releasePointerCapture(pointerId);
+    } catch {
+      // 已由浏览器自动释放。
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* 事件                                                                */
+  /* ------------------------------------------------------------------ */
+
+  private readonly handlePointerDown = (event: PointerEvent): void => {
+    if (!this.placement || this.disposed) return;
+    if (event.button !== 0 || !event.isPrimary) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    this.placeAtCurrentAim(event.clientX, event.clientY);
+  };
+
+  private readonly handlePointerMove = (event: PointerEvent): void => {
+    if (this.disposed) return;
+    if (this.placement) {
+      this.refreshPlacementAim(event.clientX, event.clientY);
+      return;
+    }
+    const drag = this.drag;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (drag.mode === 'charging') {
+      drag.lastClientX = event.clientX;
+      drag.lastClientY = event.clientY;
+    } else if (drag.mode === 'lifted') {
+      this.moveLiftedToClient(event.clientX, event.clientY);
+    }
+  };
+
+  private readonly handlePointerUp = (event: PointerEvent): void => {
+    const drag = this.drag;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    if (drag.mode === 'charging') {
+      this.options.decorations.setDecorationMotion(drag.id, { lifted: false, charge: 0 });
+      this.endDrag();
+    } else if (drag.mode === 'lifted') {
+      this.dropLifted(event.clientX, event.clientY);
+    }
+  };
+
+  private readonly handlePointerCancel = (event: PointerEvent): void => {
+    const drag = this.drag;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    this.cancelDrag();
+  };
+
+  private readonly handleContextMenu = (event: MouseEvent): void => {
+    if (!this.placement && !this.drag) return;
+    event.preventDefault();
+    if (this.placement) this.cancelPlacement();
+    else this.cancelDrag();
+  };
+
+  private readonly handleKeyDown = (event: KeyboardEvent): void => {
+    if (event.key !== 'Escape') return;
+    if (this.placement) {
+      event.preventDefault();
+      this.cancelPlacement();
+    } else if (this.drag) {
+      event.preventDefault();
+      this.cancelDrag();
+    }
+  };
+
+  private readonly handleBlur = (): void => {
+    if (this.placement) this.cancelPlacement();
+    else if (this.drag) this.cancelDrag();
+  };
+}
+
+let styleUsers = 0;
+let styleElement: HTMLStyleElement | null = null;
+
+function acquireStyle(): void {
+  styleUsers += 1;
+  if (styleElement) return;
+  const existing = document.getElementById(STYLE_ID);
+  if (existing instanceof HTMLStyleElement) {
+    styleElement = existing;
+    return;
+  }
+  const style = document.createElement('style');
+  style.id = STYLE_ID;
+  style.textContent = STYLE;
+  document.head.appendChild(style);
+  styleElement = style;
+}
+
+function releaseStyle(): void {
+  styleUsers = Math.max(0, styleUsers - 1);
+  if (styleUsers > 0 || !styleElement) return;
+  styleElement.remove();
+  styleElement = null;
+}

@@ -9,15 +9,32 @@ import { DayNightSystem, type DayNightFrame, type TimeMode } from './world/dayNi
 import { PastureLanterns } from './world/lanterns';
 import { PastureProps } from './world/props';
 import { WindTrails } from './world/windTrails';
+import { WorldEntries, type WorldEntryId } from './world/worldEntries';
+import { PastureDecorations } from './world/decorations';
 import { SheepFlock } from './entities/sheepAI';
 import { setSheepSunDirection } from './entities/sheepMesh';
 import { WoolBallSystem } from './entities/woolBall';
 import { PasturePointerController } from './interaction/pointer';
+import { DecorationPlacementController } from './interaction/placement';
 import { CornerControls } from './ui/cornerControls';
 import { BreedCodexPanel } from './ui/breedCodex';
 import { SheepToolbar } from './ui/sheepToolbar';
 import { TransientWoolHud } from './ui/transientHud';
+import { WorldPanels, type WorldPanelKind } from './ui/worldPanels';
 import type { SheepTraitId } from './entities/sheepBreeds';
+import {
+  WOOL_TO_COINS_RATE,
+  canFulfillWoolWish,
+  createInitialWishes,
+  evaluateExpansion,
+  findEligibleSheepForWish,
+  getDecorationCatalogItem,
+  getStageConfig,
+  replenishWishes,
+  type DecorationType,
+  type ExpansionStage,
+  type ResidentWish,
+} from './systems/progression';
 import {
   SaveSystem,
   MIN_OFFLINE_SECONDS,
@@ -261,6 +278,18 @@ interface SheepDebug {
   previewAllBreeds: () => void;
   openCodex: (tab?: 'codex' | 'cloud') => void;
   getDiscoveredBreeds: () => string[];
+  openWorldPanel: (kind: WorldPanelKind, wishTab?: 'wishes' | 'expansion') => void;
+  setExpansionStage: (stage: ExpansionStage, instant?: boolean) => void;
+  addCoins: (amount: number) => void;
+  addWool: (amount: number) => void;
+  getEconomyState: () => {
+    woolCount: number;
+    coins: number;
+    expansionStage: ExpansionStage;
+    completedWishCount: number;
+    placedDecorationCount: number;
+    inventory: Partial<Record<DecorationType, number>>;
+  };
 }
 
 declare global {
@@ -280,29 +309,37 @@ const loadedSave = saveSystem.loadSync();
 const initialTimeMode: TimeMode = loadedSave?.settings.timeMode ?? 'auto';
 const initialPowerSave = loadedSave?.settings.powerSave ?? false;
 let coins = loadedSave?.coins ?? 0;
-let expansionStage: 1 | 2 | 3 = loadedSave?.expansionStage ?? 1;
+let expansionStage: ExpansionStage = loadedSave?.expansionStage ?? 1;
 let grassHealth = loadedSave?.grassHealth ?? 1;
 let totalPlaySeconds = loadedSave?.totalPlaySeconds ?? 0;
-const savedDecorations = loadedSave?.decorations ? loadedSave.decorations.map((d) => ({ ...d })) : [];
+let completedWishCount = loadedSave?.completedWishCount ?? 0;
+const decorationInventory: Partial<Record<DecorationType, number>> = {
+  ...(loadedSave?.decorationInventory ?? {}),
+};
 const discoveredBreeds = new Set<string>(
   loadedSave?.discoveredBreeds?.length ? loadedSave.discoveredBreeds : ['meadow_classic'],
 );
+let activeWishes: ResidentWish[] = loadedSave?.wishes?.length
+  ? loadedSave.wishes.map((w) => ({ ...w }))
+  : createInitialWishes();
 const cloudPasture: SavedSheep[] = (loadedSave?.cloudPasture ?? []).map((sheep) => ({
   ...sheep,
   environmentSeconds: { ...sheep.environmentSeconds },
 }));
+const initialStageConfig = getStageConfig(expansionStage);
 
 const engine = new Engine({ container: app, powerSave: initialPowerSave });
 let pointerController: PasturePointerController | null = null;
 let codexPanel: BreedCodexPanel | null = null;
+let worldPanels: WorldPanels | null = null;
 const pastureCamera = new PastureCamera({
   domElement: engine.domElement,
   aspect: Math.max(1, app.clientWidth) / Math.max(1, app.clientHeight),
-  defaultDistance: 17.5,
+  defaultDistance: initialStageConfig.defaultCameraDistance,
   minDistance: 3.2,
   maxDistance: 28,
   minElevationDeg: 8,
-  panBounds: { minX: -7, maxX: 7, minZ: -5.5, maxZ: 5.5 },
+  panBounds: initialStageConfig.panBounds,
   canStartOrbit: (event) => pointerController?.canStartOrbit(event) ?? true,
 });
 
@@ -351,10 +388,15 @@ engine.scene.add(sun.target);
 const diorama = new PastureDiorama({
   paperColor: initialFrame.paperColor,
   sunDirection: initialFrame.lightDirection,
+  initialStage: expansionStage,
 });
 engine.scene.add(diorama.group);
 
-const props = new PastureProps(diorama.field, environmentTarget.texture);
+const props = new PastureProps(
+  diorama.field,
+  environmentTarget.texture,
+  diorama.getExpansionProgressUniform(),
+);
 props.setSunDirection(initialFrame.lightDirection);
 if (initialPowerSave) props.setGrassDensityScale(0.55);
 diorama.setCloudShadows(props.getCloudShadows());
@@ -363,7 +405,29 @@ engine.scene.add(props.group);
 
 const lanterns = new PastureLanterns(diorama.field);
 engine.scene.add(lanterns.group);
-const lanternSpots = lanterns.getLanternSpots();
+
+const worldEntries = new WorldEntries(diorama.field, lanterns.getLanternSpots());
+engine.scene.add(worldEntries.group);
+const syncWishNotes = () => {
+  worldEntries.setWishNoteTints(activeWishes.map((w) => w.noteTint));
+};
+syncWishNotes();
+
+const decorations = new PastureDecorations(diorama.field, loadedSave?.decorations ?? []);
+engine.scene.add(decorations.group);
+
+const getAllLanternSpots = () => [
+  ...lanterns.getLanternSpots(),
+  ...decorations.getLanternSpots(),
+];
+const getAllSakuraSpots = () => [
+  ...props.getSakuraSpots(),
+  ...decorations.getSakuraSpots(),
+];
+const getAllDaisySpots = () => [
+  ...props.getDaisySpots(),
+  ...decorations.getDaisySpots(),
+];
 
 const windTrails = new WindTrails(diorama.field);
 if (initialPowerSave) windTrails.setPowerSave(true);
@@ -374,9 +438,9 @@ let startupSettlement: OfflineSettlementSummary | null = null;
 if (loadedSave) {
   startupSettlement = settleOfflineProgress(loadedSave, {
     field: diorama.field,
-    lanternSpots,
-    sakuraSpots: props.getSakuraSpots(),
-    daisySpots: props.getDaisySpots(),
+    lanternSpots: getAllLanternSpots(),
+    sakuraSpots: getAllSakuraSpots(),
+    daisySpots: getAllDaisySpots(),
     cloudActive: true,
     timeMode: initialTimeMode,
   });
@@ -389,17 +453,20 @@ if (loadedSave) {
 setSheepSunDirection(initialFrame.lightDirection);
 const flock = new SheepFlock(
   diorama.field,
-  7,
+  initialStageConfig.maxSheep,
   loadedSave
     ? (startupSettlement?.applied ? startupSettlement.updatedSheep : loadedSave.sheep)
     : undefined,
 );
 engine.scene.add(flock.group);
-flock.setEnvironmentSpots({
-  sakura: props.getSakuraSpots(),
-  daisy: props.getDaisySpots(),
-  cloudShadows: props.getCloudShadows(),
-});
+const syncEnvironmentSpots = () => {
+  flock.setEnvironmentSpots({
+    sakura: getAllSakuraSpots(),
+    daisy: getAllDaisySpots(),
+    cloudShadows: props.getCloudShadows(),
+  });
+};
+syncEnvironmentSpots();
 if (!loadedSave) {
   // 首局：把默认在场成年羊的品种计入已发现图鉴。
   for (const agent of flock.agents) {
@@ -452,6 +519,58 @@ const sheepToolbar = new SheepToolbar({
   },
 });
 
+let nextDecoSeq = 1;
+const createDecorationId = (type: DecorationType): string =>
+  `${type}-${Date.now().toString(36)}-${nextDecoSeq++}`;
+
+const placementController = new DecorationPlacementController({
+  domElement: engine.domElement,
+  camera: pastureCamera.camera,
+  scene: engine.scene,
+  field: diorama.field,
+  decorations,
+  getFixedObstacles: () => [
+    ...lanterns.getLanternSpots().map((s) => ({ x: s.x, z: s.z, radius: 0.65 })),
+    { ...worldEntries.getSpot('wish_board'), radius: 0.92 },
+    { ...worldEntries.getSpot('garden_cart'), radius: 0.92 },
+  ],
+  onPlaceNew: (type, x, z, yaw) => {
+    const owned = decorationInventory[type] ?? 0;
+    if (owned <= 0) return;
+    if (owned <= 1) delete decorationInventory[type];
+    else decorationInventory[type] = owned - 1;
+    decorations.addDecoration({ id: createDecorationId(type), type, x, z, yaw }, true);
+    props.addGrassImpulse(x, z, 1.05);
+    syncEnvironmentSpots();
+    worldPanels?.refresh();
+    scheduleSave();
+  },
+  onMoveExisting: (_id, x, z) => {
+    props.addGrassImpulse(x, z, 0.95);
+    syncEnvironmentSpots();
+    scheduleSave();
+  },
+  onRecallExisting: (_id, type) => {
+    decorationInventory[type] = (decorationInventory[type] ?? 0) + 1;
+    syncEnvironmentSpots();
+    worldPanels?.refresh();
+    scheduleSave();
+  },
+});
+
+const hitWorldEntryByRay = (ray: THREE.Raycaster): WorldEntryId | null => {
+  let nearestId: WorldEntryId | null = null;
+  let nearestDist = Infinity;
+  for (const target of worldEntries.getHitTargets()) {
+    const first = ray.intersectObjects(target.meshes, false)[0];
+    if (first && first.distance < nearestDist) {
+      nearestDist = first.distance;
+      nearestId = target.id;
+    }
+  }
+  return nearestId;
+};
+
 pointerController = new PasturePointerController({
   domElement: engine.domElement,
   camera: pastureCamera.camera,
@@ -468,7 +587,32 @@ pointerController = new PasturePointerController({
     if (biome === 'stream') diorama.addWaterRipple(x, z, 0.58);
     else props.addGrassImpulse(x, z, 0.85);
   },
+  hitWorldEntry: (ray) => hitWorldEntryByRay(ray),
+  onHoverWorldEntry: (id) => worldEntries.setHovered(id as WorldEntryId | null),
+  onTapWorldEntry: (id) => {
+    const entryId = id as WorldEntryId;
+    worldEntries.triggerTapBounce(entryId);
+    sheepToolbar.hide();
+    codexPanel?.close();
+    worldPanels?.open(entryId);
+  },
+  isExternalBusy: () => placementController.isBusy(),
+  tryExternalPointerDown: (event, ray) => placementController.tryBeginExistingPointerDown(event, ray),
+  hasExternalHover: (ray) => placementController.hitDecorationAtRay(ray) !== null,
 });
+
+const applyExpansionStage = (nextStage: ExpansionStage, instant = false): void => {
+  expansionStage = nextStage;
+  const cfg = getStageConfig(nextStage);
+  diorama.setExpansionStage(nextStage, instant);
+  pastureCamera.setPanBounds(cfg.panBounds);
+  pastureCamera.setDefaultDistance(cfg.defaultCameraDistance, !instant);
+  codexPanel?.setMaxPasture(cfg.maxSheep);
+  activeWishes = replenishWishes(activeWishes, expansionStage, completedWishCount, discoveredBreeds);
+  syncWishNotes();
+  syncEnvironmentSpots();
+  worldPanels?.refresh();
+};
 
 const applyPowerSave = (enabled: boolean) => {
   engine.setPowerSave(enabled);
@@ -480,6 +624,8 @@ const applyPowerSave = (enabled: boolean) => {
 const captureCleanScreenshot = (): string | null => {
   sheepToolbar.hide();
   codexPanel?.close();
+  worldPanels?.close();
+  placementController.cancelPlacement();
   cornerControls.setHiddenForCapture(true);
   const dataUrl = engine.captureScreenshot();
   cornerControls.setHiddenForCapture(false);
@@ -514,7 +660,7 @@ const cornerControls = new CornerControls({
 
 codexPanel = new BreedCodexPanel({
   container: app,
-  maxPasture: MAX_GRASS_CONTACTS,
+  maxPasture: initialStageConfig.maxSheep,
   getAgents: () => flock.agents,
   getCloudPasture: () => cloudPasture,
   getDiscoveredBreeds: () => discoveredBreeds,
@@ -524,18 +670,112 @@ codexPanel = new BreedCodexPanel({
     if (!snapshot) return false;
     cloudPasture.push(snapshot);
     codexPanel?.refresh();
+    worldPanels?.refresh();
     scheduleSave();
     return true;
   },
   onReturnFromCloud: (index) => {
-    if (flock.agents.length >= MAX_GRASS_CONTACTS) return false;
+    const stageLimit = getStageConfig(expansionStage).maxSheep;
+    if (flock.agents.length >= stageLimit) return false;
     const saved = cloudPasture[index];
     if (!saved) return false;
     cloudPasture.splice(index, 1);
     flock.addSheepFromSave(saved);
     codexPanel?.refresh();
+    worldPanels?.refresh();
     scheduleSave();
     return true;
+  },
+});
+
+worldPanels = new WorldPanels({
+  container: app,
+  getState: () => ({
+    woolCount: woolHud.getCount(),
+    coins,
+    expansionStage,
+    wishes: activeWishes,
+    completedWishCount,
+    discoveredBreedCount: discoveredBreeds.size,
+    placedDecorationCount: decorations.getCount(),
+    inventory: decorationInventory,
+    sheepList: flock.agents.map((a) => ({
+      id: a.id,
+      lifeStage: a.lifeStage,
+      breedId: a.breedId,
+      woolGrowth: a.woolGrowth,
+    })),
+  }),
+  onFulfillWoolWish: (wishId) => {
+    const idx = activeWishes.findIndex((w) => w.id === wishId);
+    if (idx < 0) return false;
+    const wish = activeWishes[idx];
+    if (!canFulfillWoolWish(wish, woolHud.getCount())) return false;
+    const req = wish.woolRequired ?? 0;
+    if (!woolHud.spendWool(req)) return false;
+    coins += wish.rewardCoins;
+    completedWishCount += 1;
+    activeWishes.splice(idx, 1);
+    activeWishes = replenishWishes(activeWishes, expansionStage, completedWishCount, discoveredBreeds);
+    syncWishNotes();
+    scheduleSave();
+    return true;
+  },
+  onFulfillAdoptWish: (wishId, sheepId) => {
+    const idx = activeWishes.findIndex((w) => w.id === wishId);
+    if (idx < 0) return false;
+    const wish = activeWishes[idx];
+    const eligible = findEligibleSheepForWish(
+      wish,
+      flock.agents.map((a) => ({ id: a.id, lifeStage: a.lifeStage, breedId: a.breedId })),
+    );
+    if (!eligible.some((e) => e.id === sheepId)) return false;
+    sheepToolbar.hide();
+    const removed = flock.removeSheepById(sheepId);
+    if (!removed) return false;
+    coins += wish.rewardCoins;
+    completedWishCount += 1;
+    activeWishes.splice(idx, 1);
+    activeWishes = replenishWishes(activeWishes, expansionStage, completedWishCount, discoveredBreeds);
+    syncWishNotes();
+    codexPanel?.refresh();
+    scheduleSave();
+    return true;
+  },
+  onExpandPasture: () => {
+    const check = evaluateExpansion(expansionStage, {
+      completedWishCount,
+      discoveredBreedCount: discoveredBreeds.size,
+      placedDecorationCount: decorations.getCount(),
+      coins,
+    });
+    if (!check.canExpand || !check.requirement) return false;
+    coins -= check.requirement.coinCost;
+    applyExpansionStage(check.requirement.targetStage, false);
+    scheduleSave();
+    return true;
+  },
+  onSellWool: (amount) => {
+    const sell = Math.max(0, Math.floor(amount));
+    if (sell <= 0 || !woolHud.spendWool(sell)) return false;
+    coins += sell * WOOL_TO_COINS_RATE;
+    scheduleSave();
+    return true;
+  },
+  onBuyDecoration: (type) => {
+    const item = getDecorationCatalogItem(type);
+    if (item.minStage > expansionStage) return false;
+    if (coins < item.price) return false;
+    coins -= item.price;
+    decorationInventory[type] = (decorationInventory[type] ?? 0) + 1;
+    scheduleSave();
+    return true;
+  },
+  onStartPlaceDecoration: (type) => {
+    if ((decorationInventory[type] ?? 0) <= 0) return;
+    sheepToolbar.hide();
+    codexPanel?.close();
+    placementController.startPlacement(type);
   },
 });
 
@@ -543,6 +783,7 @@ flock.setBreedMatureHandler((_agent, breedId) => {
   discoveredBreeds.add(breedId);
   scheduleSave();
   codexPanel?.refresh();
+  worldPanels?.refresh();
 });
 
 // 启动时同步存档里的省电偏好到草地密度 / 风线 / 角落开关。
@@ -595,14 +836,23 @@ const applyDayNightFrame = (frame: DayNightFrame) => {
   setSheepSunDirection(frame.lightDirection);
   sunbeams.setLighting(frame.lightDirection, frame.sunbeamColor, frame.sunbeamOpacity);
   sunMotes.setAppearance(frame.moteColor, frame.moteIntensity);
-  flock.setNightContext(frame.nightFactor, lanternSpots);
+  flock.setNightContext(frame.nightFactor, getAllLanternSpots());
   flock.setPeriodContext(frame.period);
   cornerControls.setNightTheme(frame.nightFactor > 0.45);
   codexPanel?.setNightTheme(frame.nightFactor > 0.45);
+  worldPanels?.setNightTheme(frame.nightFactor > 0.45);
 };
 
 window.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') {
+    if (placementController.isPlacing()) {
+      placementController.cancelPlacement();
+      return;
+    }
+    if (worldPanels?.isOpen()) {
+      worldPanels.close();
+      return;
+    }
     if (codexPanel?.isOpen()) {
       codexPanel.close();
       return;
@@ -638,7 +888,10 @@ function buildSaveSnapshot(): PastureSaveData {
     },
     sheep: flock.exportState(),
     restingWoolBalls: woolBalls.exportResting(),
-    decorations: savedDecorations,
+    decorations: decorations.exportState(),
+    decorationInventory: { ...decorationInventory },
+    wishes: activeWishes.map((w) => ({ ...w })),
+    completedWishCount,
     discoveredBreeds: Array.from(discoveredBreeds),
     cloudPasture: cloudPasture.map((sheep) => ({
       ...sheep,
@@ -672,9 +925,9 @@ function scheduleSave(): void {
 function settleAndApply(elapsedSeconds: number): OfflineSettlementSummary {
   const summary = settleOfflineProgress(buildSaveSnapshot(), {
     field: diorama.field,
-    lanternSpots,
-    sakuraSpots: props.getSakuraSpots(),
-    daisySpots: props.getDaisySpots(),
+    lanternSpots: getAllLanternSpots(),
+    sakuraSpots: getAllSakuraSpots(),
+    daisySpots: getAllDaisySpots(),
     cloudActive: true,
     elapsedSecondsOverride: elapsedSeconds,
     timeMode: dayNight.getMode(),
@@ -719,6 +972,9 @@ engine.onUpdate((dt, elapsed) => {
   const dnFrame = dayNight.update(dt, elapsed);
   applyDayNightFrame(dnFrame);
   lanterns.update(dt, elapsed, dnFrame.lampGlow);
+  worldEntries.update(dt, elapsed);
+  decorations.update(dt, elapsed, dnFrame.lampGlow);
+  placementController.update(dt);
 
   pastureCamera.update(dt);
   diorama.update(dt, elapsed);
@@ -827,4 +1083,27 @@ window.__sheepDebug = {
   },
   openCodex: (tab) => codexPanel?.open(tab ?? 'codex'),
   getDiscoveredBreeds: () => Array.from(discoveredBreeds),
+  openWorldPanel: (kind, wishTab) => worldPanels?.open(kind, wishTab),
+  setExpansionStage: (stage, instant = false) => {
+    applyExpansionStage(stage, instant);
+    scheduleSave();
+  },
+  addCoins: (amount) => {
+    coins = Math.max(0, Math.round(coins + amount));
+    worldPanels?.refresh();
+    scheduleSave();
+  },
+  addWool: (amount) => {
+    woolHud.onWoolArrived(amount);
+    worldPanels?.refresh();
+    scheduleSave();
+  },
+  getEconomyState: () => ({
+    woolCount: woolHud.getCount(),
+    coins,
+    expansionStage,
+    completedWishCount,
+    placedDecorationCount: decorations.getCount(),
+    inventory: { ...decorationInventory },
+  }),
 };

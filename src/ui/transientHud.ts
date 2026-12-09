@@ -216,6 +216,18 @@ export class TransientWoolHud {
     this.countLabel.textContent = String(n);
   }
 
+  /** 消耗羊毛（完成心愿或换金币时静默扣减，不弹出顶部飞顶胶囊）。 */
+  spendWool(amount: number): boolean {
+    const cost = Number.isFinite(amount) ? Math.max(0, Math.round(amount)) : 0;
+    if (cost <= 0) return true;
+    if (this.count < cost) return false;
+    this.count -= cost;
+    this.renderedCount = this.count;
+    this.countSpring.snapTo(this.count);
+    this.countLabel.textContent = String(this.count);
+    return true;
+  }
+
   getCount(): number {
     return this.count;
   }

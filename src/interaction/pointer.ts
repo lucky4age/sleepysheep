@@ -14,6 +14,14 @@ export interface PasturePointerOptions {
   onSelectAgent?: (agent: SheepAgent | null) => void;
   onSheepLand?: (x: number, z: number, biome: BiomeType) => void;
   onGroundTap?: (x: number, z: number, biome: BiomeType) => void;
+  /** 世界实景入口（心愿木看板 / 园艺小推车）射线检测与交互钩子 */
+  hitWorldEntry?: (ray: THREE.Raycaster) => string | null;
+  onHoverWorldEntry?: (id: string | null) => void;
+  onTapWorldEntry?: (id: string) => void;
+  /** 外部交互控制器（如装饰物摆放与拎起搬家）的解耦钩子 */
+  isExternalBusy?: () => boolean;
+  tryExternalPointerDown?: (event: PointerEvent, ray: THREE.Raycaster) => boolean;
+  hasExternalHover?: (ray: THREE.Raycaster) => boolean;
 }
 
 interface Motion {
@@ -54,6 +62,7 @@ const clamp = THREE.MathUtils.clamp;
 export class PasturePointerController {
   private active: Gesture | null = null;
   private emptyTap: { id: number; startX: number; startY: number } | null = null;
+  private entryTap: { id: number; entryId: string; startX: number; startY: number } | null = null;
   private readonly settling = new Map<SheepAgent, Transition>();
   private readonly ray = new THREE.Raycaster();
   private readonly ndc = new THREE.Vector2();
@@ -104,9 +113,11 @@ export class PasturePointerController {
 
   canStartOrbit(event: PointerEvent): boolean {
     if (event.button !== 0) return true;
-    if (!event.isPrimary || this.active) return false;
+    if (!event.isPrimary || this.active || this.options.isExternalBusy?.()) return false;
     this.aim(event);
-    const empty = this.hit() === null;
+    const hasEntry = Boolean(this.options.hitWorldEntry?.(this.ray));
+    const hasExternal = Boolean(this.options.hasExternalHover?.(this.ray));
+    const empty = this.hit() === null && !hasEntry && !hasExternal;
     if (empty) this.options.onSelectAgent?.(null);
     return empty;
   }
@@ -169,9 +180,21 @@ export class PasturePointerController {
 
   private readonly down = (event: PointerEvent): void => {
     if (event.button !== 0 || !event.isPrimary || this.active || event.defaultPrevented) return;
+    if (this.options.isExternalBusy?.()) return;
     this.aim(event);
     const hit = this.hit();
     if (!hit) {
+      const entryId = this.options.hitWorldEntry?.(this.ray) ?? null;
+      if (entryId) {
+        this.options.onSelectAgent?.(null);
+        this.entryTap = { id: event.pointerId, entryId, startX: event.clientX, startY: event.clientY };
+        event.preventDefault();
+        return;
+      }
+      if (this.options.tryExternalPointerDown?.(event, this.ray)) {
+        this.options.onSelectAgent?.(null);
+        return;
+      }
       this.options.onSelectAgent?.(null);
       this.emptyTap = { id: event.pointerId, startX: event.clientX, startY: event.clientY };
       return;
@@ -207,6 +230,11 @@ export class PasturePointerController {
   };
 
   private readonly move = (event: PointerEvent): void => {
+    if (this.entryTap && this.entryTap.id === event.pointerId) {
+      if (Math.hypot(event.clientX - this.entryTap.startX, event.clientY - this.entryTap.startY) > 10) {
+        this.entryTap = null;
+      }
+    }
     if (this.emptyTap && this.emptyTap.id === event.pointerId) {
       if (Math.hypot(event.clientX - this.emptyTap.startX, event.clientY - this.emptyTap.startY) > 8) {
         this.emptyTap = null;
@@ -215,11 +243,15 @@ export class PasturePointerController {
     const gesture = this.active;
     if (gesture && gesture.id !== event.pointerId) return;
     if (!gesture && (event.buttons !== 0 || !event.isPrimary)) return;
+    if (!gesture && this.options.isExternalBusy?.()) return;
     this.aim(event);
     if (!gesture) {
       const hit = this.hit();
       if (hit === 'wool') this.options.woolBalls.tryCollectByPointer(this.ray, PICK_RADIUS);
-      this.options.domElement.style.cursor = hit ? 'pointer' : '';
+      const entryId = hit ? null : (this.options.hitWorldEntry?.(this.ray) ?? null);
+      this.options.onHoverWorldEntry?.(entryId);
+      const externalHover = !hit && !entryId && Boolean(this.options.hasExternalHover?.(this.ray));
+      this.options.domElement.style.cursor = (hit || entryId || externalHover) ? 'pointer' : '';
     } else if (!(event.buttons & 1)) {
       this.finish(true);
     } else if (gesture.mode === 'sweep') {
@@ -296,6 +328,14 @@ export class PasturePointerController {
   }
 
   private readonly up = (event: PointerEvent): void => {
+    const entry = this.entryTap;
+    if (entry && entry.id === event.pointerId && event.button === 0) {
+      this.entryTap = null;
+      if (Math.hypot(event.clientX - entry.startX, event.clientY - entry.startY) <= 10) {
+        this.options.onTapWorldEntry?.(entry.entryId);
+      }
+      return;
+    }
     const tap = this.emptyTap;
     if (tap && tap.id === event.pointerId && event.button === 0) {
       this.emptyTap = null;
@@ -320,6 +360,7 @@ export class PasturePointerController {
   };
 
   private readonly cancel = (event: PointerEvent): void => {
+    if (this.entryTap?.id === event.pointerId) this.entryTap = null;
     if (this.emptyTap?.id === event.pointerId) this.emptyTap = null;
     if (this.active?.id === event.pointerId) this.finish(true);
   };

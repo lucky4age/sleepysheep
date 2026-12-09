@@ -58,7 +58,7 @@ export class PastureCamera {
   private readonly defaultElevationRad: number;
   private readonly minElevationRad: number;
   private readonly maxElevationRad: number;
-  private readonly defaultDistance: number;
+  private defaultDistance: number;
   private readonly minDistance: number;
   private readonly maxDistance: number;
   private readonly canStartOrbit?: (event: PointerEvent) => boolean;
@@ -194,6 +194,14 @@ export class PastureCamera {
 
   setPanBounds(bounds: PanBounds): void {
     this.panBounds = { ...bounds };
+  }
+
+  /** 随 3 阶扩张平滑调整默认景别距离（animate=true 时立刻平滑过渡到新距离）。 */
+  setDefaultDistance(distance: number, animate = false): void {
+    this.defaultDistance = THREE.MathUtils.clamp(distance, this.minDistance, this.maxDistance);
+    if (animate) {
+      this.distanceSpring.setTarget(this.defaultDistance);
+    }
   }
 
   dispose(): void {
