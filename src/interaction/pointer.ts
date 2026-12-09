@@ -4,10 +4,12 @@ import type { SheepAgent, SheepFlock } from '../entities/sheepAI';
 import type { SheepPoseInput } from '../entities/sheepMesh';
 import type { WoolBallSystem } from '../entities/woolBall';
 import type { BiomeType, DioramaField } from '../world/diorama';
+import { SoftClayGizmo } from './gizmo';
 
 export interface PasturePointerOptions {
   domElement: HTMLElement;
   camera: THREE.Camera;
+  scene?: THREE.Scene;
   field: DioramaField;
   flock: SheepFlock;
   woolBalls: WoolBallSystem;
@@ -61,6 +63,8 @@ const clamp = THREE.MathUtils.clamp;
 
 export class PasturePointerController {
   private active: Gesture | null = null;
+  private liftGizmo: SoftClayGizmo | null = null;
+  private liftRawInside = true;
   private emptyTap: { id: number; startX: number; startY: number } | null = null;
   private entryTap: { id: number; entryId: string; startX: number; startY: number } | null = null;
   private readonly settling = new Map<SheepAgent, Transition>();
@@ -284,6 +288,7 @@ export class PasturePointerController {
       this.plane.constant = -s.groundY;
       if (this.ray.ray.intersectPlane(this.plane, this.point)) {
         const x = this.point.x + s.offsetX, z = this.point.z + s.offsetZ;
+        this.liftRawInside = this.options.field.isInsidePasture(x, z, 0.92);
         const scale = this.safeScale(x, z);
         s.follow.setTarget(x * scale, z * scale);
       }
@@ -306,8 +311,29 @@ export class PasturePointerController {
     if (s.charge < HOLD_SECONDS) return;
     s.mode = 'lifted';
     s.lift.setTarget(0.95);
+    this.liftRawInside = true;
+    this.showLiftGizmo(s.agent.x, s.agent.z);
     this.options.onSelectAgent?.(null);
     this.options.domElement.style.cursor = 'grabbing';
+  }
+
+  private showLiftGizmo(x: number, z: number): void {
+    const scene = this.options.scene;
+    if (!scene) return;
+    this.clearLiftGizmo();
+    const gizmo = new SoftClayGizmo(0.56, 'valid');
+    const y = this.options.field.getGroundHeight(x, z);
+    gizmo.setPosition(x, y, z);
+    gizmo.setMode('valid');
+    scene.add(gizmo.group);
+    this.liftGizmo = gizmo;
+  }
+
+  private clearLiftGizmo(): void {
+    if (!this.liftGizmo) return;
+    this.options.scene?.remove(this.liftGizmo.group);
+    this.liftGizmo.dispose();
+    this.liftGizmo = null;
   }
 
   private back(agent: SheepAgent): THREE.Vector3 {
@@ -369,6 +395,7 @@ export class PasturePointerController {
     const s = this.active;
     if (!s) return;
     this.active = null;
+    this.clearLiftGizmo();
     const { domElement, flock, woolBalls } = this.options;
     if (domElement.hasPointerCapture(s.id)) domElement.releasePointerCapture(s.id);
     domElement.style.cursor = '';
@@ -446,7 +473,13 @@ export class PasturePointerController {
       const a = s.agent;
       a.x = s.follow.x * scale;
       a.z = s.follow.y * scale;
-      a.mesh.root.position.set(a.x, this.options.field.getGroundHeight(a.x, a.z), a.z);
+      const groundY = this.options.field.getGroundHeight(a.x, a.z);
+      a.mesh.root.position.set(a.x, groundY, a.z);
+      if (this.liftGizmo) {
+        this.liftGizmo.setPosition(a.x, groundY, a.z);
+        this.liftGizmo.setMode(this.liftRawInside ? 'valid' : 'invalid');
+        this.liftGizmo.update(dt, elapsed);
+      }
       s.squash.setTarget(1.06);
       this.pose(s, dt, elapsed, { inAirKick: 1, earBounce: 0.45, tailWag: 0.85, expression: 'surprised' });
     } else {
@@ -473,6 +506,7 @@ export class PasturePointerController {
   }
 
   dispose(): void {
+    this.clearLiftGizmo();
     this.events.abort();
     this.finish(true);
     for (const agent of this.settling.keys()) this.options.flock.releaseExternalControl(agent);

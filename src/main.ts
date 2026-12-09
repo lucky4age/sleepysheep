@@ -678,6 +678,7 @@ const placementController = new DecorationPlacementController({
 pointerController = new PasturePointerController({
   domElement: engine.domElement,
   camera: pastureCamera.camera,
+  scene: engine.scene,
   field: diorama.field,
   flock,
   woolBalls,
