@@ -464,11 +464,9 @@ const FIELD_FRAGMENT = /* glsl */ `
   }
 
   float dioramaBrushMask(vec2 p, float edge) {
-    float base = smoothstep(-${FEATHER}, ${FEATHER}, edge);
-    if (base <= 0.0 || base >= 1.0) return base;
-    float grain = 0.62 * dioramaNoise(p * vec2(17.0, 29.0) + vec2(8.0, 0.0))
-      + 0.38 * dioramaNoise(p * vec2(4.3, 6.2) - vec2(0.0, 3.0)) - 0.5;
-    return clamp(base + grain * 1.65 * base * (1.0 - base), 0.0, 1.0);
+    float warp = (dioramaNoise(p * 0.62 + vec2(3.1, 1.7)) * 0.65
+      + dioramaNoise(p * 1.45 - vec2(2.4, 4.2)) * 0.35 - 0.5) * 0.42;
+    return smoothstep(-${FEATHER} * 1.15, ${FEATHER} * 1.15, edge + warp);
   }
 
   float dioramaDetail(vec2 p) {
@@ -595,7 +593,7 @@ function createTerrainMaterial(
         vec3 paper = linearToOutputTexel(vec4(uPaperColor, 1.0)).rgb;
         float stageFog = dioramaStageFogFactor(vDioramaWorldPos, uExpansionProgress, uTime);
         if (stageFog > 0.988) discard;
-        float paperBlend = smoothstep(0.08, 0.92, edgeAlpha) * (1.0 - stageFog);
+        float paperBlend = edgeAlpha * smoothstep(0.005, 0.04, edgeAlpha) * (1.0 - stageFog);
         gl_FragColor.rgb = mix(paper, gl_FragColor.rgb, paperBlend);
       `);
   };
