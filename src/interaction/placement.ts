@@ -10,6 +10,7 @@ import {
   type DecorationType,
   type WorldEntityType,
 } from '../systems/progression';
+import { SoftClayGizmo } from './gizmo';
 
 export interface DecorationPlacementOptions {
   domElement: HTMLElement;
@@ -85,7 +86,7 @@ interface PlacementState {
 
 interface RotateSession {
   id: string;
-  ring: THREE.Group;
+  gizmo: SoftClayGizmo;
   pointerId: number | null;
   startClientX: number;
   startClientY: number;
@@ -153,6 +154,7 @@ export class DecorationPlacementController {
 
   private placement: PlacementState | null = null;
   private drag: ActiveDrag | null = null;
+  private dragGizmo: SoftClayGizmo | null = null;
   private rotateSession: RotateSession | null = null;
   private lastTapId: string | null = null;
   private lastTapTime = 0;
@@ -249,7 +251,7 @@ export class DecorationPlacementController {
     return this.rotateSession?.id ?? null;
   }
 
-  /** 开启指定物件的 360° 自由转向模式（在物件脚下显示暖金罗盘环，按住左键拖拽任意角度旋转）。 */
+  /** 开启指定物件的 360° 自由转向模式（使用统一软陶弯月括弧 + 立体箭标）。 */
   startRotateMode(id: string): void {
     if (this.disposed) return;
     if (this.rotateSession?.id === id) {
@@ -262,15 +264,15 @@ export class DecorationPlacementController {
     const handle = this.options.decorations.getById(id);
     if (!handle || !handle.isVisible) return;
 
-    const ring = this.createRotateCompass(handle.footprintRadius);
+    const gizmo = new SoftClayGizmo(handle.footprintRadius, 'rotate');
     const y = this.options.field.getGroundHeight(handle.x, handle.z);
-    ring.position.set(handle.x, y + 0.045, handle.z);
-    ring.rotation.y = handle.yaw;
-    this.options.scene.add(ring);
+    gizmo.setPosition(handle.x, y, handle.z);
+    gizmo.setYaw(handle.yaw);
+    this.options.scene.add(gizmo.group);
 
     this.rotateSession = {
       id,
-      ring,
+      gizmo,
       pointerId: null,
       startClientX: 0,
       startClientY: 0,
@@ -288,14 +290,7 @@ export class DecorationPlacementController {
     if (!session) return;
     this.rotateSession = null;
     if (session.pointerId !== null) this.releasePointer(session.pointerId);
-    session.ring.removeFromParent();
-    session.ring.traverse((obj) => {
-      if (obj instanceof THREE.Mesh) {
-        obj.geometry.dispose();
-        if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
-        else obj.material.dispose();
-      }
-    });
+    session.gizmo.dispose();
     if (!this.placement) {
       this.hidePill();
       this.options.domElement.style.cursor = '';
@@ -303,47 +298,6 @@ export class DecorationPlacementController {
     const handle = this.options.decorations.getById(session.id);
     if (handle) this.options.onFinishRotate?.(session.id, handle.yaw);
     this.options.onRotateModeChange?.(null);
-  }
-
-  private createRotateCompass(radius: number): THREE.Group {
-    const group = new THREE.Group();
-    group.name = 'PropRotateCompass';
-    const r = Math.max(0.68, radius * 1.12);
-
-    const ringGeo = new THREE.RingGeometry(r - 0.05, r + 0.04, 48);
-    ringGeo.rotateX(-Math.PI / 2);
-    const ringMat = new THREE.MeshBasicMaterial({
-      color: 0xe6a652,
-      transparent: true,
-      opacity: 0.82,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const ringMesh = new THREE.Mesh(ringGeo, ringMat);
-    ringMesh.userData.skipAO = true;
-    group.add(ringMesh);
-
-    // 指向正前方 (+Z) 的暖金朝向小箭头
-    const arrowShape = new THREE.Shape();
-    arrowShape.moveTo(0, r + 0.24);
-    arrowShape.lineTo(-0.11, r + 0.05);
-    arrowShape.lineTo(0.11, r + 0.05);
-    arrowShape.closePath();
-    const arrowGeo = new THREE.ShapeGeometry(arrowShape);
-    arrowGeo.rotateX(Math.PI / 2);
-    const arrowMat = new THREE.MeshBasicMaterial({
-      color: 0xd9833b,
-      transparent: true,
-      opacity: 0.92,
-      side: THREE.DoubleSide,
-      depthWrite: false,
-    });
-    const arrowMesh = new THREE.Mesh(arrowGeo, arrowMat);
-    arrowMesh.position.y = 0.005;
-    arrowMesh.userData.skipAO = true;
-    group.add(arrowMesh);
-
-    return group;
   }
 
   /** 取消新摆放模式（不处理已摆放装饰物的拖拽）。 */
@@ -405,7 +359,11 @@ export class DecorationPlacementController {
     return true;
   }
 
-  update(dt: number): void {
+  update(dt: number, elapsed = 0): void {
+    this.placement?.preview.update(dt, elapsed);
+    this.rotateSession?.gizmo.update(dt, elapsed);
+    this.dragGizmo?.update(dt, elapsed);
+
     const drag = this.drag;
     if (!drag) return;
 
@@ -415,7 +373,10 @@ export class DecorationPlacementController {
       if (progress >= 1) {
         drag.mode = 'lifted';
         const handle = this.options.decorations.getById(drag.id);
-        if (handle) this.options.onBeginLiftExisting?.(handle);
+        if (handle) {
+          this.options.onBeginLiftExisting?.(handle);
+          this.showDragGizmo(handle.footprintRadius, handle.x, handle.z);
+        }
         this.options.decorations.setDecorationMotion(drag.id, { lifted: true, charge: 0 });
         this.options.domElement.style.cursor = 'grabbing';
         this.moveLiftedToClient(drag.lastClientX, drag.lastClientY);
@@ -445,6 +406,7 @@ export class DecorationPlacementController {
     this.disposed = true;
     this.clearPlacement(false);
     this.stopRotateMode();
+    this.hideDragGizmo();
     if (this.drag) {
       this.options.decorations.setDecorationPosition(this.drag.id, this.drag.originX, this.drag.originZ);
       this.options.decorations.setDecorationMotion(this.drag.id, { lifted: false, charge: 0 });
@@ -536,6 +498,20 @@ export class DecorationPlacementController {
   /* 已摆放装饰物：蓄力拎起 / 跟随 / 落位 / 收回                         */
   /* ------------------------------------------------------------------ */
 
+  private showDragGizmo(radius: number, x: number, z: number): void {
+    this.hideDragGizmo();
+    const gizmo = new SoftClayGizmo(radius, 'valid');
+    gizmo.setPosition(x, this.options.field.getGroundHeight(x, z), z);
+    this.options.scene.add(gizmo.group);
+    this.dragGizmo = gizmo;
+  }
+
+  private hideDragGizmo(): void {
+    if (!this.dragGizmo) return;
+    this.dragGizmo.dispose();
+    this.dragGizmo = null;
+  }
+
   private moveLiftedToClient(clientX: number, clientY: number): void {
     const drag = this.drag;
     if (!drag || drag.mode !== 'lifted') return;
@@ -544,6 +520,19 @@ export class DecorationPlacementController {
     drag.lastClientX = clientX;
     drag.lastClientY = clientY;
     this.options.decorations.setDecorationPosition(drag.id, ground.x, ground.z);
+
+    if (this.dragGizmo) {
+      const y = this.options.field.getGroundHeight(ground.x, ground.z);
+      this.dragGizmo.setPosition(ground.x, y, ground.z);
+      const outside = !this.options.field.isInsidePasture(ground.x, ground.z, 0.15);
+      if (outside) {
+        const canRecall = drag.removable && drag.type !== 'wish_board' && drag.type !== 'garden_cart';
+        this.dragGizmo.setMode(canRecall ? 'recall' : 'invalid');
+      } else {
+        const valid = this.isValidPlacement(drag.type, ground.x, ground.z, drag.id);
+        this.dragGizmo.setMode(valid ? 'valid' : 'invalid');
+      }
+    }
   }
 
   private dropLifted(clientX: number, clientY: number): void {
@@ -614,6 +603,7 @@ export class DecorationPlacementController {
     const drag = this.drag;
     if (!drag) return;
     this.drag = null;
+    this.hideDragGizmo();
     this.releasePointer(drag.pointerId);
     this.options.domElement.style.cursor = '';
   }
@@ -706,7 +696,7 @@ export class DecorationPlacementController {
       const curAngle = Math.atan2(ground.x - handle.x, ground.z - handle.z);
       const nextYaw = session.startYaw + (curAngle - session.startPointerAngle);
       this.options.decorations.setDecorationYaw(session.id, nextYaw);
-      session.ring.rotation.y = handle.yaw;
+      session.gizmo.setYaw(handle.yaw);
       return;
     }
     if (this.placement) {

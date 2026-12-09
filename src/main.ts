@@ -1265,7 +1265,7 @@ engine.onUpdate((dt, elapsed) => {
   applyDayNightFrame(dnFrame);
   propFactory.update(elapsed);
   decorations.update(dt, elapsed, dnFrame.lampGlow);
-  placementController.update(dt);
+  placementController.update(dt, elapsed);
 
   pastureCamera.update(dt);
   diorama.update(dt, elapsed);
