@@ -59,6 +59,7 @@ interface Transition extends Motion {
 
 const PICK_RADIUS = 0.36;
 const HOLD_SECONDS = 0.5;
+const SHEEP_DROP_MARGIN = 0.42;
 const clamp = THREE.MathUtils.clamp;
 
 export class PasturePointerController {
@@ -288,9 +289,9 @@ export class PasturePointerController {
       this.plane.constant = -s.groundY;
       if (this.ray.ray.intersectPlane(this.plane, this.point)) {
         const x = this.point.x + s.offsetX, z = this.point.z + s.offsetZ;
-        this.liftRawInside = this.options.field.isInsidePasture(x, z, 0.92);
-        const scale = this.safeScale(x, z);
-        s.follow.setTarget(x * scale, z * scale);
+        this.liftRawInside = this.options.field.isInsidePasture(x, z, SHEEP_DROP_MARGIN);
+        const safe = this.clampToPasture(x, z, s.agent.x, s.agent.z);
+        s.follow.setTarget(safe.x, safe.z);
       }
     } else if (s.mode === 'petting') {
       const liveHit = this.ray.intersectObjects(s.agent.mesh.hitMeshes, false)[0];
@@ -341,16 +342,23 @@ export class PasturePointerController {
     return agent.mesh.woolGroup.localToWorld(this.backPoint);
   }
 
-  private safeScale(x: number, z: number): number {
+  private clampToPasture(x: number, z: number, fallbackX: number, fallbackZ: number): { x: number; z: number } {
     const { field } = this.options;
-    if (field.isInsidePasture(x, z, 0.92)) return 1;
-    let inside = 0, outside = 1;
+    if (field.isInsidePasture(x, z, SHEEP_DROP_MARGIN)) return { x, z };
+    const anchorX = field.isInsidePasture(fallbackX, fallbackZ, SHEEP_DROP_MARGIN) ? fallbackX : 2.4;
+    const anchorZ = field.isInsidePasture(fallbackX, fallbackZ, SHEEP_DROP_MARGIN) ? fallbackZ : -2.4;
+    let lo = 0, hi = 1;
     for (let i = 0; i < 16; i++) {
-      const mid = (inside + outside) / 2;
-      if (field.isInsidePasture(x * mid, z * mid, 0.92)) inside = mid;
-      else outside = mid;
+      const mid = (lo + hi) * 0.5;
+      const mx = THREE.MathUtils.lerp(anchorX, x, mid);
+      const mz = THREE.MathUtils.lerp(anchorZ, z, mid);
+      if (field.isInsidePasture(mx, mz, SHEEP_DROP_MARGIN)) lo = mid;
+      else hi = mid;
     }
-    return inside;
+    return {
+      x: THREE.MathUtils.lerp(anchorX, x, lo),
+      z: THREE.MathUtils.lerp(anchorZ, z, lo),
+    };
   }
 
   private readonly up = (event: PointerEvent): void => {
@@ -469,10 +477,10 @@ export class PasturePointerController {
         headPitch: -0.06 * p, expression: p > 0.2 ? 'surprised' : 'normal' });
     } else if (s.mode === 'lifted') {
       s.follow.step(dt);
-      const scale = this.safeScale(s.follow.x, s.follow.y);
       const a = s.agent;
-      a.x = s.follow.x * scale;
-      a.z = s.follow.y * scale;
+      const safe = this.clampToPasture(s.follow.x, s.follow.y, a.x, a.z);
+      a.x = safe.x;
+      a.z = safe.z;
       const groundY = this.options.field.getGroundHeight(a.x, a.z);
       a.mesh.root.position.set(a.x, groundY, a.z);
       if (this.liftGizmo) {
