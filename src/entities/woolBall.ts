@@ -372,7 +372,15 @@ export class WoolBallSystem {
       } else if (ball.state === 'flying' && target) {
         this.updateFlying(ball, step, camera, target);
       }
-      this.updateShadow(ball);
+      if (ball.state === 'resting' || ball.state === 'bouncing') {
+        const stageVis = this.field.getStageMask(ball.mesh.position.x, ball.mesh.position.z);
+        const visible = stageVis > 0.25;
+        ball.mesh.visible = visible;
+        ball.shadow.visible = visible;
+        if (visible) this.updateShadow(ball);
+      } else {
+        this.updateShadow(ball);
+      }
     }
 
     this.updatePuffs(step);
@@ -402,6 +410,7 @@ export class WoolBallSystem {
   }
 
   private isCollectable(ball: WoolBall): boolean {
+    if (!ball.mesh.visible) return false;
     if (ball.state === 'resting') return true;
     return ball.state === 'bouncing' && ball.age > COLLECTABLE_BOUNCE_TIME;
   }
