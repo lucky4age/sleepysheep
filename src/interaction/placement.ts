@@ -150,11 +150,9 @@ export class DecorationPlacementController {
   /** 校验某类装饰物能否落在指定坐标（忽略 ignoreId 对应的已摆放装饰物）。 */
   isValidPlacement(type: DecorationType, x: number, z: number, ignoreId?: string): boolean {
     const { field, decorations } = this.options;
-    if (!field.isInsidePasture(x, z, 0.55)) return false;
-    if (field.getStreamDistance(x, z) <= field.streamHalfWidth + 0.52) return false;
-    if (field.getPathDistance(x, z) <= 0.42) return false;
-
     const item = getDecorationCatalogItem(type);
+    if (!field.isInPlaceableZone(x, z, { radius: item.footprintRadius })) return false;
+
     for (const obstacle of this.options.getFixedObstacles()) {
       if (Math.hypot(x - obstacle.x, z - obstacle.z)
         < (obstacle.radius ?? 0.72) + item.footprintRadius * 0.65) {

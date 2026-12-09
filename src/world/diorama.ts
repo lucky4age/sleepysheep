@@ -13,6 +13,17 @@ export interface WaterLighting {
 
 export type BiomeType = 'meadow' | 'stream' | 'path' | 'wheat' | 'hedge' | 'outside';
 
+export interface PlaceableZoneOptions {
+  /** 物件占地半径（默认 0.35） */
+  radius?: number;
+  /** 是否允许落在麦田核心区内（默认 false） */
+  allowWheat?: boolean;
+  /** 是否允许落在泥土小路上（默认 false） */
+  allowPath?: boolean;
+  /** 是否按完整全岛边界判定（供初始静态布景使用，默认 false 即按当前扩张阶段判定） */
+  useFullIsland?: boolean;
+}
+
 /** Coordinates and margins are in diorama-local units, with north at negative Z. */
 export interface DioramaField {
   readonly boundsRadius: number;
@@ -23,6 +34,8 @@ export interface DioramaField {
   isInsidePasture(x: number, z: number, margin?: number): boolean;
   /** 不受当前扩张阶段裁剪的原始全岛边界检测，供静态地形初始化使用。 */
   isInsideFullIsland(x: number, z: number, margin?: number): boolean;
+  /** 全场景统一的可放置/可生长安全区判定（自动内缩避开羽化边缘、小溪湿岸、小路与麦田）。 */
+  isInPlaceableZone(x: number, z: number, options?: PlaceableZoneOptions): boolean;
   getStageMask(x: number, z: number): number;
   getGroundHeight(x: number, z: number): number;
   getStreamCenterX(z: number): number;
@@ -33,12 +46,13 @@ export interface DioramaField {
   getBiomeAt(x: number, z: number): BiomeType;
 }
 
-const GRID_WIDTH = 22;
-const GRID_DEPTH = 18;
-const X_SEGMENTS = 180;
-const Z_SEGMENTS = 150;
+const GRID_WIDTH = 28;
+const GRID_DEPTH = 24;
+const X_SEGMENTS = 210;
+const Z_SEGMENTS = 180;
 const ROW_SIZE = X_SEGMENTS + 1;
 const FEATHER = 0.66;
+const PLACEABLE_EDGE_MARGIN = 0.96;
 const STREAM_HALF_WIDTH = 0.65;
 const WATER_LEVEL = -0.02;
 const PATH_CORE = 0.25;
@@ -57,11 +71,12 @@ const HEDGE = 1;
 const { clamp, lerp, smoothstep } = THREE.MathUtils;
 
 // x, z, the two radii, and rotation for each overlapping hill.
+// 外扩 3 阶大牧场轮廓，让完整牧场超出单屏视野、支持自由拖动漫游，同时保持中央溪流与木桥构图稳定。
 const ISLAND_LEAVES = [
-  [-4.45, -2.75, 4.9, 3.85, -0.36],
-  [-2.85, 2.05, 5.7, 4.65, 0.18],
-  [4.9, 2.55, 4.34, 3.9, -0.32],
-  [3.08, -3.5, 4.75, 3.5, 0.3],
+  [-5.65, -3.55, 6.25, 4.95, -0.34],
+  [-3.65, 2.75, 7.15, 5.85, 0.18],
+  [6.15, 3.25, 5.75, 5.05, -0.30],
+  [4.15, -4.45, 6.15, 4.65, 0.28],
 ].map(([x, z, rx, rz, angle]) => ({ x, z, rx, rz, cos: Math.cos(angle), sin: Math.sin(angle) }));
 
 function islandDistance(x: number, z: number): number {
@@ -283,6 +298,20 @@ class SampledDioramaField implements DioramaField {
 
   isInsideFullIsland(x: number, z: number, margin = 0): boolean {
     return (this.sample(this.shapes, ISLAND, x, z) ?? -Infinity) >= margin;
+  }
+
+  isInPlaceableZone(x: number, z: number, options: PlaceableZoneOptions = {}): boolean {
+    const radius = Math.max(0, options.radius ?? 0.35);
+    const edgeMargin = PLACEABLE_EDGE_MARGIN + radius * 0.42;
+    const inside = options.useFullIsland
+      ? this.isInsideFullIsland(x, z, edgeMargin)
+      : this.isInsidePasture(x, z, edgeMargin);
+    if (!inside) return false;
+    if (this.getGroundHeight(x, z) <= this.waterLevel + 0.06) return false;
+    if (this.getStreamDistance(x, z) <= this.streamHalfWidth + 0.48 + radius * 0.35) return false;
+    if (!options.allowPath && this.getPathDistance(x, z) <= 0.46 + radius * 0.32) return false;
+    if (!options.allowWheat && this.getWheatMask(x, z) > 0.22) return false;
+    return true;
   }
 
   getStageMask(x: number, z: number): number {

@@ -701,10 +701,8 @@ export class PastureProps {
     return this.field.getGroundHeight(x, z) - 0.03;
   }
 
-  private clearGround(x: number, z: number, margin: number): boolean {
-    return this.field.isInsideFullIsland(x, z, margin)
-      && this.field.getStreamDistance(x, z) > 1.1
-      && this.field.getPathDistance(x, z) > 0.85;
+  private clearGround(x: number, z: number, radius = 0.45): boolean {
+    return this.field.isInPlaceableZone(x, z, { radius, useFullIsland: true });
   }
 
   private carvedMaterial(): THREE.MeshStandardMaterial {
@@ -960,7 +958,7 @@ export class PastureProps {
     geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
     geometry.setIndex(indices);
 
-    const capacity = 38000;
+    const capacity = 46000;
     const tints = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 2), 2);
     geometry.setAttribute('aGrassTint', tints);
     const mesh = this.batch('Windblown grass', geometry, this.grassMaterial(), capacity);
@@ -1493,7 +1491,7 @@ export class PastureProps {
     let count = 0;
     for (let attempt = 0; count < 500 && attempt < 30000; attempt++) {
       const x = 1.8 + this.rng() * 5.2, z = 0.4 + this.rng() * 5;
-      if (this.field.getWheatMask(x, z) <= 0.25 || !this.clearGround(x, z, 0.15)) continue;
+      if (this.field.getWheatMask(x, z) <= 0.25 || !this.field.isInPlaceableZone(x, z, { radius: 0.15, allowWheat: true, useFullIsland: true })) continue;
       this.dummy.position.set(x, this.groundY(x, z), z);
       this.dummy.rotation.set(0, this.rng() * TAU, 0);
       this.dummy.scale.setScalar(0.78 + this.rng() * 0.43);
@@ -1508,14 +1506,13 @@ export class PastureProps {
   private buildDaisies(): void {
     const clusters: Array<{ x: number; y: number; z: number }> = [];
     let attempts = 0;
-    while (clusters.length < 26 && attempts < 6000) {
+    while (clusters.length < 32 && attempts < 8000) {
       attempts++;
-      const x = -9 + this.rng() * 18;
-      const z = -8 + this.rng() * 16;
+      const x = -11.5 + this.rng() * 23;
+      const z = -9.5 + this.rng() * 19;
       if (this.field.getBiomeAt(x, z) !== 'meadow') continue;
-      if (!this.clearGround(x, z, 0.2)) continue;
-      if (this.field.getWheatMask(x, z) > 0.25) continue;
-      if (clusters.some((c) => Math.hypot(c.x - x, c.z - z) < 1.1)) continue;
+      if (!this.field.isInPlaceableZone(x, z, { radius: 0.48, useFullIsland: true })) continue;
+      if (clusters.some((c) => Math.hypot(c.x - x, c.z - z) < 1.2)) continue;
       clusters.push({ x, y: this.groundY(x, z), z });
       this.daisySpots.push({ x, z });
     }
@@ -1528,6 +1525,7 @@ export class PastureProps {
         const distance = 0.12 + this.rng() * 0.26;
         const x = cluster.x + Math.cos(angle) * distance;
         const z = cluster.z + Math.sin(angle) * distance;
+        if (!this.field.isInPlaceableZone(x, z, { radius: 0.12, useFullIsland: true })) continue;
         flowers.push({
           x,
           y: this.field.getGroundHeight(x, z) - 0.03,

@@ -352,7 +352,7 @@ const pastureCamera = new PastureCamera({
   aspect: Math.max(1, app.clientWidth) / Math.max(1, app.clientHeight),
   defaultDistance: initialStageConfig.defaultCameraDistance,
   minDistance: 3.2,
-  maxDistance: 28,
+  maxDistance: 32,
   minElevationDeg: 8,
   panBounds: initialStageConfig.panBounds,
   canStartOrbit: (event) => pointerController?.canStartOrbit(event) ?? true,
@@ -389,10 +389,10 @@ sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
 sun.shadow.camera.near = 1;
 sun.shadow.camera.far = 50;
-sun.shadow.camera.left = -16;
-sun.shadow.camera.right = 16;
-sun.shadow.camera.top = 14;
-sun.shadow.camera.bottom = -14;
+sun.shadow.camera.left = -18;
+sun.shadow.camera.right = 18;
+sun.shadow.camera.top = 16;
+sun.shadow.camera.bottom = -16;
 sun.shadow.camera.updateProjectionMatrix();
 sun.shadow.bias = -0.0004;
 sun.shadow.normalBias = 0.022;
@@ -887,7 +887,7 @@ const findDebugSpotForDecoration = (
   type: DecorationType,
   avoid: ReadonlyArray<{ x: number; z: number; minGap: number }> = [],
 ): { x: number; z: number } | null => {
-  const radius = expansionStage === 1 ? 3.8 : expansionStage === 2 ? 5.6 : 6.8;
+  const radius = expansionStage === 1 ? 3.8 : expansionStage === 2 ? 6.2 : 9.4;
   for (let attempt = 0; attempt < 180; attempt++) {
     const angle = Math.random() * Math.PI * 2;
     const r = Math.sqrt(Math.random()) * radius;
