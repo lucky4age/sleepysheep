@@ -1147,15 +1147,15 @@ export class SheepFlock {
           let steerX = dx / dist;
           let steerZ = dz / dist;
 
-          // 前瞻切向绕障转向（Look-Ahead Steering）：提前发现前方树干/路灯/推车并自然拐弯绕行。
+          // 前瞻切向绕障转向（Look-Ahead Steering）：提前发现前方树干/路灯/推车及同伴小羊并自然拐弯绕行。
           if (bridgeYBefore === null) {
+            const rightX = -steerZ;
+            const rightZ = steerX;
+            let avoidX = 0;
+            let avoidZ = 0;
             const obstacles = this.obstacleProvider?.();
             if (obstacles && obstacles.length > 0) {
               const lookAhead = Math.min(1.45, dist);
-              const rightX = -steerZ;
-              const rightZ = steerX;
-              let avoidX = 0;
-              let avoidZ = 0;
               for (const o of obstacles) {
                 const ox = o.x - a.x;
                 const oz = o.z - a.z;
@@ -1171,14 +1171,32 @@ export class SheepFlock {
                 avoidX += rightX * turnSign * weight * 1.9;
                 avoidZ += rightZ * turnSign * weight * 1.9;
               }
-              if (avoidX !== 0 || avoidZ !== 0) {
-                steerX += avoidX;
-                steerZ += avoidZ;
-                const sLen = Math.hypot(steerX, steerZ);
-                if (sLen > 1e-4) {
-                  steerX /= sLen;
-                  steerZ /= sLen;
-                }
+            }
+            // 同时提前绕开前方的其他小羊（尤其正在吃草/打盹的同伴），不再顶着同伴推着走。
+            const lookAheadPeer = Math.min(1.55, dist);
+            for (const other of this.runtimes) {
+              if (other === rt) continue;
+              const ox = other.agent.x - a.x;
+              const oz = other.agent.z - a.z;
+              const ahead = ox * steerX + oz * steerZ;
+              if (ahead < -0.1 || ahead > lookAheadPeer) continue;
+              const side = ox * rightX + oz * rightZ;
+              const peerClearance = other.agent.lifeStage === 'lamb' ? 0.88 : 1.05;
+              if (Math.abs(side) >= peerClearance) continue;
+              const stationaryBonus = (other.agent.state === 'graze' || other.agent.state === 'idle') ? 1.35 : 1.0;
+              const weight = (1 - Math.abs(side) / peerClearance)
+                * (1 - Math.max(0, ahead) / (lookAheadPeer + 0.01)) * stationaryBonus;
+              const turnSign = side >= 0 ? -1 : 1;
+              avoidX += rightX * turnSign * weight * 1.75;
+              avoidZ += rightZ * turnSign * weight * 1.75;
+            }
+            if (avoidX !== 0 || avoidZ !== 0) {
+              steerX += avoidX;
+              steerZ += avoidZ;
+              const sLen = Math.hypot(steerX, steerZ);
+              if (sLen > 1e-4) {
+                steerX /= sLen;
+                steerZ /= sLen;
               }
             }
           }
@@ -1255,16 +1273,24 @@ export class SheepFlock {
       }
     }
 
-    // 羊间柔和分离力：距离 < 1.15 时推开，不瞬移、不鬼畜。
+    // 羊间柔和分离力（带姿态重量感与体型权重）：
+    // 正在吃草/发呆/打盹的小羊稳稳扎在草地上（仅极轻让位），绝不会被路过的羊当冰壶顶着滑行；
+    // 正在走路的羊会主动侧让，成年羊比幼年小羊羔更有份量。
     let sepX = 0;
     let sepZ = 0;
+    const selfStationary = a.state === 'graze' || a.state === 'idle';
+    const selfMass = (a.lifeStage === 'lamb' ? 0.72 : 1.15) * (selfStationary ? 4.5 : 1.0);
     for (const other of this.runtimes) {
       if (other === rt) continue;
       const dx = a.x - other.agent.x;
       const dz = a.z - other.agent.z;
       const d = Math.hypot(dx, dz);
-      if (d > 0 && d < 1.15) {
-        const strength = ((1.15 - d) * 2.2) / d;
+      const minDist = (a.lifeStage === 'lamb' || other.agent.lifeStage === 'lamb') ? 0.96 : 1.12;
+      if (d > 0 && d < minDist) {
+        const otherStationary = other.agent.state === 'graze' || other.agent.state === 'idle';
+        const otherMass = (other.agent.lifeStage === 'lamb' ? 0.72 : 1.15) * (otherStationary ? 4.5 : 1.0);
+        const yieldRatio = otherMass / (selfMass + otherMass);
+        const strength = ((minDist - d) * 2.4 * yieldRatio * 2.0) / d;
         sepX += dx * strength;
         sepZ += dz * strength;
       } else if (d === 0) {
@@ -1272,10 +1298,11 @@ export class SheepFlock {
         sepZ += (this.random() - 0.5) * 0.4;
       }
     }
+    const maxSep = selfStationary ? 0.35 : 1.65;
     const sepMag = Math.hypot(sepX, sepZ);
-    if (sepMag > 1.6) {
-      sepX = (sepX / sepMag) * 1.6;
-      sepZ = (sepZ / sepMag) * 1.6;
+    if (sepMag > maxSep) {
+      sepX = (sepX / sepMag) * maxSep;
+      sepZ = (sepZ / sepMag) * maxSep;
     }
 
     // 靠近岛屿边缘时向中心(0,0)温和回拉，并重新规划散步目标。
