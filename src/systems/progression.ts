@@ -16,10 +16,12 @@ export type DecorationType =
   | 'stone_lantern'
   | 'flower_patch'
   | 'river_stone'
-  | 'windmill';
+  | 'windmill'
+  | 'wooden_fence'
+  | 'wooden_gate';
 
 /** 场景中全部可移动/转向的实体类型（含不可收回的核心实景入口）。 */
-export type WorldEntityType = DecorationType | 'wish_board' | 'garden_cart';
+export type WorldEntityType = PropAssetType | 'wish_board' | 'garden_cart';
 
 export interface DecorationCatalogItem {
   type: DecorationType;
@@ -53,6 +55,24 @@ export const DECORATION_CATALOG: readonly DecorationCatalogItem[] = [
     effect: '点缀草坡与小径转角，增添自然溪谷庭院质感',
     footprintRadius: 0.52,
     accentColor: '#8d8774',
+  },
+  {
+    type: 'wooden_fence',
+    name: '田园木篱笆',
+    price: 15,
+    minStage: 1,
+    effect: '连续拖拽沿地形拉墙，围出专属小羊庭院与牧道',
+    footprintRadius: 0.45,
+    accentColor: '#b9895b',
+  },
+  {
+    type: 'wooden_gate',
+    name: '自适应小木门',
+    price: 25,
+    minStage: 1,
+    effect: '自动吸附两段篱笆间的空隙，小羊经过时轻推穿行',
+    footprintRadius: 0.55,
+    accentColor: '#c99763',
   },
   {
     type: 'stone_lantern',
@@ -113,7 +133,7 @@ export function isDecorationType(value: unknown): value is DecorationType {
 }
 
 export function isWorldEntityType(value: unknown): value is WorldEntityType {
-  return isDecorationType(value) || value === 'wish_board' || value === 'garden_cart';
+  return isPropAssetType(value) || value === 'wish_board' || value === 'garden_cart';
 }
 
 export function getWorldEntityDisplayName(type: WorldEntityType): string {
@@ -140,8 +160,21 @@ export function getDecorationCatalogItem(type: DecorationType): DecorationCatalo
 /* 1b. 装饰资产类型、随机个体与植物生长周期                              */
 /* ------------------------------------------------------------------ */
 
-/** 场景里可摆放的全部道具资产：目录内全部 7 种装饰。 */
-export type PropAssetType = DecorationType;
+/**
+ * 场景里可摆放的点状单格道具资产：目录内除拉墙篱笆与小木门之外的全部装饰。
+ */
+export type PropAssetType = Exclude<DecorationType, 'wooden_fence' | 'wooden_gate'>;
+
+/** 线状 / 双端点吸附类装饰：连续拖拽拉墙的木篱笆与自适应小木门。 */
+export type LinearDecorationType = 'wooden_fence' | 'wooden_gate';
+
+export function isLinearDecorationType(value: unknown): value is LinearDecorationType {
+  return value === 'wooden_fence' || value === 'wooden_gate';
+}
+
+export function isPropAssetType(value: unknown): value is PropAssetType {
+  return isDecorationType(value) && !isLinearDecorationType(value);
+}
 
 /** 植物生长进度达到该值时，才开始发挥完整生态浸润作用。 */
 export const PLANT_ECOLOGY_THRESHOLD = 0.65;

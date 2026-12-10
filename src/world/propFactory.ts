@@ -480,6 +480,19 @@ export class PropFactory {
 
   update(elapsed: number): void { this.time.value = elapsed; }
 
+  /** 共享手雕木纹材质：供拉墙篱笆与小木门复用完全一致的程序化木纹与光照响应。 */
+  getWoodMaterial(): THREE.MeshStandardMaterial { return this.wood; }
+
+  /** 共享隐形点击材质：供篱笆 / 小木门的拾取盒复用，样式与点状摆件完全一致。 */
+  getHitMaterial(): THREE.MeshBasicMaterial { return this.hitMat; }
+
+  /** 共享木纹贴图组（反照率 / 高度 / 粗糙度）：供需要自定义 UV 重复度的线状木质构件复用。 */
+  getWoodMaps(): {
+    color: THREE.CanvasTexture;
+    bump: THREE.CanvasTexture;
+    roughness: THREE.CanvasTexture;
+  } { return this.woodMaps; }
+
   private foliageMaterial(kind: 'cherry' | 'green', stamp: THREE.Texture): THREE.MeshStandardMaterial {
     const material = this.share(new THREE.MeshStandardMaterial({ roughness: .96 }));
     material.map = stamp;

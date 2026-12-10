@@ -11,7 +11,7 @@ import {
   isPlantDecorationType,
   isPlantEcologicallyActive,
   isWorldEntityType,
-  type DecorationType,
+  type PropAssetType,
   type WorldEntityType,
 } from '../systems/progression';
 import type { DioramaField } from './diorama';
@@ -37,7 +37,7 @@ export interface PlacedDecorationHandle {
 
 export interface DecorationPreview {
   readonly group: THREE.Group;
-  readonly type: DecorationType;
+  readonly type: PropAssetType;
   setPosition(x: number, y: number, z: number): void;
   setValid(valid: boolean): void;
   update(dt: number, elapsed: number): void;
@@ -591,7 +591,7 @@ export class PastureDecorations {
     entry.root.position.set(x, this.field.getGroundHeight(x, z), z);
   }
 
-  createPreview(type: DecorationType): DecorationPreview {
+  createPreview(type: PropAssetType): DecorationPreview {
     const catalog = getDecorationCatalogItem(type);
     const factory = this.factory;
     const group = new THREE.Group();

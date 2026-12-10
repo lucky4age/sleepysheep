@@ -9,7 +9,9 @@ import {
 } from '../world/decorations';
 import { shapesOverlap } from '../core/obstacles';
 import {
+  isPropAssetType,
   type DecorationType,
+  type PropAssetType,
   type WorldEntityType,
 } from '../systems/progression';
 import { SoftClayGizmo } from './gizmo';
@@ -23,7 +25,7 @@ export interface DecorationPlacementOptions {
   /** 固定禁止重叠的锚点（例如不可移动的路标等） */
   getFixedObstacles: () => ReadonlyArray<{ x: number; z: number; radius?: number }>;
   /** 当新装饰物成功落地时回调（由 main.ts 扣减库存、触发草浪、存档） */
-  onPlaceNew: (type: DecorationType, x: number, z: number, yaw: number) => void;
+  onPlaceNew: (type: PropAssetType, x: number, z: number, yaw: number) => void;
   /** 当已摆放装饰物被轻点（非长按拖动）时回调（用于弹出头顶气泡动作条） */
   onTapExisting?: (handle: PlacedDecorationHandle) => void;
   /** 当已摆放装饰物被双击（360ms 内连续轻点两次）时回调（用于快捷打开看板/推车界面） */
@@ -66,7 +68,7 @@ export interface StartPlacementOptions {
   /** 连续摆放模式：左键落位后继续留在场景内摆放下一个，直到右键或 Esc 退出 */
   continuous?: boolean;
   /** 覆盖默认落位回调（例如调试台免费测试摆放，不扣库存） */
-  onPlace?: (type: DecorationType, x: number, z: number, yaw: number) => void;
+  onPlace?: (type: PropAssetType, x: number, z: number, yaw: number) => void;
   /** 摆放结束或取消时回调（用于同步调试按钮高亮态） */
   onEnd?: () => void;
   /** 自定义底部提示胶囊文案 */
@@ -74,7 +76,7 @@ export interface StartPlacementOptions {
 }
 
 interface PlacementState {
-  type: DecorationType;
+  type: PropAssetType;
   preview: DecorationPreview;
   yaw: number;
   manualYawOffset: number;
@@ -82,7 +84,7 @@ interface PlacementState {
   z: number;
   valid: boolean;
   continuous: boolean;
-  onPlace?: (type: DecorationType, x: number, z: number, yaw: number) => void;
+  onPlace?: (type: PropAssetType, x: number, z: number, yaw: number) => void;
   onEnd?: () => void;
 }
 
@@ -223,6 +225,8 @@ export class DecorationPlacementController {
   /** 从园艺小推车或调试台进入新摆放模式，显示底部克制提示胶囊与半透明预览。 */
   startPlacement(type: DecorationType, opts: StartPlacementOptions = {}): void {
     if (this.disposed || this.drag) return;
+    // 拉墙篱笆与小木门属于线状 / 双端点吸附道具，由后续 fences.ts 接管，不走点状单格预览。
+    if (!isPropAssetType(type)) return;
     this.clearPlacement(false);
 
     const preview = this.options.decorations.createPreview(type);
@@ -249,7 +253,7 @@ export class DecorationPlacementController {
     this.refreshPlacementAim(this.lastClientX, this.lastClientY);
   }
 
-  getPlacingType(): DecorationType | null {
+  getPlacingType(): PropAssetType | null {
     return this.placement?.type ?? null;
   }
 
