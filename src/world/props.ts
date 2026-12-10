@@ -1,7 +1,13 @@
 import * as THREE from 'three';
 import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
-import { STAGE_ENVELOPE_GLSL, type DioramaField } from './diorama';
+import {
+  FARMLAND_MASK_GLSL,
+  MAX_FARMLAND_PLOTS,
+  STAGE_ENVELOPE_GLSL,
+  type DioramaField,
+  type FarmlandUniformData,
+} from './diorama';
 import { Spring1D, TACTILE_SNAP_PRESETS } from '../core/spring';
 import { buildPolylineObstacles, type ObstacleShape } from '../core/obstacles';
 
@@ -192,7 +198,15 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-const FIELD_WIND = `
+export interface FieldWindUniforms {
+  uTime: THREE.IUniform<number>;
+  uSunDir: THREE.IUniform<THREE.Vector3>;
+  uSheepCount: THREE.IUniform<number>;
+  uSheepPositions: THREE.IUniform<THREE.Vector4[]>;
+  uGrassImpulses: THREE.IUniform<THREE.Vector4[]>;
+}
+
+export const FIELD_WIND_GLSL = `
   mat4 placement = modelMatrix * instanceMatrix;
   vec3 rootPos = placement[3].xyz;
   vec2 p = rootPos.xz;
@@ -235,6 +249,57 @@ const FIELD_WIND = `
   vec2 bend = wind * (1.0 - pressure) + radial / max(1.0, length(radial)) * 0.88;
   float drop = 0.45 * dot(wind, wind) * (1.0 - pressure) + 0.76 * pressure;
 `;
+
+/** 构造单株高精手雕弯茎拱叶饱满弯垂麦穗几何体，供动态耕地/麦田 InstancedMesh 复用。 */
+export function createWheatPlantGeometry(): THREE.BufferGeometry {
+  const plant = new Carving(true);
+  plant.stem([
+    V(0, 0, 0), V(0, 0.22, 0), V(0.002, 0.23, 0), V(0.012, 0.46, 0),
+    V(0.032, 0.59, 0), V(0.066, 0.68, 0), V(0.116, 0.723, 0), V(0.16, 0.72, 0),
+  ], [0.008, 0.007, 0.008, 0.006, 0.0055, 0.005, 0.0045, 0.0045], 6, 0xd9b352);
+
+  // Folded ribbon leaves have a raised midrib and taper back to a point.
+  for (let j = 0; j < 3; j++) {
+    const angle = j * 2.4 + 0.8;
+    const rings = [];
+    for (let k = 0; k <= 5; k++) {
+      const t = k / 5;
+      const reach = (0.24 - j * 0.025) * t;
+      const width = 0.001 + 0.016 * Math.sin(Math.PI * t) * (1.3 - t);
+      const x = j * 0.004 + Math.cos(angle) * reach, z = Math.sin(angle) * reach;
+      const y = 0.15 + j * 0.105 + 0.27 * t - 0.29 * t * t;
+      rings.push([V(x, y + width * 0.34, z),
+        V(x - Math.sin(angle) * width, y, z + Math.cos(angle) * width),
+        V(x, y - 0.001, z), V(x + Math.sin(angle) * width, y, z - Math.cos(angle) * width)]);
+    }
+    plant.loft(rings, 0xd9b352);
+  }
+
+  const spike = (t: number) => V(0.16 + 0.135 * t, 0.72 - 0.043 * t - 0.11 * t * t, 0.012 * t);
+  plant.stem([spike(0), spike(0.5), spike(1)], [0.005, 0.0045, 0.003], 4, 0xecc55b);
+  for (let j = 0; j < 12; j++) {
+    const t = j / 12, angle = j * 2.4;
+    const base = spike(t);
+    const belly = spike(t + 0.065).add(V(0.012, 0.017 * Math.cos(angle), 0.021 * Math.sin(angle)));
+    const tip = belly.clone().add(V(0.023, -0.019, 0.009 * Math.sin(angle)));
+    plant.stem([base, belly, tip], [0.004, 0.016 * (1 - 0.28 * t), 0.002], 5,
+      j % 3 ? 0xecc55b : 0xf8df8b);
+    if (j % 2 === 0) {
+      plant.stem([tip, tip.clone().add(V(0.052, -0.044 - t * 0.022, 0.024 * Math.sin(angle)))],
+        [0.0018, 0.0003], 3, 0xf8df8b);
+    }
+  }
+  const geometry = plant.geometry();
+  const positions = geometry.getAttribute('position'), colors = geometry.getAttribute('color');
+  const green = new THREE.Color(0x9bb058);
+  const tint = new THREE.Color();
+  for (let i = 0; i < positions.count; i++) {
+    const mix = 1 - THREE.MathUtils.smoothstep(positions.getY(i), 0, 0.54);
+    tint.fromBufferAttribute(colors, i).lerp(green, mix);
+    colors.setXYZ(i, tint.r, tint.g, tint.b);
+  }
+  return geometry;
+}
 
 type FoliageKind = 'cherry' | 'green' | 'hedge';
 
@@ -522,6 +587,7 @@ export class PastureProps {
   private readonly sheepShake = new Uint8Array(12);
 
   private readonly expansionProgress: THREE.IUniform<number>;
+  private readonly farmlandUniforms: FarmlandUniformData;
   private readonly stagePaperColor = { value: new THREE.Color(0xf7f4ec) };
   private readonly bridgeGroup = new THREE.Group();
   private bridgeParts: BridgePart[] = [];
@@ -534,9 +600,15 @@ export class PastureProps {
     field: DioramaField,
     private readonly environment: THREE.Texture | null = null,
     expansionProgress: THREE.IUniform<number> = { value: 3 },
+    farmlandUniforms?: FarmlandUniformData,
   ) {
     this.field = field;
     this.expansionProgress = expansionProgress;
+    this.farmlandUniforms = farmlandUniforms ?? {
+      rects: { value: Array.from({ length: MAX_FARMLAND_PLOTS }, () => new THREE.Vector4()) },
+      meta: { value: Array.from({ length: MAX_FARMLAND_PLOTS }, () => new THREE.Vector4(1, 0, 1, 0)) },
+      count: { value: 0 },
+    };
     this.rng = mulberry32(0x51a9c0de);
     this.group.name = 'Pasture props';
 
@@ -544,7 +616,6 @@ export class PastureProps {
 
     this.buildHedge();
     this.buildFoliage();
-    this.buildWheat();
     this.buildPetals();
     this.buildClouds();
     // 木纹材质自带的种子 RNG 独立，提前创建不影响桥/篱笆的布点序列。
@@ -608,6 +679,11 @@ export class PastureProps {
   setSunDirection(dir: THREE.Vector3): void {
     this.grassUniforms.uSunDir.value.copy(dir).normalize();
     this.cloudSunDir.value.copy(dir).normalize();
+  }
+
+  /** 共享给动态耕地麦穗的风浪/小羊拨麦/草浪波纹 Uniform 引用。 */
+  getFieldWindUniforms(): FieldWindUniforms {
+    return this.grassUniforms;
   }
 
   /** 同步昼夜画纸底色，让未开放边界处的草木平滑渐隐融入背景纸面。 */
@@ -1208,7 +1284,7 @@ export class PastureProps {
       `);
       shader.fragmentShader = `
         uniform vec3 uSunDir;
-        varying float vBladeT, vWindHighlight, vTrample;
+        varying float vBladeT, vWindHighlight, vTrample, vFarmGold;
         varying vec2 vTint;
         varying vec3 vGrassWorldPos;
       ` + shader.fragmentShader;
@@ -1219,7 +1295,7 @@ export class PastureProps {
         vec3 root = mix(vec3(0.041, 0.125, 0.022), vec3(0.078, 0.205, 0.037), vTint.x);
         vec3 leaf = mix(vec3(0.098, 0.262, 0.034), vec3(0.25, 0.479, 0.068), vTint.x);
         leaf = mix(leaf, vec3(0.31, 0.33, 0.063), tip * smoothstep(0.73, 0.92, vTint.x));
-        leaf = mix(leaf, vec3(0.52, 0.36, 0.075), tip * vTint.y);
+        leaf = mix(leaf, vec3(0.52, 0.36, 0.075), tip * max(vTint.y, vFarmGold));
         diffuseColor.rgb = mix(root, leaf, smoothstep(0.0, 0.96, vBladeT))
           * mix(0.46, 1.0, smoothstep(0.0, 0.52, vBladeT));
         diffuseColor.rgb *= 1.0 - 0.14 * (1.0 - vWindHighlight) * tip;
@@ -1236,29 +1312,40 @@ export class PastureProps {
 
   /** Share the silhouette and soft blade normals between the beauty and GTAO passes. */
   private applyGrassDeformation(shader: THREE.WebGLProgramParametersWithUniforms): void {
-    Object.assign(shader.uniforms, this.grassUniforms);
+    Object.assign(shader.uniforms, this.grassUniforms, {
+      uFarmlandRects: this.farmlandUniforms.rects,
+      uFarmlandMeta: this.farmlandUniforms.meta,
+      uFarmlandCount: this.farmlandUniforms.count,
+    });
     shader.vertexShader = `
       uniform float uTime;
       uniform vec4 uSheepPositions[12];
       uniform vec4 uGrassImpulses[6];
       uniform int uSheepCount;
-      varying float vBladeT, vWindHighlight, vTrample;
+      ${FARMLAND_MASK_GLSL}
+      varying float vBladeT, vWindHighlight, vTrample, vFarmGold;
       varying vec3 vGrassWorldPos;
     ` + shader.vertexShader;
     shader.vertexShader = shader.vertexShader.replace('#include <beginnormal_vertex>', `
       #include <beginnormal_vertex>
-      ${FIELD_WIND}
+      ${FIELD_WIND_GLSL}
+      float farmGrowth = 1.0;
+      float farmLocalX = 0.0;
+      float farmMask = evalFarmlandMask(p, farmGrowth, farmLocalX);
+      // 耕地内草叶平滑缩矮退让入土；退田时 activeAlpha 归零，草海原地柔和长回。
+      float grassKeep = 1.0 - smoothstep(0.06, 0.68, farmMask);
       vBladeT = uv.y;
       vWindHighlight = smoothstep(0.18, 0.92, wave);
       vTrample = pressure;
-      float height = length(placement[1].xyz);
+      vFarmGold = smoothstep(0.04, 0.45, farmMask) * smoothstep(0.35, 0.95, farmGrowth) * 0.65;
+      float height = length(placement[1].xyz) * grassKeep;
       bend += windDir * (0.18 * wave * (1.0 - pressure));
       drop += 0.09 * wave * wave * (1.0 - pressure);
       vec3 offset = vec3(bend.x, -drop, bend.y) * (height * position.y * uv.y);
       // The instance axes are orthogonal: project the world offset back into blade space.
       vec3 localOffset = vec3(dot(offset, placement[0].xyz), dot(offset, placement[1].xyz),
                               dot(offset, placement[2].xyz))
-        / vec3(dot(placement[0].xyz, placement[0].xyz), height * height,
+        / vec3(dot(placement[0].xyz, placement[0].xyz), max(height * height, 0.0004),
                dot(placement[2].xyz, placement[2].xyz));
     `).replace('#include <defaultnormal_vertex>', `
       #include <defaultnormal_vertex>
@@ -1268,7 +1355,12 @@ export class PastureProps {
       transformedNormal = mat3(viewMatrix) * (groomed + vec3(bend.x, 0.0, bend.y) * (uv.y * 0.42));
     `).replace('#include <begin_vertex>', `
       #include <begin_vertex>
-      transformed += localOffset;
+      if (grassKeep <= 0.015) {
+        transformed = vec3(0.0, -3.5, 0.0);
+      } else {
+        transformed.y *= grassKeep;
+        transformed += localOffset * grassKeep;
+      }
       vGrassWorldPos = (placement * vec4(transformed, 1.0)).xyz;
     `);
     // Undo Three's back-face flip: both sides share the same terrain lighting.
@@ -1328,13 +1420,9 @@ export class PastureProps {
       if (!field.isInsideFullIsland(x, z, margin)) continue;
       const bank = field.getStreamDistance(x, z) - streamLimit;
       const path = field.getPathDistance(x, z) - 0.36;
-      const wheat = field.getWheatMask(x, z);
       const ground = field.getGroundHeight(x, z);
-      // Hedge biomes include open gaps between shrubs. Only exclude submerged banks
-      // and the planted wheat interior, including near the bridge approaches.
+      // 全干草地密铺草海；动态麦田退让由草海 GPU Shader 实时驱动，退田时草叶原地长回。
       if (bank < 0 || path < 0 || ground < field.waterLevel + 0.012) continue;
-      const cropEdge = smoothstep(wheat, 0.24, 0.64) * smoothstep(path, 0.48, 0.76);
-      if (cropEdge >= 1 || random() < cropEdge) continue;
       let treeDistSq = Infinity;
       for (const tree of this.treeBases) {
         treeDistSq = Math.min(treeDistSq, (x - tree.x) ** 2 + (z - tree.z) ** 2);
@@ -1352,7 +1440,7 @@ export class PastureProps {
         }
         edge = smoothstep(lo, margin, margin + 0.66);
       }
-      const fringe = Math.min(edge, smoothstep(bank, 0, 0.35), smoothstep(path, 0, 0.26), 1 - cropEdge);
+      const fringe = Math.min(edge, smoothstep(bank, 0, 0.35), smoothstep(path, 0, 0.26));
       const zone = clamp(0.5 + noise.noise(x * 0.38, z * 0.38, 3.4), 0, 1);
       const shelter = Math.max(1 - smoothstep(treeDistSq, 0.4, 3.8), smoothstep(ground, 0.25, 0.57));
       const accent = random() < 0.08 ? 0.035 : 0;
@@ -1364,8 +1452,7 @@ export class PastureProps {
       this.dummy.scale.set(spread, height, spread);
       this.dummy.updateMatrix();
       mesh.setMatrixAt(count, this.dummy.matrix);
-      const gold = random() < 0.28 ? smoothstep(wheat, 0, 0.18) : 0;
-      tints.setXY(count++, 0.76 * zone + random() * 0.24, gold);
+      tints.setXY(count++, 0.76 * zone + random() * 0.24, 0);
     }
     mesh.count = this.grassFullCount = count;
     this.grassMesh = mesh;
@@ -1744,144 +1831,6 @@ export class PastureProps {
       this.instanced.push(cards);
       lobes.length = 0;
     }
-  }
-
-  // ------------------------------------------------------------------- wheat
-
-  private wheatPlant(): THREE.BufferGeometry {
-    const plant = new Carving(true);
-    plant.stem([
-      V(0, 0, 0), V(0, 0.22, 0), V(0.002, 0.23, 0), V(0.012, 0.46, 0),
-      V(0.032, 0.59, 0), V(0.066, 0.68, 0), V(0.116, 0.723, 0), V(0.16, 0.72, 0),
-    ], [0.008, 0.007, 0.008, 0.006, 0.0055, 0.005, 0.0045, 0.0045], 6, 0xd9b352);
-
-    // Folded ribbon leaves have a raised midrib and taper back to a point.
-    for (let j = 0; j < 3; j++) {
-      const angle = j * 2.4 + 0.8;
-      const rings = [];
-      for (let k = 0; k <= 5; k++) {
-        const t = k / 5;
-        const reach = (0.24 - j * 0.025) * t;
-        const width = 0.001 + 0.016 * Math.sin(Math.PI * t) * (1.3 - t);
-        const x = j * 0.004 + Math.cos(angle) * reach, z = Math.sin(angle) * reach;
-        const y = 0.15 + j * 0.105 + 0.27 * t - 0.29 * t * t;
-        rings.push([V(x, y + width * 0.34, z),
-          V(x - Math.sin(angle) * width, y, z + Math.cos(angle) * width),
-          V(x, y - 0.001, z), V(x + Math.sin(angle) * width, y, z - Math.cos(angle) * width)]);
-      }
-      plant.loft(rings, 0xd9b352);
-    }
-
-    const spike = (t: number) => V(0.16 + 0.135 * t, 0.72 - 0.043 * t - 0.11 * t * t, 0.012 * t);
-    plant.stem([spike(0), spike(0.5), spike(1)], [0.005, 0.0045, 0.003], 4, 0xecc55b);
-    for (let j = 0; j < 12; j++) {
-      const t = j / 12, angle = j * 2.4;
-      const base = spike(t);
-      const belly = spike(t + 0.065).add(V(0.012, 0.017 * Math.cos(angle), 0.021 * Math.sin(angle)));
-      const tip = belly.clone().add(V(0.023, -0.019, 0.009 * Math.sin(angle)));
-      plant.stem([base, belly, tip], [0.004, 0.016 * (1 - 0.28 * t), 0.002], 5,
-        j % 3 ? 0xecc55b : 0xf8df8b);
-      if (j % 2 === 0) {
-        plant.stem([tip, tip.clone().add(V(0.052, -0.044 - t * 0.022, 0.024 * Math.sin(angle)))],
-          [0.0018, 0.0003], 3, 0xf8df8b);
-      }
-    }
-    const geometry = plant.geometry();
-    const positions = geometry.getAttribute('position'), colors = geometry.getAttribute('color');
-    const green = new THREE.Color(0x9bb058);
-    for (let i = 0; i < positions.count; i++) {
-      const mix = 1 - THREE.MathUtils.smoothstep(positions.getY(i), 0, 0.54);
-      this.tint.fromBufferAttribute(colors, i).lerp(green, mix);
-      colors.setXYZ(i, this.tint.r, this.tint.g, this.tint.b);
-    }
-    return geometry;
-  }
-
-  private applyWheatDeformation(
-    shader: THREE.WebGLProgramParametersWithUniforms,
-    emitGoldVarying = false,
-  ): void {
-    Object.assign(shader.uniforms, this.grassUniforms);
-    shader.vertexShader = `
-      uniform float uTime;
-      uniform vec4 uSheepPositions[12];
-      uniform vec4 uGrassImpulses[6];
-      uniform int uSheepCount;
-      ${emitGoldVarying ? 'varying float vGold;' : ''}
-    ` + shader.vertexShader;
-    shader.vertexShader = shader.vertexShader.replace('#include <beginnormal_vertex>', `
-      #include <beginnormal_vertex>
-      ${FIELD_WIND}
-      float flex = smoothstep(0.05, 0.75, position.y);
-      float head = smoothstep(0.13, 0.24, position.x) * smoothstep(0.52, 0.57, position.y);
-      // The hanging spike moves with its attachment even below the stem tip.
-      flex = mix(flex, 1.0, head);
-      vec2 lean = bend * 0.38;
-      vec2 drift = lean * flex + windDir * head * sin(front * 3.1 + uTime * 4.2) * 0.009;
-      vec3 shift = vec3(drift.x, -0.12 * drop * flex, drift.y);
-      ${emitGoldVarying ? 'vGold = flex;' : ''}
-    `).replace('#include <defaultnormal_vertex>', `
-      #include <defaultnormal_vertex>
-      vec3 slope = mat3(viewMatrix) * vec3(lean.x, 0., lean.y);
-      transformedNormal -= viewMatrix[1].xyz * dot(transformedNormal, slope) * (1.0 - head);
-    `).replace('#include <begin_vertex>', `
-      #include <begin_vertex>
-      transformed += transpose(mat3(placement)) * shift / dot(placement[0].xyz, placement[0].xyz);
-    `);
-  }
-
-  private wheatMaterial(): THREE.MeshStandardMaterial {
-    const material = this.clay(0xffffff, 0.84, 0.42);
-    material.vertexColors = true;
-    material.onBeforeCompile = shader => {
-      this.applyStageClip(shader);
-      this.applyWheatDeformation(shader, true);
-      shader.fragmentShader = 'varying float vGold;\n' + shader.fragmentShader;
-      shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', `
-        #if NUM_DIR_LIGHTS > 0
-          float through = smoothstep(0.05, 0.95, dot(-normalize(vViewPosition), directionalLights[0].direction));
-          outgoingLight += vec3(0.35, 0.21, 0.045) * directionalLights[0].color * through * vGold * 0.25;
-        #endif
-        #include <opaque_fragment>
-      `);
-    };
-    return material;
-  }
-
-  private buildWheat(): void {
-    const mesh = this.batch('Ripening wheat', this.wheatPlant(), this.wheatMaterial(), 900);
-    mesh.frustumCulled = false;
-    let count = 0;
-    for (let attempt = 0; count < 900 && attempt < 48000; attempt++) {
-      const x = 1.6 + this.rng() * 8.2, z = 1.8 + this.rng() * 6.8;
-      if (this.field.getWheatMask(x, z) <= 0.25 || !this.field.isInPlaceableZone(x, z, { radius: 0.15, allowWheat: true, useFullIsland: true })) continue;
-      this.dummy.position.set(x, this.groundY(x, z), z);
-      this.dummy.rotation.set(0, this.rng() * TAU, 0);
-      this.dummy.scale.setScalar(0.78 + this.rng() * 0.43);
-      this.dummy.updateMatrix();
-      mesh.setMatrixAt(count++, this.dummy.matrix);
-    }
-    mesh.count = count;
-
-    // 与草海同款：为 GTAO 深度/法线通道提供同步风弯的 normalMaterial，彻底消除背后栅栏 AO 透印到麦穗上的半透明假象。
-    const normalMaterial = new THREE.MeshNormalMaterial();
-    normalMaterial.onBeforeCompile = shader => {
-      this.applyWheatDeformation(shader, false);
-      this.applyStageClip(shader, true);
-    };
-    this.materials.add(normalMaterial);
-    let normalPassCount = 0;
-    mesh.onBeforeRender = (renderer, scene, camera, geom, override, group) => {
-      if (!(override instanceof THREE.MeshNormalMaterial)) return;
-      mesh.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse, mesh.matrixWorld);
-      mesh.normalMatrix.getNormalMatrix(mesh.modelViewMatrix);
-      renderer.renderBufferDirect(camera, scene, geom, normalMaterial, mesh, group);
-      normalPassCount = mesh.count;
-      mesh.count = 0;
-    };
-    mesh.onAfterRender = (_renderer, _scene, _camera, _geom, override) => {
-      if (override instanceof THREE.MeshNormalMaterial) mesh.count = normalPassCount;
-    };
   }
 
   // ------------------------------------------------------------------ daisies

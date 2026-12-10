@@ -18,7 +18,8 @@ export type DecorationType =
   | 'river_stone'
   | 'windmill'
   | 'wooden_fence'
-  | 'wooden_gate';
+  | 'wooden_gate'
+  | 'wheat_field';
 
 /** 场景中全部可移动/转向的实体类型（含不可收回的核心实景入口）。 */
 export type WorldEntityType = PropAssetType | 'wish_board' | 'garden_cart';
@@ -73,6 +74,15 @@ export const DECORATION_CATALOG: readonly DecorationCatalogItem[] = [
     effect: '自动吸附两段篱笆间的空隙，小羊经过时轻推穿行',
     footprintRadius: 0.55,
     accentColor: '#c99763',
+  },
+  {
+    type: 'wheat_field',
+    name: '田园麦田',
+    price: 20,
+    minStage: 1,
+    effect: '自由划块种下随风麦浪，成熟后助力孕育「麦穗焦糖羊」',
+    footprintRadius: 1.0,
+    accentColor: '#d9ad48',
   },
   {
     type: 'stone_lantern',
@@ -161,9 +171,9 @@ export function getDecorationCatalogItem(type: DecorationType): DecorationCatalo
 /* ------------------------------------------------------------------ */
 
 /**
- * 场景里可摆放的点状单格道具资产：目录内除拉墙篱笆与小木门之外的全部装饰。
+ * 场景里可摆放的点状单格道具资产：目录内除拉墙篱笆、小木门与动态麦田之外的全部装饰。
  */
-export type PropAssetType = Exclude<DecorationType, 'wooden_fence' | 'wooden_gate'>;
+export type PropAssetType = Exclude<DecorationType, 'wooden_fence' | 'wooden_gate' | 'wheat_field'>;
 
 /** 线状 / 双端点吸附类装饰：连续拖拽拉墙的木篱笆与自适应小木门。 */
 export type LinearDecorationType = 'wooden_fence' | 'wooden_gate';
@@ -172,14 +182,26 @@ export function isLinearDecorationType(value: unknown): value is LinearDecoratio
   return value === 'wooden_fence' || value === 'wooden_gate';
 }
 
+/** 动态耕地 / 麦田地块类装饰：按矩形地块自由划块，独立存档与离线生长。 */
+export type FarmlandDecorationType = 'wheat_field';
+
+export function isFarmlandDecorationType(value: unknown): value is FarmlandDecorationType {
+  return value === 'wheat_field';
+}
+
 export function isPropAssetType(value: unknown): value is PropAssetType {
-  return isDecorationType(value) && !isLinearDecorationType(value);
+  return isDecorationType(value)
+    && !isLinearDecorationType(value)
+    && !isFarmlandDecorationType(value);
 }
 
 /** 植物生长进度达到该值时，才开始发挥完整生态浸润作用。 */
 export const PLANT_ECOLOGY_THRESHOLD = 0.65;
 
 const HOUR_SECONDS = 3600;
+
+/** 动态麦田从嫩绿秧苗长成金黄饱满麦浪所需秒数（2 小时）。 */
+export const FARMLAND_GROWTH_SECONDS = 2 * HOUR_SECONDS;
 
 /**
  * 植物从幼苗长到成熟所需的秒数。
@@ -189,6 +211,7 @@ const PLANT_GROWTH_SECONDS: Readonly<Record<string, number>> = {
   sakura_tree: 3 * HOUR_SECONDS,
   green_tree: 3 * HOUR_SECONDS,
   flower_patch: 1.5 * HOUR_SECONDS,
+  wheat_field: FARMLAND_GROWTH_SECONDS,
 };
 
 /** 返回该道具从幼苗长到成熟所需秒数；非植物返回 0。 */

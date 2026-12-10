@@ -10,6 +10,7 @@ import { DayNightSystem, type DayNightFrame, type TimeMode } from './world/dayNi
 import { PastureProps } from './world/props';
 import { WindTrails } from './world/windTrails';
 import { PastureDecorations, createDefaultWorldProps } from './world/decorations';
+import { PastureFarmland, createDefaultWorldFarmlands } from './world/farmland';
 import { PastureFences, createDefaultWorldFences } from './world/fences';
 import { PropFactory } from './world/propFactory';
 import { SheepFlock } from './entities/sheepAI';
@@ -17,6 +18,7 @@ import { setSheepSunDirection } from './entities/sheepMesh';
 import { WoolBallSystem } from './entities/woolBall';
 import { PasturePointerController } from './interaction/pointer';
 import { DecorationPlacementController } from './interaction/placement';
+import { FarmlandPlacementController } from './interaction/farmlandPlacement';
 import { FencePlacementController } from './interaction/fencePlacement';
 import { CornerControls } from './ui/cornerControls';
 import { BreedCodexPanel } from './ui/breedCodex';
@@ -36,6 +38,7 @@ import {
   findEligibleSheepForWish,
   getDecorationCatalogItem,
   getStageConfig,
+  isFarmlandDecorationType,
   isLinearDecorationType,
   isPlantDecorationType,
   replenishWishes,
@@ -311,6 +314,16 @@ interface SheepDebug {
     opts?: { seed?: number; growthProgress?: number; yaw?: number },
   ) => string | null;
   getDecorations: () => SavedDecoration[];
+  addFarmlandPlot: (
+    x: number,
+    z: number,
+    halfWidth: number,
+    halfDepth: number,
+    opts?: { yaw?: number; growthProgress?: number },
+  ) => string | null;
+  removeFarmlandPlot: (id: string) => boolean;
+  setFarmlandGrowth: (progress: number) => void;
+  getFarmlands: () => ReturnType<PastureFarmland['exportSaveData']>;
 }
 
 declare global {
@@ -444,6 +457,7 @@ const props = new PastureProps(
   diorama.field,
   environmentTarget.texture,
   diorama.getExpansionProgressUniform(),
+  diorama.getFarmlandUniforms(),
 );
 props.setPaperColor(initialFrame.paperColor);
 props.setSunDirection(initialFrame.lightDirection);
@@ -451,6 +465,29 @@ if (initialPowerSave) props.setGrassDensityScale(0.55);
 diorama.setCloudShadows(props.getCloudShadows());
 props.setWaterSplashHandler((x, z, strength) => diorama.addWaterRipple(x, z, strength));
 engine.scene.add(props.group);
+
+// 动态耕地/麦田系统（Step 2.3e）：初始 Stage 2 东南谷地保留 1 片原生示范麦田，支持自由划块新种与退田恢复草地。
+const initialFarmlands = (() => {
+  const saved = loadedSave?.farmlands ?? [];
+  if (!loadedSave || !loadedSave.worldFarmlandsSeeded) {
+    const defaults = createDefaultWorldFarmlands();
+    const existingIds = new Set(saved.map((p) => p.id));
+    return [...saved, ...defaults.filter((p) => !existingIds.has(p.id))];
+  }
+  return saved;
+})();
+
+const farmland = new PastureFarmland(
+  diorama.field,
+  props.getFieldWindUniforms(),
+  diorama.getFarmlandUniforms(),
+  (slots) => diorama.setFarmlandSlots(slots),
+  diorama.getExpansionProgressUniform(),
+  environmentTarget.texture,
+);
+farmland.setPaperColor(initialFrame.paperColor);
+farmland.loadFromSave(initialFarmlands);
+engine.scene.add(farmland.group);
 
 // 高精共享资产工厂：全场景可动实体共用同一套几何体与材质。
 const propFactory = new PropFactory({ environment: environmentTarget.texture });
@@ -543,6 +580,7 @@ if (loadedSave) {
     grassHealth = startupSettlement.grassHealthAfter;
     for (const breedId of startupSettlement.maturedBreeds) discoveredBreeds.add(breedId);
     decorations.applyOfflineState(startupSettlement.updatedDecorations);
+    farmland.loadFromSave(startupSettlement.updatedFarmlands);
   }
 }
 
@@ -672,6 +710,18 @@ const propToolbar = new PropToolbar({
     debugConsole?.refresh();
     scheduleSave();
   },
+  onRetireFarmland: (handle) => {
+    farmlandPlacement.setSelectedPlot(null);
+    const result = farmland.removePlot(handle.id);
+    if (!result.removed) return;
+    if (!result.wasNative) {
+      decorationInventory.wheat_field = (decorationInventory.wheat_field ?? 0) + 1;
+    }
+    props.addGrassImpulse(handle.x, handle.z, 1.05);
+    worldPanels?.refresh();
+    debugConsole?.refresh();
+    scheduleSave();
+  },
 });
 
 let nextDecoSeq = 1;
@@ -687,6 +737,7 @@ const placementController = new DecorationPlacementController({
   getFixedObstacles: () => props.getPlacementObstacles(),
   onTapExisting: (handle) => {
     sheepToolbar.hide();
+    farmlandPlacement.setSelectedPlot(null);
     decorations.triggerTapBounce(handle.id);
     propToolbar.show(handle);
     propToolbar.setRotating(placementController.getRotatingId() === handle.id);
@@ -786,8 +837,49 @@ const fencePlacement = new FencePlacementController({
   },
   onTapExisting: (handle) => {
     sheepToolbar.hide();
+    farmlandPlacement.setSelectedPlot(null);
     placementController.stopRotateMode();
     propToolbar.showFence(handle, () => fences.getEntityAnchor(handle.id));
+  },
+  onCancel: () => {
+    debugConsole?.refresh();
+  },
+});
+
+const farmlandPlacement = new FarmlandPlacementController({
+  domElement: engine.domElement,
+  camera: pastureCamera.camera,
+  scene: engine.scene,
+  field: diorama.field,
+  farmland,
+  getBlockingObstacles: () => [
+    ...decorations.getSolidObstacles(),
+    ...fences.getSolidObstacles(),
+    ...props.getSheepStaticObstacles(),
+  ],
+  onPlacePlot: (x, z, halfWidth, halfDepth, yaw) => {
+    const owned = decorationInventory.wheat_field ?? 0;
+    if (owned <= 0) return false;
+    const added = farmland.addPlot({ x, z, halfWidth, halfDepth, yaw, growthProgress: 0 });
+    if (!added) return false;
+    if (owned <= 1) delete decorationInventory.wheat_field;
+    else decorationInventory.wheat_field = owned - 1;
+    props.addGrassImpulse(x, z, 1.15);
+    worldPanels?.refresh();
+    debugConsole?.refresh();
+    scheduleSave();
+    return (decorationInventory.wheat_field ?? 0) > 0;
+  },
+  onTapExisting: (handle) => {
+    sheepToolbar.hide();
+    placementController.stopRotateMode();
+    farmlandPlacement.setSelectedPlot(handle);
+    propToolbar.showFarmland(handle, () => {
+      const fresh = farmland.getPlotById(handle.id);
+      if (!fresh) return null;
+      const p = fresh.getWorldAnchor();
+      return { x: p.x, y: p.y, z: p.z };
+    });
   },
   onCancel: () => {
     debugConsole?.refresh();
@@ -803,6 +895,7 @@ pointerController = new PasturePointerController({
   woolBalls,
   onSelectAgent: (agent) => {
     propToolbar.hide();
+    farmlandPlacement.setSelectedPlot(null);
     sheepToolbar.show(agent);
   },
   onSheepLand: (x, z, biome) => {
@@ -812,16 +905,22 @@ pointerController = new PasturePointerController({
   },
   onGroundTap: (x, z, biome) => {
     propToolbar.hide();
+    farmlandPlacement.setSelectedPlot(null);
     if (biome === 'stream') diorama.addWaterRipple(x, z, 0.58);
     else props.addGrassImpulse(x, z, 0.85);
   },
-  isExternalBusy: () => placementController.isBusy() || fencePlacement.isBusy(),
+  isExternalBusy: () =>
+    placementController.isBusy()
+    || fencePlacement.isBusy()
+    || farmlandPlacement.isActive(),
   tryExternalPointerDown: (event, ray) =>
     placementController.tryBeginExistingPointerDown(event, ray)
-    || fencePlacement.tryBeginExistingPointerDown(event, ray),
+    || fencePlacement.tryBeginExistingPointerDown(event, ray)
+    || farmlandPlacement.tryBeginExistingPointerDown(event, ray),
   hasExternalHover: (ray) =>
     placementController.hitDecorationAtRay(ray) !== null
-    || fencePlacement.hitFenceAtRay(ray) !== null,
+    || fencePlacement.hitFenceAtRay(ray) !== null
+    || farmlandPlacement.hitPlotAtRay(ray) !== null,
   getBridgeSurfaceHeight: (x, z) => props.getBridgeSurfaceHeight(x, z),
   getSolidObstacles: () => [
     ...decorations.getSolidObstacles(),
@@ -870,6 +969,8 @@ const captureCleanScreenshot = (): string | null => {
   placementController.stopRotateMode();
   placementController.cancelPlacement();
   fencePlacement.cancel();
+  farmlandPlacement.cancel();
+  farmlandPlacement.setSelectedPlot(null);
   cornerControls.setHiddenForCapture(true);
   debugConsole?.setHiddenForCapture(true);
   const wasColliderVisible = colliderOverlay.isEnabled();
@@ -1027,14 +1128,23 @@ worldPanels = new WorldPanels({
     if ((decorationInventory[type] ?? 0) <= 0) return;
     sheepToolbar.hide();
     propToolbar.hide();
+    farmlandPlacement.setSelectedPlot(null);
     codexPanel?.close();
+    if (isFarmlandDecorationType(type)) {
+      placementController.cancelPlacement();
+      fencePlacement.cancel();
+      farmlandPlacement.startPlantMode();
+      return;
+    }
     if (isLinearDecorationType(type)) {
       placementController.cancelPlacement();
+      farmlandPlacement.cancel();
       if (type === 'wooden_fence') fencePlacement.startFenceMode();
       else fencePlacement.startGateMode();
       return;
     }
     fencePlacement.cancel();
+    farmlandPlacement.cancel();
     placementController.startPlacement(type);
   },
 });
@@ -1101,6 +1211,7 @@ const applyDayNightFrame = (frame: DayNightFrame) => {
   diorama.setWaterLighting(waterLightingPayload);
 
   props.setPaperColor(frame.paperColor);
+  farmland.setPaperColor(frame.paperColor);
   props.setSunDirection(frame.lightDirection);
   cloudPalettePayload.lit = frame.cloudLit;
   cloudPalettePayload.shade = frame.cloudShade;
@@ -1164,20 +1275,52 @@ debugConsole = new DebugConsole({
       postProcessing: engine.isPostProcessingEnabled(),
       showColliders: colliderOverlay.isEnabled(),
       avgPlantGrowth,
-      placingType: fencePlacement.getActiveType() ?? placementController.getPlacingType(),
+      placingType:
+        farmlandPlacement.getActiveType()
+        ?? fencePlacement.getActiveType()
+        ?? placementController.getPlacingType(),
     };
   },
   onSetPlantGrowth: (progress) => {
     decorations.setAllPlantGrowth(progress);
+    farmland.setAllGrowth(progress);
     syncEnvironmentSpots();
     scheduleSave();
   },
   onAdvancePlantGrowth: (seconds) => {
     decorations.advancePlantGrowth(seconds);
+    farmland.advanceGrowth(seconds);
     syncEnvironmentSpots();
     scheduleSave();
   },
   onTogglePlaceDecoration: (type) => {
+    if (isFarmlandDecorationType(type)) {
+      if (farmlandPlacement.getActiveType() === type) {
+        farmlandPlacement.cancel();
+        return '已退出测试划块种麦田模式';
+      }
+      sheepToolbar.hide();
+      propToolbar.hide();
+      farmlandPlacement.setSelectedPlot(null);
+      codexPanel?.close();
+      worldPanels?.close();
+      placementController.cancelPlacement();
+      fencePlacement.cancel();
+      farmlandPlacement.startPlantMode({
+        continuous: true,
+        onPlace: (x, z, halfWidth, halfDepth, yaw) => {
+          const added = farmland.addPlot({ x, z, halfWidth, halfDepth, yaw, growthProgress: 0 });
+          if (!added) return false;
+          props.addGrassImpulse(x, z, 1.15);
+          worldPanels?.refresh();
+          debugConsole?.refresh();
+          scheduleSave();
+          return true;
+        },
+        onEnd: () => debugConsole?.refresh(),
+      });
+      return '划块麦田模式：左键选起点与对角拉出麦田，右键重选或退出';
+    }
     if (isLinearDecorationType(type)) {
       if (fencePlacement.getActiveType() === type) {
         fencePlacement.cancel();
@@ -1185,9 +1328,11 @@ debugConsole = new DebugConsole({
       }
       sheepToolbar.hide();
       propToolbar.hide();
+      farmlandPlacement.setSelectedPlot(null);
       codexPanel?.close();
       worldPanels?.close();
       placementController.cancelPlacement();
+      farmlandPlacement.cancel();
       if (type === 'wooden_fence') {
         fencePlacement.startFenceMode({
           continuous: true,
@@ -1225,6 +1370,8 @@ debugConsole = new DebugConsole({
       return '已退出测试摆放模式';
     }
     fencePlacement.cancel();
+    farmlandPlacement.cancel();
+    farmlandPlacement.setSelectedPlot(null);
     sheepToolbar.hide();
     codexPanel?.close();
     worldPanels?.close();
@@ -1389,6 +1536,7 @@ window.addEventListener('keydown', (event) => {
     }
     sheepToolbar.hide();
     propToolbar.hide();
+    farmlandPlacement.setSelectedPlot(null);
   }
 });
 
@@ -1421,11 +1569,13 @@ function buildSaveSnapshot(): PastureSaveData {
     restingWoolBalls: woolBalls.exportResting(),
     decorations: decorations.exportState(),
     ...fences.getSnapshot(),
+    farmlands: farmland.exportSaveData(),
     decorationInventory: { ...decorationInventory },
     wishes: activeWishes.map((w) => ({ ...w })),
     completedWishCount,
     worldPropsSeeded: true,
     worldFencesSeeded: true,
+    worldFarmlandsSeeded: true,
     discoveredBreeds: Array.from(discoveredBreeds),
     cloudPasture: cloudPasture.map((sheep) => ({
       ...sheep,
@@ -1474,6 +1624,7 @@ function settleAndApply(elapsedSeconds: number): OfflineSettlementSummary {
       woolBalls.spawnResting(drop.x, drop.z, drop.color);
     }
     decorations.applyOfflineState(summary.updatedDecorations);
+    farmland.loadFromSave(summary.updatedFarmlands);
     syncEnvironmentSpots();
     codexPanel?.refresh();
   }
@@ -1517,8 +1668,10 @@ engine.onUpdate((dt, elapsed) => {
   propFactory.update(elapsed);
   decorations.update(dt, elapsed, dnFrame.lampGlow);
   fences.update(dt, elapsed, flock.agents);
+  farmland.update(dt);
   placementController.update(dt, elapsed);
   fencePlacement.update(dt, elapsed);
+  farmlandPlacement.update(dt, elapsed);
 
   pastureCamera.update(dt);
   diorama.update(dt, elapsed);
@@ -1659,11 +1812,13 @@ window.__sheepDebug = {
   }),
   setPlantGrowth: (progress) => {
     decorations.setAllPlantGrowth(progress);
+    farmland.setAllGrowth(progress);
     syncEnvironmentSpots();
     scheduleSave();
   },
   advancePlantGrowth: (seconds) => {
     decorations.advancePlantGrowth(seconds);
+    farmland.advanceGrowth(seconds);
     syncEnvironmentSpots();
     scheduleSave();
   },
@@ -1689,4 +1844,29 @@ window.__sheepDebug = {
     return id;
   },
   getDecorations: () => decorations.exportState(),
+  addFarmlandPlot: (x, z, halfWidth, halfDepth, opts = {}) => {
+    const added = farmland.addPlot({
+      x,
+      z,
+      halfWidth,
+      halfDepth,
+      yaw: opts.yaw ?? 0,
+      growthProgress: opts.growthProgress ?? 0,
+    });
+    if (!added) return null;
+    props.addGrassImpulse(x, z, 1.15);
+    scheduleSave();
+    return added.id;
+  },
+  removeFarmlandPlot: (id) => {
+    const res = farmland.removePlot(id);
+    if (!res.removed) return false;
+    scheduleSave();
+    return true;
+  },
+  setFarmlandGrowth: (progress) => {
+    farmland.setAllGrowth(progress);
+    scheduleSave();
+  },
+  getFarmlands: () => farmland.exportSaveData(),
 };

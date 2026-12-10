@@ -3,6 +3,64 @@ import { Spring1D, TACTILE_SNAP_PRESETS } from '../core/spring';
 
 export type ExpansionStage = 1 | 2 | 3;
 
+export const MAX_FARMLAND_PLOTS = 12;
+
+export interface FarmlandFieldSlot {
+  x: number;
+  z: number;
+  halfWidth: number;
+  halfDepth: number;
+  yaw: number;
+  growth: number;
+  activeAlpha: number;
+}
+
+export interface FarmlandUniformData {
+  /** (cx, cz, halfW, halfD) */
+  rects: THREE.IUniform<THREE.Vector4[]>;
+  /** (cosYaw, sinYaw, growth, activeAlpha) */
+  meta: THREE.IUniform<THREE.Vector4[]>;
+  count: THREE.IUniform<number>;
+}
+
+/** 统一动态耕地有机圆角遮罩 GLSL（供地形暖土与草海自动退让共用，与 CPU 侧完全一致）。 */
+export const FARMLAND_MASK_GLSL = /* glsl */ `
+  uniform vec4 uFarmlandRects[${MAX_FARMLAND_PLOTS}];
+  uniform vec4 uFarmlandMeta[${MAX_FARMLAND_PLOTS}];
+  uniform int uFarmlandCount;
+
+  float evalFarmlandPlotMask(vec2 p, vec4 rect, vec4 meta, out float localX) {
+    vec2 d = p - rect.xy;
+    float lx = d.x * meta.x + d.y * meta.y;
+    float lz = -d.x * meta.y + d.y * meta.x;
+    localX = lx;
+    float cornerR = min(rect.z, rect.w) * 0.42;
+    vec2 q = abs(vec2(lx, lz)) - max(rect.zw - vec2(cornerR), vec2(0.05));
+    float sdf = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - cornerR;
+    float warp = 0.11 * sin(1.5 * p.x + 0.8 * p.y) + 0.08 * sin(1.8 * p.y - 1.2 * p.x);
+    return (1.0 - smoothstep(-0.22, 0.28, sdf + warp)) * meta.w;
+  }
+
+  float evalFarmlandMask(vec2 p, out float outGrowth, out float outLocalX) {
+    float bestMask = 0.0;
+    outGrowth = 1.0;
+    outLocalX = p.x;
+    for (int i = 0; i < ${MAX_FARMLAND_PLOTS}; i++) {
+      if (i >= uFarmlandCount) break;
+      vec4 meta = uFarmlandMeta[i];
+      if (meta.w <= 0.002) continue;
+      float lx = 0.0;
+      float m = evalFarmlandPlotMask(p, uFarmlandRects[i], meta, lx);
+      if (m > bestMask) {
+        bestMask = m;
+        outGrowth = meta.z;
+        outLocalX = lx;
+      }
+    }
+    return bestMask;
+  }
+`;
+
 export interface WaterLighting {
   sunDirection?: THREE.Vector3;
   skyColor?: THREE.ColorRepresentation;
@@ -42,6 +100,8 @@ export interface DioramaField {
   getStreamDistance(x: number, z: number): number;
   getPathDistance(x: number, z: number): number;
   getWheatMask(x: number, z: number): number;
+  /** 仅计算已成熟（growth >= 0.65）动态耕地的遮罩，供小羊 wheat 生态浸润使用。 */
+  getMatureWheatMask(x: number, z: number): number;
   getHedgeMask(x: number, z: number): number;
   getBiomeAt(x: number, z: number): BiomeType;
 }
@@ -65,7 +125,7 @@ const ISLAND = 0;
 const STREAM = 1;
 const WIDTH = 2;
 const PATH = 3;
-const WHEAT = 0;
+const DRY_FARMABLE = 0;
 const HEDGE = 1;
 
 const { clamp, lerp, smoothstep } = THREE.MathUtils;
@@ -137,15 +197,20 @@ function pathOffset(x: number, z: number): number {
   return (z - center) / Math.hypot(1, slope);
 }
 
-function wheatWeight(x: number, z: number): number {
-  // 东南谷地金黄麦田（Stage 2 解锁，紧凑卧于南侧缓坡）
-  const dx = x - 5.4;
-  const dz = z - 4.8;
-  const u = (0.95 * dx + 0.31 * dz) / 3.1;
-  const v = (-0.31 * dx + 0.95 * dz) / 2.6;
-  const rim = Math.hypot(u, v) + 0.08 * Math.sin(1.5 * x + 0.8 * z)
-    + 0.06 * Math.sin(1.8 * z - 1.2 * x);
-  return 1 - smoothstep(rim, 0.68, 1.06);
+function evalFarmlandPlotMaskCpu(x: number, z: number, slot: FarmlandFieldSlot): number {
+  if (slot.activeAlpha <= 0.002) return 0;
+  const dx = x - slot.x;
+  const dz = z - slot.z;
+  const cos = Math.cos(slot.yaw);
+  const sin = Math.sin(slot.yaw);
+  const lx = dx * cos + dz * sin;
+  const lz = -dx * sin + dz * cos;
+  const cornerR = Math.min(slot.halfWidth, slot.halfDepth) * 0.42;
+  const qx = Math.abs(lx) - Math.max(slot.halfWidth - cornerR, 0.05);
+  const qz = Math.abs(lz) - Math.max(slot.halfDepth - cornerR, 0.05);
+  const sdf = Math.hypot(Math.max(qx, 0), Math.max(qz, 0)) + Math.min(Math.max(qx, qz), 0) - cornerR;
+  const warp = 0.11 * Math.sin(1.5 * x + 0.8 * z) + 0.08 * Math.sin(1.8 * z - 1.2 * x);
+  return (1 - smoothstep(sdf + warp, -0.22, 0.28)) * slot.activeAlpha;
 }
 
 function hedgeWeight(x: number, z: number, edge: number): number {
@@ -313,6 +378,7 @@ class SampledDioramaField implements DioramaField {
   readonly streamHalfWidth = STREAM_HALF_WIDTH;
   readonly waterLevel = WATER_LEVEL;
   private _expansionProgress = 3;
+  private farmlandSlots: FarmlandFieldSlot[] = [];
 
   constructor(
     readonly boundsRadius: number,
@@ -320,6 +386,10 @@ class SampledDioramaField implements DioramaField {
     private readonly shapes: THREE.BufferAttribute,
     private readonly biomes: THREE.BufferAttribute,
   ) {}
+
+  setFarmlandSlots(slots: ReadonlyArray<FarmlandFieldSlot>): void {
+    this.farmlandSlots = slots.slice(0, MAX_FARMLAND_PLOTS).map((s) => ({ ...s }));
+  }
 
   get expansionProgress(): number {
     return this._expansionProgress;
@@ -384,7 +454,28 @@ class SampledDioramaField implements DioramaField {
   }
 
   getWheatMask(x: number, z: number): number {
-    return this.sample(this.biomes, WHEAT, x, z) ?? 0;
+    if (this.farmlandSlots.length === 0) return 0;
+    const dry = this.sample(this.biomes, DRY_FARMABLE, x, z) ?? 0;
+    if (dry <= 0.001) return 0;
+    let best = 0;
+    for (const slot of this.farmlandSlots) {
+      const m = evalFarmlandPlotMaskCpu(x, z, slot);
+      if (m > best) best = m;
+    }
+    return best * dry;
+  }
+
+  getMatureWheatMask(x: number, z: number): number {
+    if (this.farmlandSlots.length === 0) return 0;
+    const dry = this.sample(this.biomes, DRY_FARMABLE, x, z) ?? 0;
+    if (dry <= 0.001) return 0;
+    let best = 0;
+    for (const slot of this.farmlandSlots) {
+      if (slot.growth < 0.65) continue;
+      const m = evalFarmlandPlotMaskCpu(x, z, slot);
+      if (m > best) best = m;
+    }
+    return best * dry;
   }
 
   getHedgeMask(x: number, z: number): number {
@@ -396,7 +487,7 @@ class SampledDioramaField implements DioramaField {
     const localWidth = this.sample(this.shapes, WIDTH, x, z) ?? STREAM_HALF_WIDTH;
     if (this.getStreamDistance(x, z) < localWidth) return 'stream';
     if (this.getPathDistance(x, z) < PATH_BOUNDARY) return 'path';
-    if (this.getWheatMask(x, z) >= 0.5) return 'wheat';
+    if (this.getMatureWheatMask(x, z) >= 0.45) return 'wheat';
     if (this.getHedgeMask(x, z) >= 0.5) return 'hedge';
     return 'meadow';
   }
@@ -446,12 +537,12 @@ function buildTerrain(): { geometry: THREE.PlaneGeometry; field: DioramaField } 
     const path = pathOffset(x, z);
     const pathClearance = smoothstep(Math.abs(path), PATH_CORE, PATH_EDGE + 0.15);
     const dryGround = smoothstep(channel, 1.02, 1.62);
-    const wheat = wheatWeight(x, z) * smoothstep(edge, 0.08, 0.85) * pathClearance * dryGround;
-    const hedge = hedgeWeight(x, z, edge) * pathClearance * dryGround * (1 - wheat);
+    const dryFarmable = smoothstep(edge, 0.08, 0.85) * pathClearance * dryGround;
+    const hedge = hedgeWeight(x, z, edge) * pathClearance * dryGround;
 
     positions.setY(i, groundHeight(x, z, edge, channel, Math.abs(path)));
     shapes.setXYZW(i, edge, offset, width, path);
-    biomes.setXY(i, wheat, hedge);
+    biomes.setXY(i, dryFarmable, hedge);
     if (edge > -FEATHER) radius = Math.max(radius, Math.hypot(x, z));
   }
 
@@ -557,16 +648,23 @@ function createTerrainMaterial(
   cloudShadowTint: THREE.IUniform<THREE.Color> = { value: new THREE.Color(0x889ab3) },
   expansionProgress: THREE.IUniform<number> = { value: 3 },
   timeUniform: THREE.IUniform<number> = { value: 0 },
+  farmlandUniforms?: FarmlandUniformData,
 ): THREE.MeshStandardMaterial {
   const material = new THREE.MeshStandardMaterial({ roughness: 0.92, metalness: 0 });
   const palette = {
     uGrassShade: { value: new THREE.Color(0x4b7736) },
     uGrassLight: { value: new THREE.Color(0x7aa34a) },
     uSand: { value: new THREE.Color(0xd4bc90) },
+    uSoil: { value: new THREE.Color(0x8c6946) },
     uWheat: { value: new THREE.Color(0xc29743) },
     uHedge: { value: new THREE.Color(0x355c2b) },
     uBed: { value: new THREE.Color(0x9a8969) },
     uBedDeep: { value: new THREE.Color(0x4f7578) },
+  };
+  const fallbackFarmland: FarmlandUniformData = farmlandUniforms ?? {
+    rects: { value: Array.from({ length: MAX_FARMLAND_PLOTS }, () => new THREE.Vector4()) },
+    meta: { value: Array.from({ length: MAX_FARMLAND_PLOTS }, () => new THREE.Vector4(1, 0, 1, 0)) },
+    count: { value: 0 },
   };
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, palette, {
@@ -575,6 +673,9 @@ function createTerrainMaterial(
       uCloudShadowTint: cloudShadowTint,
       uExpansionProgress: expansionProgress,
       uTime: timeUniform,
+      uFarmlandRects: fallbackFarmland.rects,
+      uFarmlandMeta: fallbackFarmland.meta,
+      uFarmlandCount: fallbackFarmland.count,
     });
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `
@@ -596,10 +697,11 @@ function createTerrainMaterial(
         #include <common>
         ${FIELD_FRAGMENT}
         ${STAGE_ENVELOPE_GLSL}
+        ${FARMLAND_MASK_GLSL}
         varying vec2 vDioramaBiome;
         varying vec3 vDioramaWorldPos;
         uniform vec3 uPaperColor;
-        uniform vec3 uGrassShade, uGrassLight, uSand, uWheat, uHedge, uBed, uBedDeep;
+        uniform vec3 uGrassShade, uGrassLight, uSand, uSoil, uWheat, uHedge, uBed, uBedDeep;
         uniform vec4 uCloudShadows[${MAX_CLOUD_SHADOWS}];
         uniform vec3 uCloudShadowTint;
         uniform float uExpansionProgress;
@@ -613,7 +715,10 @@ function createTerrainMaterial(
           + 0.16 * dioramaNoise(p * vec2(3.8, 5.6));
         float fibers = dioramaDetail(p * vec2(13.0, 21.0) + vec2(p.y * 4.0, 0.0));
         float grains = dioramaDetail(p * 38.0);
-        float rowPhase = (p.x + 0.29 * p.y + 0.08 * sin(1.66 * p.y)) * 18.0;
+        float farmGrowth = 1.0;
+        float farmLocalX = p.x;
+        float farmMask = evalFarmlandMask(p, farmGrowth, farmLocalX) * vDioramaBiome.x;
+        float rowPhase = (farmLocalX + 0.08 * sin(1.66 * p.y)) * 18.0;
         float rows = cos(rowPhase) * (1.0 - smoothstep(0.75, 2.8, fwidth(rowPhase)));
         float stubble = smoothstep(0.56, 0.85, dioramaDetail(p * vec2(18.0, 10.0) + 5.0));
         if (edgeAlpha < 0.005) discard;
@@ -621,10 +726,12 @@ function createTerrainMaterial(
         vec3 grass = mix(uGrassShade, uGrassLight, smoothstep(0.12, 0.88, washes));
         grass *= 0.92 + 0.14 * fibers + 0.075 * grains;
         vec3 hedge = uHedge * (0.79 + 0.31 * washes + 0.12 * fibers);
-        vec3 terrain = mix(grass, hedge, vDioramaBiome.y);
+        vec3 terrain = mix(grass, hedge, vDioramaBiome.y * (1.0 - farmMask));
 
-        vec3 wheat = uWheat * (0.88 + 0.16 * washes + 0.062 * rows + 0.16 * stubble);
-        terrain = mix(terrain, wheat, vDioramaBiome.x);
+        // 耕地地表随生长进度从松软湿润暖土渐染为带有麦茬光泽的丰收金土
+        vec3 soilBase = mix(uSoil, uWheat, smoothstep(0.28, 0.92, farmGrowth));
+        vec3 farmland = soilBase * (0.86 + 0.16 * washes + 0.075 * rows + 0.14 * stubble * smoothstep(0.35, 0.95, farmGrowth) + 0.08 * grains);
+        terrain = mix(terrain, farmland, farmMask);
 
         float path = 1.0 - smoothstep(${PATH_CORE}, ${PATH_EDGE}, abs(vDioramaShape.w));
         vec3 sand = uSand * (0.86 + 0.14 * washes + 0.14 * grains);
@@ -835,6 +942,11 @@ export class PastureDiorama {
     value: Array.from({ length: MAX_CLOUD_SHADOWS }, () => new THREE.Vector4(0, 0, 1, 0)),
   };
   private readonly cloudShadowTint = { value: new THREE.Color(0x889ab3) };
+  private readonly farmlandUniforms: FarmlandUniformData = {
+    rects: { value: Array.from({ length: MAX_FARMLAND_PLOTS }, () => new THREE.Vector4()) },
+    meta: { value: Array.from({ length: MAX_FARMLAND_PLOTS }, () => new THREE.Vector4(1, 0, 1, 0)) },
+    count: { value: 0 },
+  };
   private rippleCursor = 0;
 
   constructor(options?: {
@@ -858,6 +970,7 @@ export class PastureDiorama {
         this.cloudShadowTint,
         this.expansionProgressUniform,
         this.time,
+        this.farmlandUniforms,
       ),
     );
     this.terrainMesh.receiveShadow = true;
@@ -879,6 +992,31 @@ export class PastureDiorama {
 
   getExpansionProgressUniform(): THREE.IUniform<number> {
     return this.expansionProgressUniform;
+  }
+
+  /** 返回共享的动态耕地 Uniform（供草海退让与动态麦穗复用同一引用）。 */
+  getFarmlandUniforms(): FarmlandUniformData {
+    return this.farmlandUniforms;
+  }
+
+  /** 原地同步所有动态耕地槽位到地形 Shader 与 CPU 采样场。 */
+  setFarmlandSlots(slots: ReadonlyArray<FarmlandFieldSlot>): void {
+    const count = Math.min(MAX_FARMLAND_PLOTS, slots.length);
+    for (let i = 0; i < count; i++) {
+      const s = slots[i];
+      this.farmlandUniforms.rects.value[i].set(s.x, s.z, s.halfWidth, s.halfDepth);
+      this.farmlandUniforms.meta.value[i].set(
+        Math.cos(s.yaw),
+        Math.sin(s.yaw),
+        clamp(s.growth, 0, 1),
+        clamp(s.activeAlpha, 0, 1),
+      );
+    }
+    for (let i = count; i < MAX_FARMLAND_PLOTS; i++) {
+      this.farmlandUniforms.meta.value[i].set(1, 0, 1, 0);
+    }
+    this.farmlandUniforms.count.value = count;
+    this.sampledField.setFarmlandSlots(slots);
   }
 
   setExpansionStage(stage: ExpansionStage, instant = false): void {
