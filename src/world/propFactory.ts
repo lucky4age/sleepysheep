@@ -603,22 +603,27 @@ export class PropFactory {
     geometry.setAttribute('crownWind', new THREE.InstancedBufferAttribute(winds, 2));
     geometry.setAttribute('crownCenter', new THREE.InstancedBufferAttribute(centers, 3));
     cards.castShadow = cards.receiveShadow = true;
-    // 为 GTAO 深度/法线覆写通道同步渲染带 alphaTest 硬裁剪与风摆的树冠法线，彻底消除背后暗影透印。
-    cards.userData.customAONormal = true;
-    const normalMat = this.foliageNormal[kind];
-    let normalPassCount = 0;
-    cards.onBeforeRender = (renderer, scene, camera, geom, override, group) => {
-      if (!(override instanceof THREE.MeshNormalMaterial)) return;
-      cards.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse, cards.matrixWorld);
-      cards.normalMatrix.getNormalMatrix(cards.modelViewMatrix);
-      renderer.renderBufferDirect(camera, scene, geom, normalMat, cards, group);
-      normalPassCount = cards.count;
-      cards.count = 0;
-    };
-    cards.onAfterRender = (_renderer, _scene, _camera, _geom, override) => {
-      if (override instanceof THREE.MeshNormalMaterial) cards.count = normalPassCount;
-    };
-    return cards;
+    // 外层花叶卡片跳过 GTAO 避免薄片侧视自遮蔽黑条；由下方缩小的实心树冠内芯自然承接体积深度并堵住透背孔洞。
+    cards.userData.skipAO = true;
+
+    const core = new THREE.InstancedMesh(this.orb, this.surface(0xffffff, 0.96, 0), lobes.length);
+    core.name = kind + ' canopy core';
+    core.castShadow = true;
+    core.receiveShadow = true;
+    lobes.forEach((lobe, i) => {
+      pose.position.copy(lobe.center);
+      pose.rotation.set(0, lobe.yaw, 0);
+      // 缩小至 0.64 倍完全藏在蓬松花叶卡片内层：既看不出球形边界，又能 100% 堵住树冠中央透背。
+      pose.scale.copy(lobe.radii).multiplyScalar(0.64);
+      pose.updateMatrix();
+      core.setMatrixAt(i, pose.matrix);
+      core.setColorAt(i, this.tint.setHex(lobe.color).multiplyScalar(0.76));
+    });
+
+    const clusterGroup = new THREE.Group();
+    clusterGroup.name = kind + ' crown';
+    clusterGroup.add(core, cards);
+    return clusterGroup;
   }
 
   private riverStone(seed: number, flatness: number, coverage: number): THREE.BufferGeometry {
