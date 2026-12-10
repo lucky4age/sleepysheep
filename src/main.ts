@@ -4,6 +4,7 @@ import './style.css';
 import * as THREE from 'three';
 import { Engine } from './core/engine';
 import { PastureCamera } from './core/camera';
+import { PastureNavGrid } from './core/pathfinding';
 import { PastureDiorama } from './world/diorama';
 import { DayNightSystem, type DayNightFrame, type TimeMode } from './world/dayNight';
 import { PastureProps } from './world/props';
@@ -510,7 +511,7 @@ const colliderOverlay = new ColliderDebugOverlay({
     .map((d) => ({ kind: 'circle' as const, x: d.x, z: d.z, radius: 0.22 })),
   getBridgeRailObstacles: () => props.getBridgeRailObstacles(),
   getBridgeWaypoints: () => props.getBridgeWaypoints(),
-  getSheep: () => flock.agents.map((a) => ({ x: a.x, z: a.z, lifeStage: a.lifeStage })),
+  getSheep: () => flock.agents.map((a) => ({ x: a.x, z: a.z, yaw: a.yaw, lifeStage: a.lifeStage })),
 });
 engine.scene.add(colliderOverlay.group);
 
@@ -556,12 +557,22 @@ const flock = new SheepFlock(
 engine.scene.add(flock.group);
 flock.setBridgeHeightSampler((x, z) => props.getBridgeSurfaceHeight(x, z));
 flock.setBridgeWaypointsProvider(() => props.getBridgeWaypoints());
-flock.setObstacleProvider(() => [
+const getAllSolidObstacles = () => [
   ...decorations.getSolidObstacles(),
   ...fences.getSolidObstacles(),
   ...props.getSheepStaticObstacles(),
-]);
+];
+
+const navGrid = new PastureNavGrid({
+  field: diorama.field,
+  getObstacles: getAllSolidObstacles,
+  getBridgeSurfaceHeight: (x, z) => props.getBridgeSurfaceHeight(x, z),
+});
+
+flock.setObstacleProvider(getAllSolidObstacles);
+flock.setNavGrid(navGrid);
 const syncEnvironmentSpots = () => {
+  navGrid.markDirty();
   flock.setEnvironmentSpots({
     sakura: getAllSakuraSpots(),
     daisy: getAllDaisySpots(),
@@ -656,6 +667,7 @@ const propToolbar = new PropToolbar({
     if (!removed) return;
     decorationInventory[removed.type] = (decorationInventory[removed.type] ?? 0) + 1;
     props.addGrassImpulse(handle.midX, handle.midZ, 0.8);
+    navGrid.markDirty();
     worldPanels?.refresh();
     debugConsole?.refresh();
     scheduleSave();
@@ -753,6 +765,7 @@ const fencePlacement = new FencePlacementController({
     else decorationInventory.wooden_fence = owned - 1;
     fences.addFence(x1, z1, x2, z2, { animate: true });
     props.addGrassImpulse((x1 + x2) * 0.5, (z1 + z2) * 0.5, 0.9);
+    navGrid.markDirty();
     worldPanels?.refresh();
     debugConsole?.refresh();
     scheduleSave();
@@ -765,6 +778,7 @@ const fencePlacement = new FencePlacementController({
     else decorationInventory.wooden_gate = owned - 1;
     fences.addGate(x1, z1, x2, z2, { animate: true });
     props.addGrassImpulse((x1 + x2) * 0.5, (z1 + z2) * 0.5, 0.95);
+    navGrid.markDirty();
     worldPanels?.refresh();
     debugConsole?.refresh();
     scheduleSave();
@@ -1180,6 +1194,7 @@ debugConsole = new DebugConsole({
           onPlace: (x1, z1, x2, z2) => {
             fences.addFence(x1, z1, x2, z2, { animate: true });
             props.addGrassImpulse((x1 + x2) * 0.5, (z1 + z2) * 0.5, 0.9);
+            navGrid.markDirty();
             worldPanels?.refresh();
             debugConsole?.refresh();
             scheduleSave();
@@ -1194,6 +1209,7 @@ debugConsole = new DebugConsole({
         onPlace: (x1, z1, x2, z2) => {
           fences.addGate(x1, z1, x2, z2, { animate: true });
           props.addGrassImpulse((x1 + x2) * 0.5, (z1 + z2) * 0.5, 0.95);
+          navGrid.markDirty();
           worldPanels?.refresh();
           debugConsole?.refresh();
           scheduleSave();
@@ -1483,10 +1499,17 @@ window.addEventListener('pagehide', () => persistSaveNow());
 window.addEventListener('beforeunload', () => persistSaveNow());
 
 engine.onResize((width, height) => pastureCamera.resize(width, height));
+let lastBridgeNavReady = props.getBridgeWaypoints().ready;
 engine.onUpdate((dt, elapsed) => {
   autoSaveElapsed += dt;
   totalPlaySeconds += dt;
   if (autoSaveElapsed >= AUTO_SAVE_INTERVAL_SECONDS) persistSaveNow();
+
+  const bridgeNavReady = props.getBridgeWaypoints().ready;
+  if (bridgeNavReady !== lastBridgeNavReady) {
+    lastBridgeNavReady = bridgeNavReady;
+    navGrid.markDirty();
+  }
 
   motesTime.value = elapsed;
   const dnFrame = dayNight.update(dt, elapsed);
