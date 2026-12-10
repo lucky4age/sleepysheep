@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { Spring1D, TACTILE_SNAP_PRESETS } from '../core/spring';
+import type { ObstacleShape } from '../core/obstacles';
 import type { SavedDecoration } from '../systems/saveSystem';
 import {
   deriveDecorationSeed,
@@ -403,36 +404,38 @@ export class PastureDecorations {
   }
 
   /**
-   * 导出当前可见实体的实体碰撞圆，供小羊行走时柔和避让。
-   * 花丛是柔软可踩踏的，直接跳过；其余按实际物件的物理底层收紧取值。
+   * 导出当前可见实体的精准碰撞体（扁长看板/推车用带旋转角的 OBB，细树干/灯柱用紧贴圆形），
+   * 供小羊丝滑贴边绕行，消除空气墙。花丛柔软可踩踏，直接跳过。
    */
-  getSolidObstacles(): Array<{ x: number; z: number; radius: number }> {
-    const out: Array<{ x: number; z: number; radius: number }> = [];
+  getSolidObstacles(): ObstacleShape[] {
+    const out: ObstacleShape[] = [];
     for (const d of this.getVisibleAll()) {
-      let radius = 0;
       switch (d.type) {
         case 'sakura_tree':
         case 'green_tree':
-          radius = 0.38;
+          out.push({ kind: 'circle', x: d.x, z: d.z, radius: 0.17 });
           break;
         case 'warm_lantern':
+          out.push({ kind: 'circle', x: d.x, z: d.z, radius: 0.11 });
+          break;
         case 'stone_lantern':
-          radius = 0.24;
+          out.push({ kind: 'circle', x: d.x, z: d.z, radius: 0.18 });
           break;
         case 'river_stone':
-          radius = 0.42;
+          out.push({ kind: 'circle', x: d.x, z: d.z, radius: 0.28 });
           break;
         case 'windmill':
-          radius = 0.72;
+          out.push({ kind: 'circle', x: d.x, z: d.z, radius: 0.42 });
           break;
         case 'wish_board':
+          out.push({ kind: 'box', x: d.x, z: d.z, halfW: 0.42, halfD: 0.13, yaw: d.yaw });
+          break;
         case 'garden_cart':
-          radius = 0.54;
+          out.push({ kind: 'box', x: d.x, z: d.z, halfW: 0.44, halfD: 0.22, yaw: d.yaw });
           break;
         case 'flower_patch':
           break;
       }
-      if (radius > 0) out.push({ x: d.x, z: d.z, radius });
     }
     return out;
   }

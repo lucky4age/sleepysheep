@@ -3,6 +3,7 @@ import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
 import { STAGE_ENVELOPE_GLSL, type DioramaField } from './diorama';
 import { Spring1D, TACTILE_SNAP_PRESETS } from '../core/spring';
+import type { ObstacleShape } from '../core/obstacles';
 
 const TAU = Math.PI * 2;
 const V = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
@@ -526,6 +527,7 @@ export class PastureProps {
   private bridgeParts: BridgePart[] = [];
   private bridgeMeta: BridgeMeta | null = null;
   private readonly staticObstacles: StaticObstacle[] = [];
+  private readonly sheepStaticShapes: ObstacleShape[] = [];
 
   constructor(
     field: DioramaField,
@@ -694,6 +696,7 @@ export class PastureProps {
     this.bridgeParts.length = 0;
     this.bridgeGroup.clear();
     this.staticObstacles.length = 0;
+    this.sheepStaticShapes.length = 0;
   }
 
   // ---------------------------------------------------------------- helpers
@@ -1023,21 +1026,22 @@ export class PastureProps {
     };
   }
 
-  /** 桥南北两侧护栏的采样碰撞圆；桥未可见时返回空数组。 */
-  getBridgeRailObstacles(): StaticObstacle[] {
+  /** 桥南北两侧护栏的贴身碰撞体；桥未可见时返回空数组。 */
+  getBridgeRailObstacles(): ObstacleShape[] {
     const meta = this.bridgeMeta;
     if (!meta || this.expansionProgress.value < 2.15) return [];
-    const out: StaticObstacle[] = [];
-    for (const t of [0.08, 0.35, 0.65, 0.92]) {
+    const out: ObstacleShape[] = [];
+    for (const t of [0.1, 0.36, 0.64, 0.9]) {
       const xc = THREE.MathUtils.lerp(meta.start, meta.end, t);
       const zc = this.roadZ(xc);
       const slope = (this.roadZ(xc + 0.025) - this.roadZ(xc - 0.025)) / 0.05;
-      const side = 0.58 / Math.hypot(1, slope);
+      const side = 0.48 / Math.hypot(1, slope);
       for (const sign of [-1, 1]) {
         out.push({
+          kind: 'circle',
           x: xc - sign * side * slope,
           z: zc + sign * side,
-          radius: 0.26,
+          radius: 0.11,
         });
       }
     }
@@ -1063,9 +1067,9 @@ export class PastureProps {
     return this.getStaticObstacles();
   }
 
-  /** 小羊行走专用障碍：路边栅栏 + 木指路牌 + 桥两侧护栏（刻意不含桥心，让小羊从桥面中央通过）。 */
-  getSheepStaticObstacles(): StaticObstacle[] {
-    return [...this.staticObstacles, ...this.getBridgeRailObstacles()];
+  /** 小羊行走专用精准障碍：路边细长木栅栏 OBB + 木指路牌细柱 + 桥两侧护栏。 */
+  getSheepStaticObstacles(): ObstacleShape[] {
+    return [...this.sheepStaticShapes, ...this.getBridgeRailObstacles()];
   }
 
   /** 逐帧驱动各桥段的搭建弹簧、落位缩放与入水/草浪反馈。 */
@@ -1125,10 +1129,25 @@ export class PastureProps {
         wood.stem([foot, neck, neck.clone().add(V(0.011, 0.036, 0))], [0.064, 0.048, 0.027], 6, 0xaf8055);
         posts.push(foot.clone().lerp(neck, 0.55));
       }
-      // 每段栅栏沿线段均匀布置两个静态障碍圆，供小羊避让与装饰物防重叠。
+      // 装饰摆放用圆形保护，小羊行走用精准贴身 OBB（厚度仅 0.16m，不产生空气墙）。
       for (const i of [1, 2]) {
         const p = posts[i];
         this.staticObstacles.push({ x: p.x, z: p.z, radius: 0.42 });
+      }
+      if (posts.length >= 2) {
+        const first = posts[0];
+        const last = posts[posts.length - 1];
+        const dx = last.x - first.x;
+        const dz = last.z - first.z;
+        const len = Math.hypot(dx, dz);
+        this.sheepStaticShapes.push({
+          kind: 'box',
+          x: (first.x + last.x) * 0.5,
+          z: (first.z + last.z) * 0.5,
+          halfW: len * 0.5 + 0.08,
+          halfD: 0.08,
+          yaw: Math.atan2(-dz, dx),
+        });
       }
       for (const lift of [-0.076, 0.084]) {
         const rail = posts.map(p => p.clone().add(V(0, lift, 0.04 * side)));
@@ -1144,6 +1163,7 @@ export class PastureProps {
     const z = roadCenter - 0.78;
     const y = this.groundY(x, z);
     this.staticObstacles.push({ x, z, radius: 0.55 });
+    this.sheepStaticShapes.push({ kind: 'circle', x, z, radius: 0.14 });
     const foot = V(x, y, z);
     const top = V(x + 0.03, y + 1.24, z - 0.02);
     wood.stem([foot, V(x + 0.01, y + 0.62, z - 0.01), top, top.clone().add(V(0, 0.05, 0))],

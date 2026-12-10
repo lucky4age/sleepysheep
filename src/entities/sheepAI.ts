@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { SheepMesh, type SheepAppearance, type SheepExpression, type SheepPoseInput } from './sheepMesh';
 import type { DioramaField } from '../world/diorama';
 import { Spring1D, TACTILE_SNAP_PRESETS } from '../core/spring';
+import { obstacleBoundRadius, queryObstacle, type ObstacleShape } from '../core/obstacles';
 import {
   createEmptyExposure,
   cloneExposure,
@@ -24,12 +25,8 @@ import {
 
 export type SheepAIState = 'idle' | 'graze' | 'walk' | 'wade' | 'hop';
 
-/** 圆形实体障碍：小羊行走时用于选点避让与柔和推出。 */
-export interface CircleObstacle {
-  x: number;
-  z: number;
-  radius: number;
-}
+/** 精准 2D 实体障碍（支持圆形与 360° 旋转矩形 OBB）。 */
+export type CircleObstacle = ObstacleShape;
 
 /** 过桥导航路点结构（与 PastureProps.getBridgeWaypoints 同构，避免循环依赖）。 */
 interface BridgeWaypointsLike {
@@ -786,12 +783,12 @@ export class SheepFlock {
     else this.enterWalk(rt);
   }
 
-  /** 若目标点与任一实体障碍重叠（半径 + pad），则跳过该候选点。 */
-  private isBlockedByObstacle(x: number, z: number, pad = 0.34): boolean {
+  /** 若目标点与任一实体障碍重叠（精确表面距离 < pad），则跳过该候选点。 */
+  private isBlockedByObstacle(x: number, z: number, pad = 0.22): boolean {
     const obstacles = this.obstacleProvider?.();
     if (!obstacles || obstacles.length === 0) return false;
     for (const o of obstacles) {
-      if (Math.hypot(x - o.x, z - o.z) < o.radius + pad) return true;
+      if (queryObstacle(x, z, o).dist < pad) return true;
     }
     return false;
   }
@@ -1148,33 +1145,36 @@ export class SheepFlock {
           let steerZ = dz / dist;
           let speedScale = 1;
 
-          // 前瞻切向绕障转向（Look-Ahead Steering）：提前发现前方树干/路灯/推车及同伴小羊并自然拐弯绕行。
+          // 前瞻切向绕障转向（Look-Ahead Steering）：按精准 OBB/圆形表面探测前方树干/路灯/推车及同伴小羊。
           if (bridgeYBefore === null) {
             const rightX = -steerZ;
             const rightZ = steerX;
+            const selfCoreRadius = a.lifeStage === 'lamb' ? 0.14 : 0.19;
             let avoidX = 0;
             let avoidZ = 0;
             const obstacles = this.obstacleProvider?.();
             if (obstacles && obstacles.length > 0) {
-              const lookAhead = Math.min(1.45, dist);
+              const lookAhead = Math.min(1.05, dist);
               for (const o of obstacles) {
-                const ox = o.x - a.x;
-                const oz = o.z - a.z;
+                const boundR = obstacleBoundRadius(o);
+                if (Math.hypot(o.x - a.x, o.z - a.z) > lookAhead + boundR + 0.5) continue;
+                const hit = queryObstacle(a.x, a.z, o);
+                const ox = hit.cx - a.x;
+                const oz = hit.cz - a.z;
                 const ahead = ox * steerX + oz * steerZ;
-                if (ahead < -0.15 || ahead > lookAhead + o.radius) continue;
+                if (ahead < -0.12 || ahead > lookAhead) continue;
                 const side = ox * rightX + oz * rightZ;
-                const clearance = o.radius + 0.42;
+                const clearance = selfCoreRadius + 0.14;
                 if (Math.abs(side) >= clearance) continue;
                 const weight = (1 - Math.abs(side) / clearance)
-                  * (1 - Math.max(0, ahead) / (lookAhead + o.radius + 0.01));
-                // 往障碍更空旷的一侧切向偏转（正对中心时偏向固定一侧避免左右抖动）。
+                  * (1 - Math.max(0, ahead) / (lookAhead + 0.01));
                 const turnSign = side >= 0 ? -1 : 1;
-                avoidX += rightX * turnSign * weight * 1.9;
-                avoidZ += rightZ * turnSign * weight * 1.9;
+                avoidX += rightX * turnSign * weight * 1.6;
+                avoidZ += rightZ * turnSign * weight * 1.6;
               }
             }
-            // 同时提前绕开前方的其他小羊（无论同伴在吃草还是散步），不再顶着同伴走。
-            const lookAheadPeer = Math.min(1.65, dist);
+            // 同时提前绕开前方的其他小羊（贴合真实蓬松体积，不再离老远就被弹开）。
+            const lookAheadPeer = Math.min(1.15, dist);
             let blockedByPeerAhead = false;
             for (const other of this.runtimes) {
               if (other === rt) continue;
@@ -1182,18 +1182,18 @@ export class SheepFlock {
               const oz = other.agent.z - a.z;
               const dPeer = Math.hypot(ox, oz);
               const ahead = ox * steerX + oz * steerZ;
-              if (ahead < -0.1 || ahead > lookAheadPeer) continue;
+              if (ahead < -0.08 || ahead > lookAheadPeer) continue;
               const side = ox * rightX + oz * rightZ;
-              const peerClearance = (a.lifeStage === 'lamb' || other.agent.lifeStage === 'lamb') ? 0.92 : 1.08;
-              if (dPeer < peerClearance * 0.86 && ahead > 0.12 && Math.abs(side) < peerClearance * 0.55) {
+              const peerClearance = (a.lifeStage === 'lamb' || other.agent.lifeStage === 'lamb') ? 0.56 : 0.68;
+              if (dPeer < peerClearance * 0.82 && ahead > 0.08 && Math.abs(side) < peerClearance * 0.55) {
                 blockedByPeerAhead = true;
               }
               if (Math.abs(side) >= peerClearance) continue;
               const weight = (1 - Math.abs(side) / peerClearance)
-                * (1 - Math.max(0, ahead) / (lookAheadPeer + 0.01)) * 1.4;
+                * (1 - Math.max(0, ahead) / (lookAheadPeer + 0.01)) * 1.25;
               const turnSign = side >= 0 ? -1 : 1;
-              avoidX += rightX * turnSign * weight * 1.9;
-              avoidZ += rightZ * turnSign * weight * 1.9;
+              avoidX += rightX * turnSign * weight * 1.65;
+              avoidZ += rightZ * turnSign * weight * 1.65;
             }
             if (avoidX !== 0 || avoidZ !== 0) {
               steerX += avoidX;
@@ -1294,7 +1294,7 @@ export class SheepFlock {
       const dx = a.x - other.agent.x;
       const dz = a.z - other.agent.z;
       const d = Math.hypot(dx, dz);
-      const bodyDist = (a.lifeStage === 'lamb' || other.agent.lifeStage === 'lamb') ? 0.68 : 0.80;
+      const bodyDist = (a.lifeStage === 'lamb' || other.agent.lifeStage === 'lamb') ? 0.44 : 0.54;
       if (d > 0 && d < bodyDist) {
         const otherStationary = other.agent.state === 'graze' || other.agent.state === 'idle';
         const otherMass = (other.agent.lifeStage === 'lamb' ? 0.8 : 1.25) * (otherStationary ? 8.0 : 1.8);
@@ -1331,26 +1331,18 @@ export class SheepFlock {
     a.x += (moveX + sepX + pullX) * dt;
     a.z += (moveZ + sepZ + pullZ) * dt;
 
-    // 实体障碍柔顺推离：绝不穿模树干、石头、看板、推车与桥栏。
-    // 在桥面上时跳过，避免护栏采样圆把桥心通道挤窄。
+    // 精准 OBB/圆形实体障碍柔顺推离：允许蓬松外层羊毛轻擦而过，看着能通过的缝隙就能顺畅通过。
     if (bridgeYBefore === null) {
       const obstacles = this.obstacleProvider?.();
       if (obstacles && obstacles.length > 0) {
-        const push = 1 - Math.exp(-10 * dt);
+        const push = 1 - Math.exp(-12 * dt);
+        const coreRadius = a.lifeStage === 'lamb' ? 0.14 : 0.19;
         for (const o of obstacles) {
-          const dx = a.x - o.x;
-          const dz = a.z - o.z;
-          const d = Math.hypot(dx, dz);
-          const min = o.radius + 0.28;
-          if (d >= min) continue;
-          if (d > 1e-4) {
-            const nx = o.x + (dx / d) * min;
-            const nz = o.z + (dz / d) * min;
-            a.x += (nx - a.x) * push;
-            a.z += (nz - a.z) * push;
-          } else {
-            a.x = o.x + min;
-          }
+          const hit = queryObstacle(a.x, a.z, o);
+          if (hit.dist >= coreRadius) continue;
+          const pen = coreRadius - hit.dist;
+          a.x += hit.nx * pen * push;
+          a.z += hit.nz * pen * push;
         }
       }
     }
