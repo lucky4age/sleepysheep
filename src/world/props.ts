@@ -1025,26 +1025,35 @@ export class PastureProps {
     };
   }
 
-  /** 桥南北两侧护栏的贴身碰撞体；桥未可见时返回空数组。 */
+  /** 桥南北两侧护栏的连续贴身 OBB 碰撞体（覆盖完整桥跨，杜绝从桥侧面或桥头穿栏钻缝）；桥未可见时返回空数组。 */
   getBridgeRailObstacles(): ObstacleShape[] {
     const meta = this.bridgeMeta;
     if (!meta || this.expansionProgress.value < 2.15) return [];
-    const out: ObstacleShape[] = [];
-    for (const t of [0.1, 0.36, 0.64, 0.9]) {
-      const xc = THREE.MathUtils.lerp(meta.start, meta.end, t);
-      const zc = this.roadZ(xc);
-      const slope = (this.roadZ(xc + 0.025) - this.roadZ(xc - 0.025)) / 0.05;
-      const side = 0.48 / Math.hypot(1, slope);
-      for (const sign of [-1, 1]) {
-        out.push({
-          kind: 'circle',
-          x: xc - sign * side * slope,
-          z: zc + sign * side,
-          radius: 0.11,
-        });
-      }
-    }
-    return out;
+    const x1 = meta.start;
+    const z1 = this.roadZ(x1);
+    const x2 = meta.end;
+    const z2 = this.roadZ(x2);
+    const dx = x2 - x1;
+    const dz = z2 - z1;
+    const len = Math.hypot(dx, dz);
+    if (len < 0.2) return [];
+
+    const midX = (x1 + x2) * 0.5;
+    const midZ = (z1 + z2) * 0.5;
+    const yaw = Math.atan2(-dz, dx);
+    // 垂直于桥身方向的单位法线
+    const nx = -dz / len;
+    const nz = dx / len;
+    const railOffset = 0.50;
+
+    return ([-1, 1] as const).map((sign) => ({
+      kind: 'box' as const,
+      x: midX + sign * nx * railOffset,
+      z: midZ + sign * nz * railOffset,
+      halfW: len * 0.5 + 0.08,
+      halfD: 0.08,
+      yaw,
+    }));
   }
 
   /** 木栅栏与指路牌等静态木构障碍；桥可见时再附上桥头与桥心大圆，防止装饰物叠到桥上。 */
