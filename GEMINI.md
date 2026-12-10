@@ -5,6 +5,7 @@
 - **技术栈**：Vite + TypeScript + Three.js（后续桌面版计划使用 Tauri）
 - **核心文档**：
   - 设计总纲：`docs/game-design.md`
+  - 生态轻经营核心设计：`docs/ecology-design.md`
   - 开发路线与验收清单：`docs/dev-plan.md`
   - 派活记录：`docs/routing-log.md`
 
