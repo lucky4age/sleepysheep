@@ -21,10 +21,14 @@ import {
 } from './props';
 
 const TAU = Math.PI * 2;
-const MAX_STALKS = 3200;
+const MAX_STALKS = 3600;
 
-export const FARMLAND_MIN_HALF_SIZE = 0.65;
+export const FARMLAND_MIN_HALF_SIZE = 0.55;
 export const FARMLAND_MAX_HALF_SIZE = 3.2;
+/** 单块小巧耕地的标准半宽/半深（直径约 1.56m，相邻自动融合成任意不规则麦田）。 */
+export const FARMLAND_PATCH_HALF_SIZE = 0.78;
+/** 两块相邻小麦田中心的最小间距（既防原地叠放，又保证相邻无缝拼合）。 */
+export const FARMLAND_MIN_CENTER_GAP = 0.96;
 
 export interface FarmlandPlotHandle {
   readonly id: string;
@@ -64,21 +68,26 @@ function mulberry32(seed: number): () => number {
   };
 }
 
-/** 生成初始 Stage 2 东南谷地原生示范麦田（玩家可自由退田或另辟新田）。 */
+/** 生成初始 Stage 2 东南谷地原生示范麦田（由 5 块相邻小麦田拼成，每小块均可单独退田）。 */
 export function createDefaultWorldFarmlands(): SavedFarmlandPlot[] {
-  return [
-    {
-      id: 'native-se-wheat-field',
-      x: 5.4,
-      z: 4.8,
-      halfWidth: 2.35,
-      halfDepth: 1.95,
-      yaw: -0.32,
-      growthProgress: 1,
-      seed: 0x57484541,
-      isNative: true,
-    },
+  const patches: Array<[string, number, number, number, number]> = [
+    ['native-se-wheat-c', 5.35, 4.75, 0.88, -0.24],
+    ['native-se-wheat-nw', 4.15, 4.35, 0.84, -0.35],
+    ['native-se-wheat-ne', 6.55, 4.35, 0.84, -0.18],
+    ['native-se-wheat-sw', 4.45, 5.55, 0.82, -0.28],
+    ['native-se-wheat-se', 6.25, 5.45, 0.84, -0.32],
   ];
+  return patches.map(([id, x, z, half, yaw]) => ({
+    id,
+    x,
+    z,
+    halfWidth: half,
+    halfDepth: half,
+    yaw,
+    growthProgress: 1,
+    seed: deriveDecorationSeed(id),
+    isNative: true,
+  }));
 }
 
 function isPointInsidePlot(x: number, z: number, plot: PlotRecord, padding = 0): boolean {
@@ -280,22 +289,43 @@ export class PastureFarmland {
     this.dirtyUniforms = true;
   }
 
-  /** 命中检测：判断世界坐标 (x, z) 是否落在某块激活麦田内部。 */
+  /** 命中检测：在多块相邻拼接的麦田中精准选中距离点击点最近的一小块。 */
   hitPlotAtPoint(x: number, z: number): FarmlandPlotHandle | null {
-    for (let i = this.plots.length - 1; i >= 0; i--) {
+    let best: PlotRecord | null = null;
+    let bestDistSq = Infinity;
+    for (let i = 0; i < this.plots.length; i++) {
       const plot = this.plots[i];
       if (plot.removing) continue;
       if (this.field.getStageMask(plot.x, plot.z) < 0.35) continue;
-      if (isPointInsidePlot(x, z, plot, 0.14)) {
-        return this.toHandle(plot);
+      if (!isPointInsidePlot(x, z, plot, 0.12)) continue;
+      const d2 = (x - plot.x) ** 2 + (z - plot.z) ** 2;
+      if (d2 < bestDistSq) {
+        bestDistSq = d2;
+        best = plot;
       }
     }
-    return null;
+    return best ? this.toHandle(best) : null;
   }
 
   getPlotById(id: string): FarmlandPlotHandle | null {
     const plot = this.plots.find((p) => p.id === id && !p.removing);
     return plot ? this.toHandle(plot) : null;
+  }
+
+  /** 检测单点新种小块是否与已有麦田中心靠得太近（允许相邻拼接，仅防重复叠放）。 */
+  isTooCloseToExistingPlot(x: number, z: number, minGap = FARMLAND_MIN_CENTER_GAP): boolean {
+    const minSq = minGap * minGap;
+    for (const plot of this.plots) {
+      if (plot.removing) continue;
+      const dx = x - plot.x;
+      const dz = z - plot.z;
+      if (dx * dx + dz * dz < minSq) return true;
+      // 若已有较大旧地块，也避免直接种在旧地块核心里
+      if ((plot.halfWidth > 1.1 || plot.halfDepth > 1.1) && isPointInsidePlot(x, z, plot, -0.25)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /** 检测拟新划的麦田矩形是否与已有激活麦田过度重叠。 */
@@ -458,6 +488,17 @@ export class PastureFarmland {
         const wz = plot.z + lx * sin + lz * cos;
 
         if (!isPointInsidePlot(wx, wz, plot, -0.05)) continue;
+        // 相邻小块拼接重叠区去重：若该点已归属前面编号的地块，跳过以保持全田麦穗密度均匀。
+        let coveredByEarlier = false;
+        for (let prev = 0; prev < slotIndex; prev++) {
+          const earlier = this.plots[prev];
+          if (earlier.removing) continue;
+          if (isPointInsidePlot(wx, wz, earlier, -0.04)) {
+            coveredByEarlier = true;
+            break;
+          }
+        }
+        if (coveredByEarlier) continue;
         if (!this.field.isInPlaceableZone(wx, wz, { radius: 0.15, allowWheat: true, useFullIsland: true })) {
           continue;
         }
