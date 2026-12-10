@@ -379,12 +379,18 @@ export class PastureDecorations {
     const isVisible = stageVis > 0.14;
     root.visible = isVisible;
 
+    const hitMeshes: THREE.Object3D[] = [];
+    built.hitBox.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) hitMeshes.push(obj);
+    });
+    if (hitMeshes.length === 0) hitMeshes.push(built.hitBox);
+
     const entry: InternalDecoration = {
       id: saved.id,
       type,
       root,
       visual: built.visual,
-      hitMeshes: [built.hitBox],
+      hitMeshes,
       x: saved.x,
       z: saved.z,
       yaw: saved.yaw,
