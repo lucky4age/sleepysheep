@@ -3,7 +3,7 @@ import { mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js';
 import { ImprovedNoise } from 'three/addons/math/ImprovedNoise.js';
 import { STAGE_ENVELOPE_GLSL, type DioramaField } from './diorama';
 import { Spring1D, TACTILE_SNAP_PRESETS } from '../core/spring';
-import type { ObstacleShape } from '../core/obstacles';
+import { buildPolylineObstacles, type ObstacleShape } from '../core/obstacles';
 
 const TAU = Math.PI * 2;
 const V = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
@@ -526,6 +526,7 @@ export class PastureProps {
   private readonly bridgeGroup = new THREE.Group();
   private bridgeParts: BridgePart[] = [];
   private bridgeMeta: BridgeMeta | null = null;
+  private bridgeRailShapes: ObstacleShape[] = [];
   private readonly staticObstacles: StaticObstacle[] = [];
   private readonly sheepStaticShapes: ObstacleShape[] = [];
 
@@ -693,6 +694,7 @@ export class PastureProps {
     this.grassMesh = null;
     this.grassFullCount = 0;
     this.bridgeParts.length = 0;
+    this.bridgeRailShapes = [];
     this.bridgeGroup.clear();
     this.staticObstacles.length = 0;
     this.sheepStaticShapes.length = 0;
@@ -978,6 +980,18 @@ export class PastureProps {
     addRailSegment(0.66, 0.34, 2.52);
     addRailSegment(0.34, 0.0, 2.78);
 
+    // 同步用同一套 deck 曲线采样生成弯桥南北两侧的贴身折线 OBB（6 段拟合，与每一根栏杆木柱毫米级贴合）。
+    const railSamples = 6;
+    const railShapes: ObstacleShape[] = [];
+    for (const sign of [-1, 1] as const) {
+      const pts = Array.from({ length: railSamples + 1 }, (_, i) => {
+        const p = deck(i / railSamples, sign * 0.42, 0);
+        return { x: p.x, z: p.z };
+      });
+      railShapes.push(...buildPolylineObstacles(pts, 0.055, 0.025));
+    }
+    this.bridgeRailShapes = railShapes;
+
     return footings;
   }
 
@@ -1025,35 +1039,10 @@ export class PastureProps {
     };
   }
 
-  /** 桥南北两侧护栏的连续贴身 OBB 碰撞体（覆盖完整桥跨，杜绝从桥侧面或桥头穿栏钻缝）；桥未可见时返回空数组。 */
+  /** 桥南北两侧护栏的贴身弯曲折线 OBB（直接沿桥身曲线采样缓存，零每帧开销）；桥未可见时返回空数组。 */
   getBridgeRailObstacles(): ObstacleShape[] {
-    const meta = this.bridgeMeta;
-    if (!meta || this.expansionProgress.value < 2.15) return [];
-    const x1 = meta.start;
-    const z1 = this.roadZ(x1);
-    const x2 = meta.end;
-    const z2 = this.roadZ(x2);
-    const dx = x2 - x1;
-    const dz = z2 - z1;
-    const len = Math.hypot(dx, dz);
-    if (len < 0.2) return [];
-
-    const midX = (x1 + x2) * 0.5;
-    const midZ = (z1 + z2) * 0.5;
-    const yaw = Math.atan2(-dz, dx);
-    // 垂直于桥身方向的单位法线
-    const nx = -dz / len;
-    const nz = dx / len;
-    const railOffset = 0.50;
-
-    return ([-1, 1] as const).map((sign) => ({
-      kind: 'box' as const,
-      x: midX + sign * nx * railOffset,
-      z: midZ + sign * nz * railOffset,
-      halfW: len * 0.5 + 0.08,
-      halfD: 0.08,
-      yaw,
-    }));
+    if (!this.bridgeMeta || this.expansionProgress.value < 2.15) return [];
+    return this.bridgeRailShapes;
   }
 
   /** 木栅栏与指路牌等静态木构障碍；桥可见时再附上桥头与桥心大圆，防止装饰物叠到桥上。 */
