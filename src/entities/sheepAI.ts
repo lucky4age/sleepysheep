@@ -113,6 +113,10 @@ interface SheepRuntime {
   targetZ: number;
   /** 过桥时剩余的路点队列；为空表示普通直接目标。 */
   waypoints: Array<{ x: number; z: number }>;
+  /** 卡顿脱困检测：记录上次明显前进的锚点与停滞计时。 */
+  stuckTimer: number;
+  progressX: number;
+  progressZ: number;
   wasOutside: boolean;
   sleepy: boolean;
   hopLanded: boolean;
@@ -686,6 +690,9 @@ export class SheepFlock {
       targetX: agent.x,
       targetZ: agent.z,
       waypoints: [],
+      stuckTimer: 0,
+      progressX: agent.x,
+      progressZ: agent.z,
       wasOutside: false,
       sleepy: false,
       hopLanded: false,
@@ -795,6 +802,9 @@ export class SheepFlock {
    */
   private setWalkTarget(rt: SheepRuntime, tx: number, tz: number, allowDirectWade = false): void {
     rt.waypoints.length = 0;
+    rt.stuckTimer = 0;
+    rt.progressX = rt.agent.x;
+    rt.progressZ = rt.agent.z;
     const a = rt.agent;
     const bridge = this.bridgeWaypointsProvider?.();
     if (bridge?.ready) {
@@ -1134,20 +1144,75 @@ export class SheepFlock {
         const dz = rt.targetZ - a.z;
         const dist = Math.hypot(dx, dz);
         if (dist > 0.001) {
+          let steerX = dx / dist;
+          let steerZ = dz / dist;
+
+          // 前瞻切向绕障转向（Look-Ahead Steering）：提前发现前方树干/路灯/推车并自然拐弯绕行。
+          if (bridgeYBefore === null) {
+            const obstacles = this.obstacleProvider?.();
+            if (obstacles && obstacles.length > 0) {
+              const lookAhead = Math.min(1.45, dist);
+              const rightX = -steerZ;
+              const rightZ = steerX;
+              let avoidX = 0;
+              let avoidZ = 0;
+              for (const o of obstacles) {
+                const ox = o.x - a.x;
+                const oz = o.z - a.z;
+                const ahead = ox * steerX + oz * steerZ;
+                if (ahead < -0.15 || ahead > lookAhead + o.radius) continue;
+                const side = ox * rightX + oz * rightZ;
+                const clearance = o.radius + 0.42;
+                if (Math.abs(side) >= clearance) continue;
+                const weight = (1 - Math.abs(side) / clearance)
+                  * (1 - Math.max(0, ahead) / (lookAhead + o.radius + 0.01));
+                // 往障碍更空旷的一侧切向偏转（正对中心时偏向固定一侧避免左右抖动）。
+                const turnSign = side >= 0 ? -1 : 1;
+                avoidX += rightX * turnSign * weight * 1.9;
+                avoidZ += rightZ * turnSign * weight * 1.9;
+              }
+              if (avoidX !== 0 || avoidZ !== 0) {
+                steerX += avoidX;
+                steerZ += avoidZ;
+                const sLen = Math.hypot(steerX, steerZ);
+                if (sLen > 1e-4) {
+                  steerX /= sLen;
+                  steerZ /= sLen;
+                }
+              }
+            }
+          }
+
           const groundSpeed = speed * (wading ? 0.65 : 1);
-          moveX = (dx / dist) * groundSpeed;
-          moveZ = (dz / dist) * groundSpeed;
-          a.yaw += angleDelta(a.yaw, Math.atan2(dx, dz)) * (1 - Math.exp(-4.5 * dt));
+          moveX = steerX * groundSpeed;
+          moveZ = steerZ * groundSpeed;
+          a.yaw += angleDelta(a.yaw, Math.atan2(steerX, steerZ)) * (1 - Math.exp(-5.2 * dt));
         }
         rt.walkCycle += dt * speed * 6.8 * (wading ? 0.8 : 1);
 
-        if (dist < 0.32 && rt.waypoints.length > 0) {
+        // 卡顿脱困检测：若被多障碍围成的窄缝挡住超过 1.15s，自动换一条开阔路径，绝不原地顶墙。
+        if (Math.hypot(a.x - rt.progressX, a.z - rt.progressZ) >= 0.22) {
+          rt.progressX = a.x;
+          rt.progressZ = a.z;
+          rt.stuckTimer = 0;
+        } else {
+          rt.stuckTimer += dt;
+        }
+
+        if (rt.stuckTimer >= 1.15) {
+          rt.waypoints.length = 0;
+          rt.stuckTimer = 0;
+          this.chooseNext(rt);
+        } else if (dist < 0.32 && rt.waypoints.length > 0) {
           // 平滑衔接下一个过桥路点，不在桥中央停下或改道。
           const next = rt.waypoints.shift()!;
           rt.targetX = next.x;
           rt.targetZ = next.z;
           rt.stateTime = 0;
           rt.stateDuration = Math.max(rt.stateDuration, 12);
+          rt.stuckTimer = 0;
+          rt.progressX = a.x;
+          rt.progressZ = a.z;
         } else if (rt.stateTime >= rt.stateDuration || dist < 0.28) {
           this.chooseNext(rt);
         }
@@ -1240,7 +1305,7 @@ export class SheepFlock {
           const dx = a.x - o.x;
           const dz = a.z - o.z;
           const d = Math.hypot(dx, dz);
-          const min = o.radius + 0.34;
+          const min = o.radius + 0.28;
           if (d >= min) continue;
           if (d > 1e-4) {
             const nx = o.x + (dx / d) * min;

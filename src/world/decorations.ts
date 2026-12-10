@@ -417,17 +417,17 @@ export class PastureDecorations {
           break;
         case 'warm_lantern':
         case 'stone_lantern':
-          radius = 0.30;
+          radius = 0.24;
           break;
         case 'river_stone':
-          radius = 0.46;
+          radius = 0.42;
           break;
         case 'windmill':
-          radius = 0.78;
+          radius = 0.72;
           break;
         case 'wish_board':
         case 'garden_cart':
-          radius = 0.62;
+          radius = 0.54;
           break;
         case 'flower_patch':
           break;
