@@ -1,12 +1,14 @@
 import * as THREE from 'three';
 import type { DioramaField } from '../world/diorama';
-import type {
-  DecorationPreview,
-  PastureDecorations,
-  PlacedDecorationHandle,
-} from '../world/decorations';
 import {
-  getWorldEntityFootprintRadius,
+  getWorldEntityCollider,
+  getWorldEntityGroundMarginRadius,
+  type DecorationPreview,
+  type PastureDecorations,
+  type PlacedDecorationHandle,
+} from '../world/decorations';
+import { shapesOverlap } from '../core/obstacles';
+import {
   type DecorationType,
   type WorldEntityType,
 } from '../systems/progression';
@@ -182,23 +184,36 @@ export class DecorationPlacementController {
     this.lastClientY = rect.top + rect.height / 2;
   }
 
-  /** 校验某类物件能否落在指定坐标（忽略 ignoreId 对应的已摆放物件）。 */
-  isValidPlacement(type: WorldEntityType, x: number, z: number, ignoreId?: string): boolean {
+  /** 校验某类物件能否落在指定坐标与朝向（按真实 OBB/紧凑圆形底座判定，告别空气墙）。 */
+  isValidPlacement(
+    type: WorldEntityType,
+    x: number,
+    z: number,
+    ignoreId?: string,
+    yaw = 0,
+  ): boolean {
     const { field, decorations } = this.options;
-    const footprint = getWorldEntityFootprintRadius(type);
-    if (!field.isInPlaceableZone(x, z, { radius: footprint })) return false;
+    const groundRadius = getWorldEntityGroundMarginRadius(type);
+    if (!field.isInPlaceableZone(x, z, { radius: groundRadius })) return false;
+
+    const selfShape = getWorldEntityCollider(type, x, z, yaw);
 
     for (const obstacle of this.options.getFixedObstacles()) {
-      if (Math.hypot(x - obstacle.x, z - obstacle.z)
-        < (obstacle.radius ?? 0.72) + footprint * 0.65) {
-        return false;
-      }
+      const obsShape = {
+        kind: 'circle' as const,
+        x: obstacle.x,
+        z: obstacle.z,
+        radius: Math.max(0.18, (obstacle.radius ?? 0.55) * 0.72),
+      };
+      if (shapesOverlap(selfShape, obsShape, 0.04)) return false;
     }
 
     for (const other of decorations.getVisibleAll()) {
       if (other.id === ignoreId) continue;
-      if (Math.hypot(x - other.x, z - other.z)
-        < (other.footprintRadius + footprint) * 0.72) {
+      // 矮雏菊花丛允许轻柔点缀在树荫/路灯/看板脚边，只要不直接压进实心底座圆心即可。
+      const bothRigid = type !== 'flower_patch' && other.type !== 'flower_patch';
+      const otherShape = getWorldEntityCollider(other.type, other.x, other.z, other.yaw);
+      if (shapesOverlap(selfShape, otherShape, bothRigid ? 0.05 : -0.06)) {
         return false;
       }
     }
@@ -431,12 +446,11 @@ export class DecorationPlacementController {
     this.lastClientY = clientY;
     placement.x = ground.x;
     placement.z = ground.z;
-    placement.valid = this.isValidPlacement(placement.type, ground.x, ground.z);
-
     // 预览与最终摆放同向：默认朝向镜头 + 叠加 Q/E/R 手动转向角度。
     this.options.camera.getWorldPosition(this.cameraWorld);
     placement.yaw = Math.atan2(this.cameraWorld.x - ground.x, this.cameraWorld.z - ground.z)
       + placement.manualYawOffset;
+    placement.valid = this.isValidPlacement(placement.type, ground.x, ground.z, undefined, placement.yaw);
 
     const y = this.options.field.getGroundHeight(ground.x, ground.z);
     placement.preview.group.rotation.y = placement.yaw;
@@ -529,7 +543,8 @@ export class DecorationPlacementController {
         const canRecall = drag.removable && drag.type !== 'wish_board' && drag.type !== 'garden_cart';
         this.dragGizmo.setMode(canRecall ? 'recall' : 'invalid');
       } else {
-        const valid = this.isValidPlacement(drag.type, ground.x, ground.z, drag.id);
+        const handle = this.options.decorations.getById(drag.id);
+        const valid = this.isValidPlacement(drag.type, ground.x, ground.z, drag.id, handle?.yaw ?? 0);
         this.dragGizmo.setMode(valid ? 'valid' : 'invalid');
       }
     }
@@ -561,7 +576,8 @@ export class DecorationPlacementController {
     }
 
     // 落在水面 / 小路 / 障碍物等非法位置：平滑弹回原位，不打断玩家。
-    if (!this.isValidPlacement(drag.type, x, z, drag.id)) {
+    const dragHandle = this.options.decorations.getById(drag.id);
+    if (!this.isValidPlacement(drag.type, x, z, drag.id, dragHandle?.yaw ?? 0)) {
       this.beginReturnToOrigin(drag);
       return;
     }

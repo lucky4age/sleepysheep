@@ -61,6 +61,56 @@ interface InternalDecoration extends PlacedDecorationHandle {
   phase: number;
 }
 
+export function getWorldEntityCollider(
+  type: WorldEntityType,
+  x: number,
+  z: number,
+  yaw: number,
+): ObstacleShape {
+  switch (type) {
+    case 'sakura_tree':
+    case 'green_tree':
+      return { kind: 'circle', x, z, radius: 0.24 };
+    case 'warm_lantern':
+      return { kind: 'circle', x, z, radius: 0.14 };
+    case 'stone_lantern':
+      return { kind: 'circle', x, z, radius: 0.20 };
+    case 'river_stone':
+      return { kind: 'circle', x, z, radius: 0.28 };
+    case 'windmill':
+      return { kind: 'circle', x, z, radius: 0.44 };
+    case 'wish_board':
+      return { kind: 'box', x, z, halfW: 0.42, halfD: 0.14, yaw };
+    case 'garden_cart':
+      return { kind: 'box', x, z, halfW: 0.44, halfD: 0.22, yaw };
+    case 'flower_patch':
+      return { kind: 'circle', x, z, radius: 0.22 };
+  }
+}
+
+/** 物件摆放时用于检查海岸线/小路/小溪的紧凑底座半径（不再用大树冠半径把路边位置锁死）。 */
+export function getWorldEntityGroundMarginRadius(type: WorldEntityType): number {
+  switch (type) {
+    case 'warm_lantern':
+      return 0.14;
+    case 'stone_lantern':
+      return 0.18;
+    case 'wish_board':
+      return 0.18;
+    case 'garden_cart':
+      return 0.24;
+    case 'flower_patch':
+      return 0.22;
+    case 'river_stone':
+      return 0.28;
+    case 'sakura_tree':
+    case 'green_tree':
+      return 0.30;
+    case 'windmill':
+      return 0.46;
+  }
+}
+
 function getToolbarHeight(type: WorldEntityType): number {
   switch (type) {
     case 'sakura_tree':

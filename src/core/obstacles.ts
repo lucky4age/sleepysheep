@@ -90,3 +90,45 @@ export function queryObstacle(px: number, pz: number, obs: ObstacleShape): Obsta
 export function obstacleBoundRadius(obs: ObstacleShape): number {
   return obs.kind === 'circle' ? obs.radius : Math.hypot(obs.halfW, obs.halfD);
 }
+
+/** 精准 2D 形状重叠检测（支持 Circle-Circle、Circle-OBB、OBB-OBB 2D SAT）。 */
+export function shapesOverlap(a: ObstacleShape, b: ObstacleShape, gap = 0.04): boolean {
+  if (a.kind === 'circle' && b.kind === 'circle') {
+    const r = a.radius + b.radius + gap;
+    const dx = a.x - b.x;
+    const dz = a.z - b.z;
+    return dx * dx + dz * dz < r * r;
+  }
+  if (a.kind === 'circle' && b.kind === 'box') {
+    return queryObstacle(a.x, a.z, b).dist < a.radius + gap;
+  }
+  if (a.kind === 'box' && b.kind === 'circle') {
+    return queryObstacle(b.x, b.z, a).dist < b.radius + gap;
+  }
+  // OBB vs OBB：2D 分离轴定理（4 条法线轴）
+  const boxA = a as Extract<ObstacleShape, { kind: 'box' }>;
+  const boxB = b as Extract<ObstacleShape, { kind: 'box' }>;
+  const ca = Math.cos(boxA.yaw), sa = Math.sin(boxA.yaw);
+  const cb = Math.cos(boxB.yaw), sb = Math.sin(boxB.yaw);
+  const aUx = ca, aUz = -sa, aVx = sa, aVz = ca;
+  const bUx = cb, bUz = -sb, bVx = sb, bVz = cb;
+  const dx = boxB.x - boxA.x;
+  const dz = boxB.z - boxA.z;
+  const pad = gap * 0.5;
+  const aW = boxA.halfW + pad, aD = boxA.halfD + pad;
+  const bW = boxB.halfW + pad, bD = boxB.halfD + pad;
+
+  const axes: Array<[number, number]> = [
+    [aUx, aUz],
+    [aVx, aVz],
+    [bUx, bUz],
+    [bVx, bVz],
+  ];
+  for (const [ax, az] of axes) {
+    const centerProj = Math.abs(dx * ax + dz * az);
+    const projA = aW * Math.abs(aUx * ax + aUz * az) + aD * Math.abs(aVx * ax + aVz * az);
+    const projB = bW * Math.abs(bUx * ax + bUz * az) + bD * Math.abs(bVx * ax + bVz * az);
+    if (centerProj >= projA + projB) return false;
+  }
+  return true;
+}
