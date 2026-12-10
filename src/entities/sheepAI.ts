@@ -1146,6 +1146,7 @@ export class SheepFlock {
         if (dist > 0.001) {
           let steerX = dx / dist;
           let steerZ = dz / dist;
+          let speedScale = 1;
 
           // 前瞻切向绕障转向（Look-Ahead Steering）：提前发现前方树干/路灯/推车及同伴小羊并自然拐弯绕行。
           if (bridgeYBefore === null) {
@@ -1172,23 +1173,27 @@ export class SheepFlock {
                 avoidZ += rightZ * turnSign * weight * 1.9;
               }
             }
-            // 同时提前绕开前方的其他小羊（尤其正在吃草/打盹的同伴），不再顶着同伴推着走。
-            const lookAheadPeer = Math.min(1.55, dist);
+            // 同时提前绕开前方的其他小羊（无论同伴在吃草还是散步），不再顶着同伴走。
+            const lookAheadPeer = Math.min(1.65, dist);
+            let blockedByPeerAhead = false;
             for (const other of this.runtimes) {
               if (other === rt) continue;
               const ox = other.agent.x - a.x;
               const oz = other.agent.z - a.z;
+              const dPeer = Math.hypot(ox, oz);
               const ahead = ox * steerX + oz * steerZ;
               if (ahead < -0.1 || ahead > lookAheadPeer) continue;
               const side = ox * rightX + oz * rightZ;
-              const peerClearance = other.agent.lifeStage === 'lamb' ? 0.88 : 1.05;
+              const peerClearance = (a.lifeStage === 'lamb' || other.agent.lifeStage === 'lamb') ? 0.92 : 1.08;
+              if (dPeer < peerClearance * 0.86 && ahead > 0.12 && Math.abs(side) < peerClearance * 0.55) {
+                blockedByPeerAhead = true;
+              }
               if (Math.abs(side) >= peerClearance) continue;
-              const stationaryBonus = (other.agent.state === 'graze' || other.agent.state === 'idle') ? 1.35 : 1.0;
               const weight = (1 - Math.abs(side) / peerClearance)
-                * (1 - Math.max(0, ahead) / (lookAheadPeer + 0.01)) * stationaryBonus;
+                * (1 - Math.max(0, ahead) / (lookAheadPeer + 0.01)) * 1.4;
               const turnSign = side >= 0 ? -1 : 1;
-              avoidX += rightX * turnSign * weight * 1.75;
-              avoidZ += rightZ * turnSign * weight * 1.75;
+              avoidX += rightX * turnSign * weight * 1.9;
+              avoidZ += rightZ * turnSign * weight * 1.9;
             }
             if (avoidX !== 0 || avoidZ !== 0) {
               steerX += avoidX;
@@ -1199,9 +1204,13 @@ export class SheepFlock {
                 steerZ /= sLen;
               }
             }
+            // 若同伴就在正前方极近处，礼貌减速让步/侧绕，绝不把对方顶滑。
+            if (blockedByPeerAhead) {
+              speedScale = 0.25;
+            }
           }
 
-          const groundSpeed = speed * (wading ? 0.65 : 1);
+          const groundSpeed = speed * speedScale * (wading ? 0.65 : 1);
           moveX = steerX * groundSpeed;
           moveZ = steerZ * groundSpeed;
           a.yaw += angleDelta(a.yaw, Math.atan2(steerX, steerZ)) * (1 - Math.exp(-5.2 * dt));
@@ -1273,32 +1282,32 @@ export class SheepFlock {
       }
     }
 
-    // 羊间柔和分离力（带姿态重量感与体型权重）：
-    // 正在吃草/发呆/打盹的小羊稳稳扎在草地上（仅极轻让位），绝不会被路过的羊当冰壶顶着滑行；
-    // 正在走路的羊会主动侧让，成年羊比幼年小羊羔更有份量。
+    // 羊间极克制防穿模兜底：每只羊无论在做什么都有稳重的地面分量，
+    // 绝不随意被同伴推着滑行；仅在真正贴身快穿模（< 0.78m）时做极微幅错开，
+    // 且静止站立的羊几乎纹丝不动，靠走路方主动礼貌减速绕行。
     let sepX = 0;
     let sepZ = 0;
     const selfStationary = a.state === 'graze' || a.state === 'idle';
-    const selfMass = (a.lifeStage === 'lamb' ? 0.72 : 1.15) * (selfStationary ? 4.5 : 1.0);
+    const selfMass = (a.lifeStage === 'lamb' ? 0.8 : 1.25) * (selfStationary ? 8.0 : 1.8);
     for (const other of this.runtimes) {
       if (other === rt) continue;
       const dx = a.x - other.agent.x;
       const dz = a.z - other.agent.z;
       const d = Math.hypot(dx, dz);
-      const minDist = (a.lifeStage === 'lamb' || other.agent.lifeStage === 'lamb') ? 0.96 : 1.12;
-      if (d > 0 && d < minDist) {
+      const bodyDist = (a.lifeStage === 'lamb' || other.agent.lifeStage === 'lamb') ? 0.68 : 0.80;
+      if (d > 0 && d < bodyDist) {
         const otherStationary = other.agent.state === 'graze' || other.agent.state === 'idle';
-        const otherMass = (other.agent.lifeStage === 'lamb' ? 0.72 : 1.15) * (otherStationary ? 4.5 : 1.0);
+        const otherMass = (other.agent.lifeStage === 'lamb' ? 0.8 : 1.25) * (otherStationary ? 8.0 : 1.8);
         const yieldRatio = otherMass / (selfMass + otherMass);
-        const strength = ((minDist - d) * 2.4 * yieldRatio * 2.0) / d;
+        const strength = ((bodyDist - d) * 1.45 * yieldRatio) / d;
         sepX += dx * strength;
         sepZ += dz * strength;
       } else if (d === 0) {
-        sepX += (this.random() - 0.5) * 0.4;
-        sepZ += (this.random() - 0.5) * 0.4;
+        sepX += (this.random() - 0.5) * 0.2;
+        sepZ += (this.random() - 0.5) * 0.2;
       }
     }
-    const maxSep = selfStationary ? 0.35 : 1.65;
+    const maxSep = selfStationary ? 0.08 : 0.45;
     const sepMag = Math.hypot(sepX, sepZ);
     if (sepMag > maxSep) {
       sepX = (sepX / sepMag) * maxSep;
