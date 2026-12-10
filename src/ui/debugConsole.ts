@@ -490,6 +490,8 @@ export class DebugConsole {
       ['warm_lantern', '铁艺灯'],
       ['stone_lantern', '暖石灯'],
       ['windmill', '木风车'],
+      ['wooden_fence', '木篱笆'],
+      ['wooden_gate', '小木门'],
     ];
     for (const [type, label] of decoList) {
       const btn = this.button(label, () => {

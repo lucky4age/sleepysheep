@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { Spring1D, TACTILE_SNAP_PRESETS } from '../core/spring';
 import type { PlacedDecorationHandle } from '../world/decorations';
+import type { FenceEntityHandle } from '../world/fences';
 import { getWorldEntityDisplayName } from '../systems/progression';
 
 export interface PropToolbarOptions {
@@ -8,6 +9,10 @@ export interface PropToolbarOptions {
   onToggleRotate: (handle: PlacedDecorationHandle) => void;
   onOpenEntry?: (handle: PlacedDecorationHandle) => void;
   onRecall: (handle: PlacedDecorationHandle) => void;
+  /** 轻推开关自适应小木门 */
+  onToggleGateSwing?: (handle: FenceEntityHandle) => void;
+  /** 收回已有木篱笆或小木门 */
+  onRecallFence?: (handle: FenceEntityHandle) => void;
 }
 
 const ROOT_ID = 'prop-toolbar';
@@ -180,6 +185,7 @@ export class PropToolbar {
   private readonly options: PropToolbarOptions;
   private readonly root: HTMLDivElement;
   private readonly openBtn: HTMLButtonElement;
+  private readonly openLabel: HTMLSpanElement;
   private readonly openSep: HTMLSpanElement;
   private readonly rotateBtn: HTMLButtonElement;
   private readonly rotateLabel: HTMLSpanElement;
@@ -192,6 +198,7 @@ export class PropToolbar {
   private readonly projected = new THREE.Vector3();
 
   private target: PlacedDecorationHandle | null = null;
+  private fenceTarget: { handle: FenceEntityHandle; getAnchor: () => { x: number; y: number; z: number } | null } | null = null;
   private visible = false;
   private disposed = false;
 
@@ -204,11 +211,16 @@ export class PropToolbar {
     this.root.setAttribute('role', 'toolbar');
 
     this.openBtn = this.makeButton('打开', OPEN_ICON, 'pt-btn pt-btn--open', () => {
+      if (this.fenceTarget) {
+        this.options.onToggleGateSwing?.(this.fenceTarget.handle);
+        return;
+      }
       if (!this.target) return;
       const handle = this.target;
       this.hide();
       this.options.onOpenEntry?.(handle);
     });
+    this.openLabel = this.openBtn.querySelector('span:last-child') as HTMLSpanElement;
     this.openSep = this.makeSep();
 
     this.rotateBtn = this.makeButton('转向', ROTATE_ICON, 'pt-btn', () => {
@@ -218,6 +230,12 @@ export class PropToolbar {
 
     this.recallSep = this.makeSep();
     this.recallBtn = this.makeButton('收回', RECALL_ICON, 'pt-btn pt-btn--recall', () => {
+      if (this.fenceTarget) {
+        const handle = this.fenceTarget.handle;
+        this.hide();
+        this.options.onRecallFence?.(handle);
+        return;
+      }
       if (!this.target || !this.target.removable) return;
       const handle = this.target;
       this.hide();
@@ -250,12 +268,15 @@ export class PropToolbar {
     if (this.disposed) return;
     const same = this.target?.id === handle.id && this.visible;
     this.target = handle;
+    this.fenceTarget = null;
     this.visible = true;
     this.root.setAttribute('aria-label', `${getWorldEntityDisplayName(handle.type)}操作`);
 
     const isEntry = handle.type === 'wish_board' || handle.type === 'garden_cart';
+    this.openLabel.textContent = '打开';
     this.openBtn.style.display = isEntry ? '' : 'none';
     this.openSep.style.display = isEntry ? '' : 'none';
+    this.rotateBtn.style.display = '';
 
     this.recallBtn.style.display = handle.removable ? '' : 'none';
     this.recallSep.style.display = handle.removable ? '' : 'none';
@@ -268,10 +289,39 @@ export class PropToolbar {
     }
   }
 
+  /** 为已摆放的木篱笆段或自适应小木门展示头顶气泡动作条。 */
+  showFence(
+    handle: FenceEntityHandle,
+    getAnchor: () => { x: number; y: number; z: number } | null,
+  ): void {
+    if (this.disposed) return;
+    const same = this.fenceTarget?.handle.id === handle.id && this.visible;
+    this.target = null;
+    this.fenceTarget = { handle, getAnchor };
+    this.visible = true;
+    this.root.setAttribute('aria-label', handle.kind === 'gate' ? '自适应小木门操作' : '田园木篱笆操作');
+
+    const isGate = handle.kind === 'gate';
+    this.openLabel.textContent = '推门';
+    this.openBtn.style.display = isGate ? '' : 'none';
+    this.openSep.style.display = isGate ? '' : 'none';
+    this.rotateBtn.style.display = 'none';
+    this.recallSep.style.display = 'none';
+    this.recallBtn.style.display = '';
+
+    this.root.style.visibility = 'visible';
+    this.root.style.pointerEvents = 'auto';
+    if (!same) {
+      this.scaleSpring.snapTo(0.84);
+      this.scaleSpring.setTarget(1);
+    }
+  }
+
   hide(): void {
-    if (!this.visible && !this.target) return;
+    if (!this.visible && !this.target && !this.fenceTarget) return;
     this.visible = false;
     this.target = null;
+    this.fenceTarget = null;
     this.scaleSpring.setTarget(0);
     this.root.style.pointerEvents = 'none';
   }
@@ -281,7 +331,7 @@ export class PropToolbar {
   }
 
   getTargetId(): string | null {
-    return this.target?.id ?? null;
+    return this.target?.id ?? this.fenceTarget?.handle.id ?? null;
   }
 
   setRotating(active: boolean): void {
@@ -305,13 +355,22 @@ export class PropToolbar {
       return;
     }
 
-    if (this.target) {
-      if (!this.target.isVisible || !this.target.root.parent) {
-        this.hide();
-        return;
+    if (this.target || this.fenceTarget) {
+      if (this.target) {
+        if (!this.target.isVisible || !this.target.root.parent) {
+          this.hide();
+          return;
+        }
+        this.target.root.getWorldPosition(this.worldPoint);
+        this.worldPoint.y += this.target.toolbarHeight;
+      } else if (this.fenceTarget) {
+        const anchor = this.fenceTarget.getAnchor();
+        if (!anchor) {
+          this.hide();
+          return;
+        }
+        this.worldPoint.set(anchor.x, anchor.y, anchor.z);
       }
-      this.target.root.getWorldPosition(this.worldPoint);
-      this.worldPoint.y += this.target.toolbarHeight;
       this.projected.copy(this.worldPoint).project(camera);
 
       if (this.projected.z > 1) {

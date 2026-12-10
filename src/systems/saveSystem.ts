@@ -73,6 +73,26 @@ export interface SavedDecoration {
   removable?: boolean;
 }
 
+/** 拉墙式木篱笆的单段折线（Step 2.3d，旧存档缺省为空数组） */
+export interface SavedFenceSegment {
+  id: string;
+  x1: number;
+  z1: number;
+  x2: number;
+  z2: number;
+  seed?: number;
+}
+
+/** 两段篱笆间自适应小木门的双端点（Step 2.3d，旧存档缺省为空数组） */
+export interface SavedFenceGate {
+  id: string;
+  x1: number;
+  z1: number;
+  x2: number;
+  z2: number;
+  seed?: number;
+}
+
 export interface SaveSettings {
   timeMode: TimeMode;
   powerSave: boolean;
@@ -96,6 +116,10 @@ export interface PastureSaveData {
   cloudPasture: SavedSheep[];
   /** 已购买但尚未摆放到画布的装饰库存（Step 2.3，旧存档缺省为 {}） */
   decorationInventory?: Partial<Record<DecorationType, number>>;
+  /** 已拉出的木篱笆线段（Step 2.3d，旧存档缺省为 []） */
+  fences?: SavedFenceSegment[];
+  /** 已吸附落位的小木门（Step 2.3d，旧存档缺省为 []） */
+  gates?: SavedFenceGate[];
   /** 当前居民心愿看板上的心愿（Step 2.3，旧存档缺省为 []） */
   wishes?: ResidentWish[];
   /** 累计完成的居民心愿数（Step 2.3，旧存档缺省为 0） */
@@ -587,6 +611,43 @@ function sanitizeDecoration(raw: unknown): SavedDecoration | null {
   };
 }
 
+function sanitizeFenceLine(raw: unknown): SavedFenceSegment | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const source = raw as Record<string, unknown>;
+  const id = typeof source.id === 'string' ? source.id.trim() : '';
+  if (!id) return null;
+
+  const x1 = source.x1;
+  const z1 = source.z1;
+  const x2 = source.x2;
+  const z2 = source.z2;
+  if (
+    typeof x1 !== 'number' || !Number.isFinite(x1)
+    || typeof z1 !== 'number' || !Number.isFinite(z1)
+    || typeof x2 !== 'number' || !Number.isFinite(x2)
+    || typeof z2 !== 'number' || !Number.isFinite(z2)
+  ) {
+    return null;
+  }
+  // 两端点几乎重合的退化线段直接丢弃，避免篱笆柱与小木门朝零长度方向求解。
+  if (Math.hypot(x2 - x1, z2 - z1) < 0.2) return null;
+
+  const rawSeed = source.seed;
+  const seed = typeof rawSeed === 'number' && Number.isFinite(rawSeed)
+    ? (Math.trunc(rawSeed) >>> 0) || deriveDecorationSeed(id)
+    : deriveDecorationSeed(id);
+
+  return { id, x1, z1, x2, z2, seed };
+}
+
+function sanitizeFenceSegment(raw: unknown): SavedFenceSegment | null {
+  return sanitizeFenceLine(raw);
+}
+
+function sanitizeFenceGate(raw: unknown): SavedFenceGate | null {
+  return sanitizeFenceLine(raw);
+}
+
 function sanitizeTimeMode(raw: unknown): TimeMode {
   return TIME_MODES.includes(raw as TimeMode) ? raw as TimeMode : 'auto';
 }
@@ -681,6 +742,22 @@ function sanitizeSave(raw: unknown): PastureSaveData | null {
     }
   }
 
+  const fences: SavedFenceSegment[] = [];
+  if (Array.isArray(source.fences)) {
+    for (const item of source.fences) {
+      const fence = sanitizeFenceSegment(item);
+      if (fence) fences.push(fence);
+    }
+  }
+
+  const gates: SavedFenceGate[] = [];
+  if (Array.isArray(source.gates)) {
+    for (const item of source.gates) {
+      const gate = sanitizeFenceGate(item);
+      if (gate) gates.push(gate);
+    }
+  }
+
   const stage = nonNegativeInteger(source.expansionStage, 1);
   let expansionStage: 1 | 2 | 3 = stage === 3 ? 3 : stage === 2 ? 2 : 1;
   // Step 2.2 旧存档没有 wishes 字段：羊数已超过阶段 1 上限时自动提升阶段，
@@ -728,6 +805,8 @@ function sanitizeSave(raw: unknown): PastureSaveData | null {
     sheep,
     restingWoolBalls,
     decorations,
+    fences,
+    gates,
     discoveredBreeds,
     cloudPasture,
     decorationInventory: sanitizeDecorationInventory(source.decorationInventory),

@@ -9,12 +9,14 @@ import { DayNightSystem, type DayNightFrame, type TimeMode } from './world/dayNi
 import { PastureProps } from './world/props';
 import { WindTrails } from './world/windTrails';
 import { PastureDecorations, createDefaultWorldProps } from './world/decorations';
+import { PastureFences } from './world/fences';
 import { PropFactory } from './world/propFactory';
 import { SheepFlock } from './entities/sheepAI';
 import { setSheepSunDirection } from './entities/sheepMesh';
 import { WoolBallSystem } from './entities/woolBall';
 import { PasturePointerController } from './interaction/pointer';
 import { DecorationPlacementController } from './interaction/placement';
+import { FencePlacementController } from './interaction/fencePlacement';
 import { CornerControls } from './ui/cornerControls';
 import { BreedCodexPanel } from './ui/breedCodex';
 import { DebugConsole } from './ui/debugConsole';
@@ -33,10 +35,12 @@ import {
   findEligibleSheepForWish,
   getDecorationCatalogItem,
   getStageConfig,
+  isLinearDecorationType,
   isPlantDecorationType,
   replenishWishes,
   type DecorationType,
   type ExpansionStage,
+  type PropAssetType,
   type ResidentWish,
 } from './systems/progression';
 import {
@@ -475,11 +479,20 @@ const initialDecorations: SavedDecoration[] = (() => {
 const decorations = new PastureDecorations(diorama.field, propFactory, initialDecorations);
 engine.scene.add(decorations.group);
 
+const fences = new PastureFences(
+  diorama.field,
+  propFactory,
+  loadedSave?.fences ?? [],
+  loadedSave?.gates ?? [],
+);
+engine.scene.add(fences.group);
+
 const colliderOverlay = new ColliderDebugOverlay({
   field: diorama.field,
   getBridgeSurfaceHeight: (x, z) => props.getBridgeSurfaceHeight(x, z),
   getSolidObstacles: () => [
     ...decorations.getSolidObstacles(),
+    ...fences.getSolidObstacles(),
     ...props.getSheepStaticObstacles().filter((o) => o.kind === 'box' || o.radius > 0.12),
   ],
   getFlowerObstacles: () => decorations.getVisibleAll()
@@ -533,7 +546,11 @@ const flock = new SheepFlock(
 engine.scene.add(flock.group);
 flock.setBridgeHeightSampler((x, z) => props.getBridgeSurfaceHeight(x, z));
 flock.setBridgeWaypointsProvider(() => props.getBridgeWaypoints());
-flock.setObstacleProvider(() => [...decorations.getSolidObstacles(), ...props.getSheepStaticObstacles()]);
+flock.setObstacleProvider(() => [
+  ...decorations.getSolidObstacles(),
+  ...fences.getSolidObstacles(),
+  ...props.getSheepStaticObstacles(),
+]);
 const syncEnvironmentSpots = () => {
   flock.setEnvironmentSpots({
     sakura: getAllSakuraSpots(),
@@ -620,6 +637,19 @@ const propToolbar = new PropToolbar({
     debugConsole?.refresh();
     scheduleSave();
   },
+  onToggleGateSwing: (handle) => {
+    if (handle.kind !== 'gate') return;
+    fences.toggleGateSwing(handle.id);
+  },
+  onRecallFence: (handle) => {
+    const removed = fences.removeEntity(handle.id);
+    if (!removed) return;
+    decorationInventory[removed.type] = (decorationInventory[removed.type] ?? 0) + 1;
+    props.addGrassImpulse(handle.midX, handle.midZ, 0.8);
+    worldPanels?.refresh();
+    debugConsole?.refresh();
+    scheduleSave();
+  },
 });
 
 let nextDecoSeq = 1;
@@ -696,6 +726,50 @@ const placementController = new DecorationPlacementController({
   },
 });
 
+const fencePlacement = new FencePlacementController({
+  domElement: engine.domElement,
+  camera: pastureCamera.camera,
+  scene: engine.scene,
+  field: diorama.field,
+  fences,
+  getBlockingObstacles: () => [
+    ...decorations.getSolidObstacles(),
+    ...props.getSheepStaticObstacles(),
+  ],
+  onPlaceFence: (x1, z1, x2, z2) => {
+    const owned = decorationInventory.wooden_fence ?? 0;
+    if (owned <= 0) return false;
+    if (owned <= 1) delete decorationInventory.wooden_fence;
+    else decorationInventory.wooden_fence = owned - 1;
+    fences.addFence(x1, z1, x2, z2, { animate: true });
+    props.addGrassImpulse((x1 + x2) * 0.5, (z1 + z2) * 0.5, 0.9);
+    worldPanels?.refresh();
+    debugConsole?.refresh();
+    scheduleSave();
+    return (decorationInventory.wooden_fence ?? 0) > 0;
+  },
+  onPlaceGate: (x1, z1, x2, z2) => {
+    const owned = decorationInventory.wooden_gate ?? 0;
+    if (owned <= 0) return false;
+    if (owned <= 1) delete decorationInventory.wooden_gate;
+    else decorationInventory.wooden_gate = owned - 1;
+    fences.addGate(x1, z1, x2, z2, { animate: true });
+    props.addGrassImpulse((x1 + x2) * 0.5, (z1 + z2) * 0.5, 0.95);
+    worldPanels?.refresh();
+    debugConsole?.refresh();
+    scheduleSave();
+    return (decorationInventory.wooden_gate ?? 0) > 0;
+  },
+  onTapExisting: (handle) => {
+    sheepToolbar.hide();
+    placementController.stopRotateMode();
+    propToolbar.showFence(handle, () => fences.getEntityAnchor(handle.id));
+  },
+  onCancel: () => {
+    debugConsole?.refresh();
+  },
+});
+
 pointerController = new PasturePointerController({
   domElement: engine.domElement,
   camera: pastureCamera.camera,
@@ -717,11 +791,19 @@ pointerController = new PasturePointerController({
     if (biome === 'stream') diorama.addWaterRipple(x, z, 0.58);
     else props.addGrassImpulse(x, z, 0.85);
   },
-  isExternalBusy: () => placementController.isBusy(),
-  tryExternalPointerDown: (event, ray) => placementController.tryBeginExistingPointerDown(event, ray),
-  hasExternalHover: (ray) => placementController.hitDecorationAtRay(ray) !== null,
+  isExternalBusy: () => placementController.isBusy() || fencePlacement.isBusy(),
+  tryExternalPointerDown: (event, ray) =>
+    placementController.tryBeginExistingPointerDown(event, ray)
+    || fencePlacement.tryBeginExistingPointerDown(event, ray),
+  hasExternalHover: (ray) =>
+    placementController.hitDecorationAtRay(ray) !== null
+    || fencePlacement.hitFenceAtRay(ray) !== null,
   getBridgeSurfaceHeight: (x, z) => props.getBridgeSurfaceHeight(x, z),
-  getSolidObstacles: () => [...decorations.getSolidObstacles(), ...props.getSheepStaticObstacles()],
+  getSolidObstacles: () => [
+    ...decorations.getSolidObstacles(),
+    ...fences.getSolidObstacles(),
+    ...props.getSheepStaticObstacles(),
+  ],
 });
 
 const applyExpansionStage = (nextStage: ExpansionStage, instant = false): void => {
@@ -763,6 +845,7 @@ const captureCleanScreenshot = (): string | null => {
   worldPanels?.close();
   placementController.stopRotateMode();
   placementController.cancelPlacement();
+  fencePlacement.cancel();
   cornerControls.setHiddenForCapture(true);
   debugConsole?.setHiddenForCapture(true);
   const wasColliderVisible = colliderOverlay.isEnabled();
@@ -921,6 +1004,13 @@ worldPanels = new WorldPanels({
     sheepToolbar.hide();
     propToolbar.hide();
     codexPanel?.close();
+    if (isLinearDecorationType(type)) {
+      placementController.cancelPlacement();
+      if (type === 'wooden_fence') fencePlacement.startFenceMode();
+      else fencePlacement.startGateMode();
+      return;
+    }
+    fencePlacement.cancel();
     placementController.startPlacement(type);
   },
 });
@@ -1006,7 +1096,7 @@ const applyDayNightFrame = (frame: DayNightFrame) => {
 };
 
 const findDebugSpotForDecoration = (
-  type: DecorationType,
+  type: PropAssetType,
   avoid: ReadonlyArray<{ x: number; z: number; minGap: number }> = [],
 ): { x: number; z: number } | null => {
   const cx = expansionStage === 1 ? 2.4 : expansionStage === 2 ? 4.8 : 0;
@@ -1050,7 +1140,7 @@ debugConsole = new DebugConsole({
       postProcessing: engine.isPostProcessingEnabled(),
       showColliders: colliderOverlay.isEnabled(),
       avgPlantGrowth,
-      placingType: placementController.getPlacingType(),
+      placingType: fencePlacement.getActiveType() ?? placementController.getPlacingType(),
     };
   },
   onSetPlantGrowth: (progress) => {
@@ -1064,10 +1154,51 @@ debugConsole = new DebugConsole({
     scheduleSave();
   },
   onTogglePlaceDecoration: (type) => {
+    if (isLinearDecorationType(type)) {
+      if (fencePlacement.getActiveType() === type) {
+        fencePlacement.cancel();
+        return '已退出测试拉墙/木门模式';
+      }
+      sheepToolbar.hide();
+      propToolbar.hide();
+      codexPanel?.close();
+      worldPanels?.close();
+      placementController.cancelPlacement();
+      if (type === 'wooden_fence') {
+        fencePlacement.startFenceMode({
+          continuous: true,
+          onPlace: (x1, z1, x2, z2) => {
+            fences.addFence(x1, z1, x2, z2, { animate: true });
+            props.addGrassImpulse((x1 + x2) * 0.5, (z1 + z2) * 0.5, 0.9);
+            worldPanels?.refresh();
+            debugConsole?.refresh();
+            scheduleSave();
+            return true;
+          },
+          onEnd: () => debugConsole?.refresh(),
+        });
+        return '拉墙模式：左键选起点与终点连续拉木篱笆，右键松开起点或退出';
+      }
+      fencePlacement.startGateMode({
+        continuous: true,
+        onPlace: (x1, z1, x2, z2) => {
+          fences.addGate(x1, z1, x2, z2, { animate: true });
+          props.addGrassImpulse((x1 + x2) * 0.5, (z1 + z2) * 0.5, 0.95);
+          worldPanels?.refresh();
+          debugConsole?.refresh();
+          scheduleSave();
+          return true;
+        },
+        onEnd: () => debugConsole?.refresh(),
+      });
+      return '小木门模式：移近两段篱笆空隙自动吸附，左键落锁';
+    }
+
     if (placementController.getPlacingType() === type) {
       placementController.cancelPlacement();
       return '已退出测试摆放模式';
     }
+    fencePlacement.cancel();
     sheepToolbar.hide();
     codexPanel?.close();
     worldPanels?.close();
@@ -1263,6 +1394,7 @@ function buildSaveSnapshot(): PastureSaveData {
     sheep: flock.exportState(),
     restingWoolBalls: woolBalls.exportResting(),
     decorations: decorations.exportState(),
+    ...fences.getSnapshot(),
     decorationInventory: { ...decorationInventory },
     wishes: activeWishes.map((w) => ({ ...w })),
     completedWishCount,
@@ -1350,7 +1482,9 @@ engine.onUpdate((dt, elapsed) => {
   applyDayNightFrame(dnFrame);
   propFactory.update(elapsed);
   decorations.update(dt, elapsed, dnFrame.lampGlow);
+  fences.update(dt, elapsed, flock.agents);
   placementController.update(dt, elapsed);
+  fencePlacement.update(dt, elapsed);
 
   pastureCamera.update(dt);
   diorama.update(dt, elapsed);

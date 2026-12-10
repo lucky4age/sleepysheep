@@ -781,6 +781,32 @@ const DECORATION_ICONS: Record<DecorationType, string> = {
   </g>
   <rect x="14" y="33.4" width="12" height="2.6" rx="1.3" fill="#9a9182" />
 </svg>`,
+  wooden_fence: `
+<svg viewBox="0 0 40 40" aria-hidden="true" focusable="false">
+  <g fill="#d8ab7c" stroke="#a87b52" stroke-width="1">
+    <path d="M9 34V14l1.8-3 1.8 3v20z" />
+    <path d="M18.2 34V12l1.8-3 1.8 3v22z" />
+    <path d="M27.4 34V14l1.8-3 1.8 3v20z" />
+  </g>
+  <g fill="#c2925f">
+    <rect x="7.6" y="18" width="26.8" height="3" rx="1.4" />
+    <rect x="7.6" y="26.4" width="26.8" height="3" rx="1.4" />
+  </g>
+</svg>`,
+  wooden_gate: `
+<svg viewBox="0 0 40 40" aria-hidden="true" focusable="false">
+  <g fill="#c99763" stroke="#a2744b" stroke-width="1">
+    <rect x="6" y="10" width="4" height="24" rx="1.4" />
+    <rect x="30" y="10" width="4" height="24" rx="1.4" />
+  </g>
+  <g fill="#dcb083" stroke="#a2744b" stroke-width="0.9">
+    <rect x="10.6" y="13.4" width="18.8" height="3.4" rx="1.4" />
+    <rect x="10.6" y="22" width="18.8" height="3.4" rx="1.4" />
+    <rect x="10.6" y="30" width="18.8" height="3.4" rx="1.4" />
+    <path d="M18.6 13.4h4v20h-4z" />
+  </g>
+  <circle cx="12.4" cy="24" r="1.3" fill="#f7ecd8" />
+</svg>`,
 };
 
 /**
