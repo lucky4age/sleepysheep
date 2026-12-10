@@ -18,6 +18,7 @@ import { DecorationPlacementController } from './interaction/placement';
 import { CornerControls } from './ui/cornerControls';
 import { BreedCodexPanel } from './ui/breedCodex';
 import { DebugConsole } from './ui/debugConsole';
+import { ColliderDebugOverlay } from './ui/colliderDebugOverlay';
 import { PropToolbar } from './ui/propToolbar';
 import { SheepToolbar } from './ui/sheepToolbar';
 import { TransientWoolHud } from './ui/transientHud';
@@ -265,6 +266,8 @@ interface SheepDebug {
   isPaused(): boolean;
   setPostProcessing(enabled: boolean): void;
   isPostProcessing(): boolean;
+  setShowColliders(enabled: boolean): void;
+  isShowColliders(): boolean;
   resetView(): void;
   setAllWoolGrowth(growth: number): void;
   getWoolCount(): number;
@@ -471,6 +474,22 @@ const initialDecorations: SavedDecoration[] = (() => {
 
 const decorations = new PastureDecorations(diorama.field, propFactory, initialDecorations);
 engine.scene.add(decorations.group);
+
+const colliderOverlay = new ColliderDebugOverlay({
+  field: diorama.field,
+  getBridgeSurfaceHeight: (x, z) => props.getBridgeSurfaceHeight(x, z),
+  getSolidObstacles: () => [
+    ...decorations.getSolidObstacles(),
+    ...props.getSheepStaticObstacles().filter((o) => o.kind === 'box' || o.radius > 0.12),
+  ],
+  getFlowerObstacles: () => decorations.getVisibleAll()
+    .filter((d) => d.type === 'flower_patch')
+    .map((d) => ({ kind: 'circle' as const, x: d.x, z: d.z, radius: 0.22 })),
+  getBridgeRailObstacles: () => props.getBridgeRailObstacles(),
+  getBridgeWaypoints: () => props.getBridgeWaypoints(),
+  getSheep: () => flock.agents.map((a) => ({ x: a.x, z: a.z, lifeStage: a.lifeStage })),
+});
+engine.scene.add(colliderOverlay.group);
 
 const syncWishNotes = () => {
   decorations.setWishNoteTints(activeWishes.map((w) => w.noteTint));
@@ -746,7 +765,10 @@ const captureCleanScreenshot = (): string | null => {
   placementController.cancelPlacement();
   cornerControls.setHiddenForCapture(true);
   debugConsole?.setHiddenForCapture(true);
+  const wasColliderVisible = colliderOverlay.isEnabled();
+  if (wasColliderVisible) colliderOverlay.setEnabled(false);
   const dataUrl = engine.captureScreenshot();
+  if (wasColliderVisible) colliderOverlay.setEnabled(true);
   cornerControls.setHiddenForCapture(false);
   debugConsole?.setHiddenForCapture(false);
   return dataUrl;
@@ -1026,6 +1048,7 @@ debugConsole = new DebugConsole({
       hour: dayNight.frame.hour,
       powerSave: engine.isPowerSave(),
       postProcessing: engine.isPostProcessingEnabled(),
+      showColliders: colliderOverlay.isEnabled(),
       avgPlantGrowth,
       placingType: placementController.getPlacingType(),
     };
@@ -1169,6 +1192,7 @@ debugConsole = new DebugConsole({
     applyPowerSave(enabled);
     scheduleSave();
   },
+  onSetShowColliders: (enabled) => colliderOverlay.setEnabled(enabled),
   onResetView: () => pastureCamera.resetView(),
   onSaveNow: () => persistSaveNow(),
   onResetSaveAndReload: () => {
@@ -1373,6 +1397,7 @@ engine.onUpdate((dt, elapsed) => {
   woolHud.update(dt);
   sheepToolbar.update(dt, pastureCamera.camera);
   propToolbar.update(dt, pastureCamera.camera);
+  colliderOverlay.update();
 });
 engine.start(pastureCamera.camera);
 applyDayNightFrame(initialFrame);
@@ -1387,6 +1412,11 @@ window.__sheepDebug = {
   isPaused: () => engine.isPaused(),
   setPostProcessing: (enabled) => engine.setPostProcessing(enabled),
   isPostProcessing: () => engine.isPostProcessingEnabled(),
+  setShowColliders: (enabled) => {
+    colliderOverlay.setEnabled(enabled);
+    debugConsole?.refresh();
+  },
+  isShowColliders: () => colliderOverlay.isEnabled(),
   resetView: () => pastureCamera.resetView(),
   setAllWoolGrowth: (growth) => flock.setAllWoolGrowth(growth),
   getWoolCount: () => woolHud.getCount(),

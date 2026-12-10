@@ -11,6 +11,7 @@ export interface DebugConsoleSnapshot {
   hour: number;
   powerSave: boolean;
   postProcessing: boolean;
+  showColliders: boolean;
   avgPlantGrowth: number | null;
   placingType: DecorationType | null;
 }
@@ -36,6 +37,7 @@ export interface DebugConsoleOptions {
   onSimulateOffline: (seconds: number) => string;
   onSetPostProcessing: (enabled: boolean) => void;
   onSetPowerSave: (enabled: boolean) => void;
+  onSetShowColliders: (enabled: boolean) => void;
   onResetView: () => void;
   onSaveNow: () => void;
   onResetSaveAndReload: () => void;
@@ -361,6 +363,7 @@ export class DebugConsole {
   private readonly placeButtons = new Map<DecorationType, HTMLButtonElement>();
   private readonly postBtn: HTMLButtonElement;
   private readonly powerBtn: HTMLButtonElement;
+  private readonly colliderBtn: HTMLButtonElement;
   private readonly resetBtn: HTMLButtonElement;
 
   private opened = false;
@@ -650,7 +653,7 @@ export class DebugConsole {
     envSec.append(offlineGrid);
 
     const renderGrid = document.createElement('div');
-    renderGrid.className = 'dc-grid-3';
+    renderGrid.className = 'dc-grid-2';
     this.postBtn = this.button('后期特效', () => {
       const snap = this.options.getSnapshot();
       this.options.onSetPostProcessing(!snap.postProcessing);
@@ -663,11 +666,18 @@ export class DebugConsole {
       this.refresh();
       this.setStatus(`省电模式已${!snap.powerSave ? '开启' : '关闭'}`);
     });
+    this.colliderBtn = this.button('碰撞体积线框', () => {
+      const snap = this.options.getSnapshot();
+      const next = !snap.showColliders;
+      this.options.onSetShowColliders(next);
+      this.refresh();
+      this.setStatus(next ? '已显示：橙=物件OBB · 蓝=小羊核心 · 绿=桥栏路点' : '碰撞体积线框已关闭');
+    });
     const resetViewBtn = this.button('重置视角', () => {
       this.options.onResetView();
       this.setStatus('镜头已平滑复位');
     });
-    renderGrid.append(this.postBtn, this.powerBtn, resetViewBtn);
+    renderGrid.append(this.postBtn, this.powerBtn, this.colliderBtn, resetViewBtn);
     envSec.append(renderGrid);
     body.append(envSec);
 
@@ -752,6 +762,7 @@ export class DebugConsole {
     }
     this.postBtn.classList.toggle('dc-btn--active', snap.postProcessing);
     this.powerBtn.classList.toggle('dc-btn--active', snap.powerSave);
+    this.colliderBtn.classList.toggle('dc-btn--active', snap.showColliders);
 
     if (snap.avgPlantGrowth !== null) {
       const pct = Math.round(snap.avgPlantGrowth * 100);
