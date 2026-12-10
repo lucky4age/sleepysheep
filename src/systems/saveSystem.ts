@@ -202,7 +202,7 @@ const MAX_TOTAL_RESTING_BALLS = 14;
 /** 距离路灯多近算「浸润在暖光里」。 */
 const LANTERN_INFLUENCE_RADIUS = 3.0;
 /** 单存档最多保留的麦田地块数，超出截断。 */
-const MAX_SAVED_FARMLANDS = 12;
+const MAX_SAVED_FARMLANDS = 48;
 /** 靠近樱花树多近开始累计落樱浸润。 */
 const SAKURA_INFLUENCE_RADIUS = 2.8;
 /** 靠近雏菊花丛多近开始累计花绒浸润。 */

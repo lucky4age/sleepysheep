@@ -466,13 +466,20 @@ diorama.setCloudShadows(props.getCloudShadows());
 props.setWaterSplashHandler((x, z, strength) => diorama.addWaterRipple(x, z, strength));
 engine.scene.add(props.group);
 
-// 动态耕地/麦田系统（Step 2.3e）：初始 Stage 2 东南谷地保留 1 片原生示范麦田，支持自由划块新种与退田恢复草地。
+// 动态耕地/麦田系统（Step 2.3e）：初始 Stage 2 东南谷地保留由 5 块小麦田拼成的原生示范麦田，每小块均可自由退田或另辟新田。
 const initialFarmlands = (() => {
   const saved = loadedSave?.farmlands ?? [];
   if (!loadedSave || !loadedSave.worldFarmlandsSeeded) {
     const defaults = createDefaultWorldFarmlands();
     const existingIds = new Set(saved.map((p) => p.id));
     return [...saved, ...defaults.filter((p) => !existingIds.has(p.id))];
+  }
+  // 将旧版单一大块原生示范麦田平滑迁移为 5 块可单独退田的小麦田拼块
+  if (saved.some((p) => p.id === 'native-se-wheat-field')) {
+    const rest = saved.filter((p) => p.id !== 'native-se-wheat-field');
+    const defaults = createDefaultWorldFarmlands();
+    const existingIds = new Set(rest.map((p) => p.id));
+    return [...rest, ...defaults.filter((p) => !existingIds.has(p.id))];
   }
   return saved;
 })();
@@ -1319,7 +1326,7 @@ debugConsole = new DebugConsole({
         },
         onEnd: () => debugConsole?.refresh(),
       });
-      return '划块麦田模式：左键选起点与对角拉出麦田，右键重选或退出';
+      return '种小麦田模式：左键点一下或轻拖连续铺开（相邻自动融合），右键或 Esc 退出';
     }
     if (isLinearDecorationType(type)) {
       if (fencePlacement.getActiveType() === type) {

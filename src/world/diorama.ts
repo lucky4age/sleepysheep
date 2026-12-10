@@ -3,7 +3,7 @@ import { Spring1D, TACTILE_SNAP_PRESETS } from '../core/spring';
 
 export type ExpansionStage = 1 | 2 | 3;
 
-export const MAX_FARMLAND_PLOTS = 12;
+export const MAX_FARMLAND_PLOTS = 48;
 
 export interface FarmlandFieldSlot {
   x: number;
@@ -49,8 +49,11 @@ export const FARMLAND_MASK_GLSL = /* glsl */ `
       if (i >= uFarmlandCount) break;
       vec4 meta = uFarmlandMeta[i];
       if (meta.w <= 0.002) continue;
+      vec4 rect = uFarmlandRects[i];
+      float bound = max(rect.z, rect.w) + 0.55;
+      if (abs(p.x - rect.x) > bound || abs(p.y - rect.y) > bound) continue;
       float lx = 0.0;
-      float m = evalFarmlandPlotMask(p, uFarmlandRects[i], meta, lx);
+      float m = evalFarmlandPlotMask(p, rect, meta, lx);
       if (m > bestMask) {
         bestMask = m;
         outGrowth = meta.z;

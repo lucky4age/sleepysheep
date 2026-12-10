@@ -77,11 +77,11 @@ export const DECORATION_CATALOG: readonly DecorationCatalogItem[] = [
   },
   {
     type: 'wheat_field',
-    name: '田园麦田',
-    price: 20,
+    name: '田园小麦田',
+    price: 10,
     minStage: 1,
-    effect: '自由划块种下随风麦浪，成熟后助力孕育「麦穗焦糖羊」',
-    footprintRadius: 1.0,
+    effect: '在任意干爽草地轻点种下一小块麦田，相邻自动拼成连片麦浪',
+    footprintRadius: 0.78,
     accentColor: '#d9ad48',
   },
   {
