@@ -1149,7 +1149,7 @@ export class SheepFlock {
           if (bridgeYBefore === null) {
             const rightX = -steerZ;
             const rightZ = steerX;
-            const selfCoreRadius = a.lifeStage === 'lamb' ? 0.14 : 0.19;
+            const selfCoreRadius = a.lifeStage === 'lamb' ? 0.17 : 0.24;
             let avoidX = 0;
             let avoidZ = 0;
             const obstacles = this.obstacleProvider?.();
@@ -1340,19 +1340,17 @@ export class SheepFlock {
     a.x += (moveX + sepX + pullX) * dt;
     a.z += (moveZ + sepZ + pullZ) * dt;
 
-    // 精准 OBB/圆形实体障碍柔顺推离：允许蓬松外层羊毛轻擦而过，看着能通过的缝隙就能顺畅通过。
-    if (bridgeYBefore === null) {
-      const obstacles = this.obstacleProvider?.();
-      if (obstacles && obstacles.length > 0) {
-        const push = 1 - Math.exp(-12 * dt);
-        const coreRadius = a.lifeStage === 'lamb' ? 0.14 : 0.19;
-        for (const o of obstacles) {
-          const hit = queryObstacle(a.x, a.z, o);
-          if (hit.dist >= coreRadius) continue;
-          const pen = coreRadius - hit.dist;
-          a.x += hit.nx * pen * push;
-          a.z += hit.nz * pen * push;
-        }
+    // 精准 OBB/圆形实体障碍硬防穿模推离（在桥上也保持生效，防止从桥护栏侧面或桥头窄缝硬钻穿模）。
+    const obstacles = this.obstacleProvider?.();
+    if (obstacles && obstacles.length > 0) {
+      const push = 1 - Math.exp(-16 * dt);
+      const coreRadius = a.lifeStage === 'lamb' ? 0.17 : 0.24;
+      for (const o of obstacles) {
+        const hit = queryObstacle(a.x, a.z, o);
+        if (hit.dist >= coreRadius) continue;
+        const pen = coreRadius - hit.dist;
+        a.x += hit.nx * pen * push;
+        a.z += hit.nz * pen * push;
       }
     }
 
