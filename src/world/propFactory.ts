@@ -367,7 +367,7 @@ function daisyGeometry() {
 
 export interface BuiltProp {
   readonly visual: THREE.Group;
-  readonly hitBox: THREE.Mesh;
+  readonly hitBox: THREE.Object3D;
   setGrowth?: (progress: number) => void;
   light?: THREE.PointLight;
   wick?: THREE.MeshStandardMaterial;
@@ -1063,18 +1063,62 @@ export class PropFactory {
     const scale = options.scale ?? 1;
     visual.scale.setScalar(scale);
     visual.updateMatrixWorld(true);
-    const bounds = new THREE.Box3();
-    visual.traverse(obj => {
-      if (obj instanceof THREE.Mesh && obj !== handles.glowDisc) {
-        const source = obj instanceof THREE.InstancedMesh ? obj : obj.geometry;
-        if (!source.boundingBox) source.computeBoundingBox();
-        bounds.union(source.boundingBox!.clone().applyMatrix4(obj.matrixWorld));
+
+    const measure = (root: THREE.Object3D): THREE.Box3 => {
+      const box = new THREE.Box3();
+      root.traverse(obj => {
+        if (obj instanceof THREE.Mesh && obj !== handles.glowDisc && obj.name !== 'sproutGroup') {
+          const source = obj instanceof THREE.InstancedMesh ? obj : obj.geometry;
+          if (!source.boundingBox) source.computeBoundingBox();
+          box.union(source.boundingBox!.clone().applyMatrix4(obj.matrixWorld));
+        }
+      });
+      return box;
+    };
+
+    const trunkGroup = visual.getObjectByName('trunkGroup');
+    const canopyGroup = visual.getObjectByName('canopyGroup');
+    let hitBox: THREE.Object3D;
+
+    if (trunkGroup && canopyGroup) {
+      // 树木改用「细树干盒 + 树冠紧贴椭球」组合拾取体，切掉树冠下方大片隐形空气角落，告别误触！
+      const hitGroup = new THREE.Group();
+      hitGroup.name = 'TreeHitGroup';
+
+      const trunkBox = measure(trunkGroup);
+      if (!trunkBox.isEmpty()) {
+        const trunkHit = new THREE.Mesh(this.box, this.hitMat);
+        trunkBox.getCenter(trunkHit.position);
+        const tSize = trunkBox.getSize(new THREE.Vector3());
+        trunkHit.scale.set(Math.min(0.46, tSize.x), tSize.y, Math.min(0.46, tSize.z));
+        trunkHit.userData.skipAO = true;
+        hitGroup.add(trunkHit);
       }
-    });
-    const hitBox = new THREE.Mesh(this.box,this.hitMat);
-    bounds.getCenter(hitBox.position);
-    bounds.getSize(hitBox.scale).multiplyScalar(1.04);
-    hitBox.userData.skipAO = true;
+
+      const canopyBox = measure(canopyGroup);
+      if (!canopyBox.isEmpty()) {
+        const canopyHit = new THREE.Mesh(this.orb, this.hitMat);
+        canopyBox.getCenter(canopyHit.position);
+        const cSize = canopyBox.getSize(new THREE.Vector3());
+        // 球体几何半径为 1，半尺寸 * 0.78 紧贴蓬松树冠本体，不再向四周空气溢出。
+        canopyHit.scale.set(cSize.x * 0.39, cSize.y * 0.39, cSize.z * 0.39);
+        canopyHit.userData.skipAO = true;
+        hitGroup.add(canopyHit);
+      }
+      hitBox = hitGroup;
+    } else {
+      const bounds = measure(visual);
+      const boxHit = new THREE.Mesh(this.box, this.hitMat);
+      bounds.getCenter(boxHit.position);
+      bounds.getSize(boxHit.scale).multiplyScalar(0.92);
+      // 细高灯柱收紧水平拾取宽，避免点到路灯旁草地误触。
+      if (visual.name === 'warm_lantern') {
+        boxHit.scale.x = Math.min(boxHit.scale.x, 0.44);
+        boxHit.scale.z = Math.min(boxHit.scale.z, 0.44);
+      }
+      boxHit.userData.skipAO = true;
+      hitBox = boxHit;
+    }
     if (options.isPreview) {
       const copies = new Map<THREE.Material,THREE.Material>();
       const ghost = (material: THREE.Material) => {
