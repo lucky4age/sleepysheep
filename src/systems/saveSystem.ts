@@ -126,6 +126,8 @@ export interface PastureSaveData {
   completedWishCount?: number;
   /** 是否已完成初始原生场景物件的统一实体化种子导入（Step 2.3b） */
   worldPropsSeeded?: boolean;
+  /** 是否已完成原生路边木篱笆的统一实体化种子导入（Step 2.3d） */
+  worldFencesSeeded?: boolean;
 }
 
 export interface OfflineSettlementContext {
@@ -813,6 +815,7 @@ function sanitizeSave(raw: unknown): PastureSaveData | null {
     wishes: sanitizeWishes(source.wishes),
     completedWishCount: nonNegativeInteger(source.completedWishCount, 0),
     worldPropsSeeded: source.worldPropsSeeded === true,
+    worldFencesSeeded: source.worldFencesSeeded === true,
   };
 }
 

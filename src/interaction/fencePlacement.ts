@@ -324,7 +324,7 @@ export class FencePlacementController {
   /* ---------------------------------------------------------------- */
 
   private isPointValidForStart(x: number, z: number): boolean {
-    if (!this.options.field.isInPlaceableZone(x, z, { radius: 0.14 })) return false;
+    if (!this.options.field.isInPlaceableZone(x, z, { radius: 0.14, allowPath: true })) return false;
     const probe: ObstacleShape = { kind: 'circle', x, z, radius: 0.1 };
     for (const obs of this.options.getBlockingObstacles()) {
       if (shapesOverlap(probe, obs, 0.03)) return false;
@@ -338,13 +338,13 @@ export class FencePlacementController {
     const len = Math.hypot(dx, dz);
     if (len < FENCE_MIN_LENGTH || len > FENCE_MAX_LENGTH + 0.02) return false;
 
-    // 沿线段密集采样：禁止跨水、压路或出羽化白边
+    // 沿线段密集采样：允许横跨泥土小路，禁止入水、压麦田或出羽化白边
     const steps = Math.max(3, Math.ceil(len / 0.32));
     for (let i = 0; i <= steps; i++) {
       const t = i / steps;
       const px = x1 + dx * t;
       const pz = z1 + dz * t;
-      if (!this.options.field.isInPlaceableZone(px, pz, { radius: 0.14 })) return false;
+      if (!this.options.field.isInPlaceableZone(px, pz, { radius: 0.14, allowPath: true })) return false;
     }
 
     if (this.options.fences.doesSegmentOverlapExisting(x1, z1, x2, z2)) return false;

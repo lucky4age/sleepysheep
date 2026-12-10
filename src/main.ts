@@ -9,7 +9,7 @@ import { DayNightSystem, type DayNightFrame, type TimeMode } from './world/dayNi
 import { PastureProps } from './world/props';
 import { WindTrails } from './world/windTrails';
 import { PastureDecorations, createDefaultWorldProps } from './world/decorations';
-import { PastureFences } from './world/fences';
+import { PastureFences, createDefaultWorldFences } from './world/fences';
 import { PropFactory } from './world/propFactory';
 import { SheepFlock } from './entities/sheepAI';
 import { setSheepSunDirection } from './entities/sheepMesh';
@@ -479,10 +479,20 @@ const initialDecorations: SavedDecoration[] = (() => {
 const decorations = new PastureDecorations(diorama.field, propFactory, initialDecorations);
 engine.scene.add(decorations.group);
 
+const initialFences = (() => {
+  const saved = loadedSave?.fences ?? [];
+  if (!loadedSave || !loadedSave.worldFencesSeeded) {
+    const defaults = createDefaultWorldFences(diorama.field);
+    const existingIds = new Set(saved.map((f) => f.id));
+    return [...saved, ...defaults.filter((f) => !existingIds.has(f.id))];
+  }
+  return saved;
+})();
+
 const fences = new PastureFences(
   diorama.field,
   propFactory,
-  loadedSave?.fences ?? [],
+  initialFences,
   loadedSave?.gates ?? [],
 );
 engine.scene.add(fences.group);
@@ -1399,6 +1409,7 @@ function buildSaveSnapshot(): PastureSaveData {
     wishes: activeWishes.map((w) => ({ ...w })),
     completedWishCount,
     worldPropsSeeded: true,
+    worldFencesSeeded: true,
     discoveredBreeds: Array.from(discoveredBreeds),
     cloudPasture: cloudPasture.map((sheep) => ({
       ...sheep,
