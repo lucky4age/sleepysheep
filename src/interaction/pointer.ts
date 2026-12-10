@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { Spring1D, Spring2D, TACTILE_SNAP_PRESETS } from '../core/spring';
+import { queryObstacle, type ObstacleShape } from '../core/obstacles';
 import type { SheepAgent, SheepFlock } from '../entities/sheepAI';
 import type { SheepPoseInput } from '../entities/sheepMesh';
 import type { WoolBallSystem } from '../entities/woolBall';
@@ -26,8 +27,8 @@ export interface PasturePointerOptions {
   hasExternalHover?: (ray: THREE.Raycaster) => boolean;
   /** 桥面高度查询；返回非空表示该点位于木桥上，拎起小羊时会稳稳浮在桥板上。 */
   getBridgeSurfaceHeight?: (x: number, z: number) => number | null;
-  /** 实体硬障碍圆（树干 / 石头 / 看板 / 推车 / 桥栏），用于小羊落点与安全推离。 */
-  getSolidObstacles?: () => ReadonlyArray<{ x: number; z: number; radius: number }>;
+  /** 实体硬障碍（树干 / 石头 / 看板 / 推车 / 桥栏，支持精准 OBB 与圆形），用于小羊落点与安全推离。 */
+  getSolidObstacles?: () => ReadonlyArray<ObstacleShape>;
 }
 
 interface Motion {
@@ -335,7 +336,7 @@ export class PasturePointerController {
     const obstacles = this.options.getSolidObstacles?.();
     if (obstacles) {
       for (const o of obstacles) {
-        if (Math.hypot(x - o.x, z - o.z) < o.radius + 0.32) return false;
+        if (queryObstacle(x, z, o).dist < 0.20) return false;
       }
     }
     return true;
@@ -378,18 +379,11 @@ export class PasturePointerController {
     if (obstacles && obstacles.length > 0) {
       for (let pass = 0; pass < 2; pass++) {
         for (const o of obstacles) {
-          const dx = px - o.x;
-          const dz = pz - o.z;
-          const min = o.radius + 0.34;
-          const d = Math.hypot(dx, dz);
-          if (d >= min) continue;
-          if (d > 1e-4) {
-            px = o.x + (dx / d) * min;
-            pz = o.z + (dz / d) * min;
-          } else {
-            px = o.x + min;
-            pz = o.z;
-          }
+          const hit = queryObstacle(px, pz, o);
+          if (hit.dist >= 0.21) continue;
+          const pen = 0.21 - hit.dist;
+          px += hit.nx * pen;
+          pz += hit.nz * pen;
         }
       }
       if (bridge && bridge(px, pz) !== null) return { x: px, z: pz };
