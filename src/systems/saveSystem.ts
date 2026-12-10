@@ -9,6 +9,7 @@ import {
   type SheepTraitId,
 } from '../entities/sheepBreeds';
 import {
+  FARMLAND_GROWTH_SECONDS,
   deriveDecorationSeed,
   getPlantGrowthSeconds,
   isDecorationType,
@@ -98,6 +99,21 @@ export interface SaveSettings {
   powerSave: boolean;
 }
 
+/** 动态耕地/麦田地块（Step 2.3e，旧存档缺省为空数组） */
+export interface SavedFarmlandPlot {
+  id: string;
+  x: number;
+  z: number;
+  halfWidth: number;
+  halfDepth: number;
+  yaw: number;
+  /** 作物生长进度 0..1：0=嫩绿秧苗，0.65 发挥 wheat 生态浸润，1=金黄饱满麦浪 */
+  growthProgress: number;
+  seed?: number;
+  /** 是否为原生示范田块（同样支持玩家退田恢复草地） */
+  isNative?: boolean;
+}
+
 export interface PastureSaveData {
   version: 1;
   savedAt: number; // Date.now() ms
@@ -128,6 +144,10 @@ export interface PastureSaveData {
   worldPropsSeeded?: boolean;
   /** 是否已完成原生路边木篱笆的统一实体化种子导入（Step 2.3d） */
   worldFencesSeeded?: boolean;
+  /** 动态耕地/麦田地块（Step 2.3e，旧存档缺省为 []） */
+  farmlands?: SavedFarmlandPlot[];
+  /** 是否已完成原生示范麦田的统一实体化种子导入（Step 2.3e） */
+  worldFarmlandsSeeded?: boolean;
 }
 
 export interface OfflineSettlementContext {
@@ -161,6 +181,10 @@ export interface OfflineSettlementSummary {
   updatedDecorations: SavedDecoration[];
   /** 本次离线期间从未达 1 长成 1 的植物装饰 id 列表 */
   maturedDecorationIds: string[];
+  /** 结算后的麦田地块快照（含本次离线生长推进后的 growthProgress） */
+  updatedFarmlands: SavedFarmlandPlot[];
+  /** 本次离线期间从未达 1 长成 1 的麦田地块 id 列表 */
+  maturedFarmlandIds: string[];
 }
 
 export const SAVE_STORAGE_KEY = '108_sheep_save_v1';
@@ -177,6 +201,8 @@ const MAX_OFFLINE_DROPS = 6;
 const MAX_TOTAL_RESTING_BALLS = 14;
 /** 距离路灯多近算「浸润在暖光里」。 */
 const LANTERN_INFLUENCE_RADIUS = 3.0;
+/** 单存档最多保留的麦田地块数，超出截断。 */
+const MAX_SAVED_FARMLANDS = 12;
 /** 靠近樱花树多近开始累计落樱浸润。 */
 const SAKURA_INFLUENCE_RADIUS = 2.8;
 /** 靠近雏菊花丛多近开始累计花绒浸润。 */
@@ -375,6 +401,21 @@ function cloneDecoration(decoration: SavedDecoration): SavedDecoration {
   return out;
 }
 
+function cloneFarmland(plot: SavedFarmlandPlot): SavedFarmlandPlot {
+  const out: SavedFarmlandPlot = {
+    id: plot.id,
+    x: plot.x,
+    z: plot.z,
+    halfWidth: plot.halfWidth,
+    halfDepth: plot.halfDepth,
+    yaw: plot.yaw,
+    growthProgress: plot.growthProgress,
+  };
+  if (plot.seed !== undefined) out.seed = plot.seed;
+  if (plot.isNative !== undefined) out.isNative = plot.isNative;
+  return out;
+}
+
 /**
  * 离线时间结算：纯函数，不修改入参 save，返回新的 sheep 快照与新掉落的毛球。
  */
@@ -406,6 +447,8 @@ export function settleOfflineProgress(
       maturedBreeds: [],
       updatedDecorations: save.decorations.map(cloneDecoration),
       maturedDecorationIds: [],
+      updatedFarmlands: (save.farmlands ?? []).map(cloneFarmland),
+      maturedFarmlandIds: [],
     };
   }
 
@@ -528,6 +571,22 @@ export function settleOfflineProgress(
     updatedDecorations.push(decoration);
   }
 
+  // 麦田地块离线生长：按统一 2 小时周期从嫩绿秧苗推进到金黄麦浪。
+  const updatedFarmlands: SavedFarmlandPlot[] = [];
+  const maturedFarmlandIds: string[] = [];
+  for (const source of save.farmlands ?? []) {
+    const plot = cloneFarmland(source);
+    const before = clamp(finiteNumber(plot.growthProgress, 1), 0, 1);
+    if (before < 1) {
+      const after = clamp(before + elapsedSeconds / FARMLAND_GROWTH_SECONDS, 0, 1);
+      plot.growthProgress = after;
+      if (after >= 1) maturedFarmlandIds.push(plot.id);
+    } else {
+      plot.growthProgress = 1;
+    }
+    updatedFarmlands.push(plot);
+  }
+
   const grassHealthAfter = clamp(grassHealthBefore + elapsedSeconds / 1800, 0, 1);
 
   return {
@@ -541,6 +600,8 @@ export function settleOfflineProgress(
     maturedBreeds,
     updatedDecorations,
     maturedDecorationIds,
+    updatedFarmlands,
+    maturedFarmlandIds,
   };
 }
 
@@ -611,6 +672,39 @@ function sanitizeDecoration(raw: unknown): SavedDecoration | null {
     growthProgress: isPlant ? clampNumber(source.growthProgress, 0, 1, 1) : 1,
     removable: source.removable === false ? false : true,
   };
+}
+
+function sanitizeFarmlandPlot(raw: unknown): SavedFarmlandPlot | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const source = raw as Record<string, unknown>;
+
+  const id = typeof source.id === 'string' ? source.id.trim() : '';
+  if (!id) return null;
+
+  const x = source.x;
+  const z = source.z;
+  if (typeof x !== 'number' || !Number.isFinite(x)) return null;
+  if (typeof z !== 'number' || !Number.isFinite(z)) return null;
+  if (typeof source.halfWidth !== 'number' || !Number.isFinite(source.halfWidth)) return null;
+  if (typeof source.halfDepth !== 'number' || !Number.isFinite(source.halfDepth)) return null;
+
+  const rawSeed = source.seed;
+  const seed = typeof rawSeed === 'number' && Number.isFinite(rawSeed)
+    ? (Math.trunc(rawSeed) >>> 0) || deriveDecorationSeed(id)
+    : deriveDecorationSeed(id);
+
+  const plot: SavedFarmlandPlot = {
+    id,
+    x,
+    z,
+    halfWidth: clamp(source.halfWidth, 0.55, 3.6),
+    halfDepth: clamp(source.halfDepth, 0.55, 3.6),
+    yaw: finiteNumber(source.yaw, 0),
+    growthProgress: clampNumber(source.growthProgress, 0, 1, 1),
+    seed,
+  };
+  if (source.isNative === true) plot.isNative = true;
+  return plot;
 }
 
 function sanitizeFenceLine(raw: unknown): SavedFenceSegment | null {
@@ -760,6 +854,15 @@ function sanitizeSave(raw: unknown): PastureSaveData | null {
     }
   }
 
+  const farmlands: SavedFarmlandPlot[] = [];
+  if (Array.isArray(source.farmlands)) {
+    for (const item of source.farmlands) {
+      if (farmlands.length >= MAX_SAVED_FARMLANDS) break;
+      const plot = sanitizeFarmlandPlot(item);
+      if (plot) farmlands.push(plot);
+    }
+  }
+
   const stage = nonNegativeInteger(source.expansionStage, 1);
   let expansionStage: 1 | 2 | 3 = stage === 3 ? 3 : stage === 2 ? 2 : 1;
   // Step 2.2 旧存档没有 wishes 字段：羊数已超过阶段 1 上限时自动提升阶段，
@@ -809,6 +912,7 @@ function sanitizeSave(raw: unknown): PastureSaveData | null {
     decorations,
     fences,
     gates,
+    farmlands,
     discoveredBreeds,
     cloudPasture,
     decorationInventory: sanitizeDecorationInventory(source.decorationInventory),
@@ -816,6 +920,7 @@ function sanitizeSave(raw: unknown): PastureSaveData | null {
     completedWishCount: nonNegativeInteger(source.completedWishCount, 0),
     worldPropsSeeded: source.worldPropsSeeded === true,
     worldFencesSeeded: source.worldFencesSeeded === true,
+    worldFarmlandsSeeded: source.worldFarmlandsSeeded === true,
   };
 }
 

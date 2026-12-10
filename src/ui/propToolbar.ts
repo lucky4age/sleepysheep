@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { Spring1D, TACTILE_SNAP_PRESETS } from '../core/spring';
 import type { PlacedDecorationHandle } from '../world/decorations';
+import type { FarmlandPlotHandle } from '../world/farmland';
 import type { FenceEntityHandle } from '../world/fences';
 import { getWorldEntityDisplayName } from '../systems/progression';
 
@@ -13,6 +14,8 @@ export interface PropToolbarOptions {
   onToggleGateSwing?: (handle: FenceEntityHandle) => void;
   /** 收回已有木篱笆或小木门 */
   onRecallFence?: (handle: FenceEntityHandle) => void;
+  /** 退田恢复草地 */
+  onRetireFarmland?: (handle: FarmlandPlotHandle) => void;
 }
 
 const ROOT_ID = 'prop-toolbar';
@@ -190,7 +193,10 @@ export class PropToolbar {
   private readonly rotateBtn: HTMLButtonElement;
   private readonly rotateLabel: HTMLSpanElement;
   private readonly recallBtn: HTMLButtonElement;
+  private readonly recallLabel: HTMLSpanElement;
   private readonly recallSep: HTMLSpanElement;
+  private readonly statusTag: HTMLSpanElement;
+  private readonly statusSep: HTMLSpanElement;
   private readonly arrowPath: SVGPathElement;
 
   private readonly scaleSpring = new Spring1D(0, TACTILE_SNAP_PRESETS.snappy);
@@ -199,6 +205,7 @@ export class PropToolbar {
 
   private target: PlacedDecorationHandle | null = null;
   private fenceTarget: { handle: FenceEntityHandle; getAnchor: () => { x: number; y: number; z: number } | null } | null = null;
+  private farmlandTarget: { handle: FarmlandPlotHandle; getAnchor: () => { x: number; y: number; z: number } | null } | null = null;
   private visible = false;
   private disposed = false;
 
@@ -228,8 +235,23 @@ export class PropToolbar {
     });
     this.rotateLabel = this.rotateBtn.querySelector('span:last-child') as HTMLSpanElement;
 
+    this.statusTag = document.createElement('span');
+    this.statusTag.style.padding = '0 8px';
+    this.statusTag.style.fontSize = '11.5px';
+    this.statusTag.style.opacity = '0.82';
+    this.statusTag.style.whiteSpace = 'nowrap';
+    this.statusTag.style.display = 'none';
+    this.statusSep = this.makeSep();
+    this.statusSep.style.display = 'none';
+
     this.recallSep = this.makeSep();
     this.recallBtn = this.makeButton('收回', RECALL_ICON, 'pt-btn pt-btn--recall', () => {
+      if (this.farmlandTarget) {
+        const handle = this.farmlandTarget.handle;
+        this.hide();
+        this.options.onRetireFarmland?.(handle);
+        return;
+      }
       if (this.fenceTarget) {
         const handle = this.fenceTarget.handle;
         this.hide();
@@ -241,6 +263,7 @@ export class PropToolbar {
       this.hide();
       this.options.onRecall(handle);
     });
+    this.recallLabel = this.recallBtn.querySelector('span:last-child') as HTMLSpanElement;
 
     const arrowSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     arrowSvg.setAttribute('class', 'pt-arrow');
@@ -251,6 +274,8 @@ export class PropToolbar {
     arrowSvg.append(this.arrowPath);
 
     this.root.append(
+      this.statusTag,
+      this.statusSep,
       this.openBtn,
       this.openSep,
       this.rotateBtn,
@@ -269,15 +294,19 @@ export class PropToolbar {
     const same = this.target?.id === handle.id && this.visible;
     this.target = handle;
     this.fenceTarget = null;
+    this.farmlandTarget = null;
     this.visible = true;
     this.root.setAttribute('aria-label', `${getWorldEntityDisplayName(handle.type)}操作`);
 
+    this.statusTag.style.display = 'none';
+    this.statusSep.style.display = 'none';
     const isEntry = handle.type === 'wish_board' || handle.type === 'garden_cart';
     this.openLabel.textContent = '打开';
     this.openBtn.style.display = isEntry ? '' : 'none';
     this.openSep.style.display = isEntry ? '' : 'none';
     this.rotateBtn.style.display = '';
 
+    this.recallLabel.textContent = '收回';
     this.recallBtn.style.display = handle.removable ? '' : 'none';
     this.recallSep.style.display = handle.removable ? '' : 'none';
 
@@ -298,15 +327,57 @@ export class PropToolbar {
     const same = this.fenceTarget?.handle.id === handle.id && this.visible;
     this.target = null;
     this.fenceTarget = { handle, getAnchor };
+    this.farmlandTarget = null;
     this.visible = true;
     this.root.setAttribute('aria-label', handle.kind === 'gate' ? '自适应小木门操作' : '田园木篱笆操作');
 
+    this.statusTag.style.display = 'none';
+    this.statusSep.style.display = 'none';
     const isGate = handle.kind === 'gate';
     this.openLabel.textContent = '推门';
     this.openBtn.style.display = isGate ? '' : 'none';
     this.openSep.style.display = isGate ? '' : 'none';
     this.rotateBtn.style.display = 'none';
     this.recallSep.style.display = 'none';
+    this.recallLabel.textContent = '收回';
+    this.recallBtn.style.display = '';
+
+    this.root.style.visibility = 'visible';
+    this.root.style.pointerEvents = 'auto';
+    if (!same) {
+      this.scaleSpring.snapTo(0.84);
+      this.scaleSpring.setTarget(1);
+    }
+  }
+
+  /** 为已有动态麦田地块展示头顶气泡动作条（生长状态 + 退田恢复草地）。 */
+  showFarmland(
+    handle: FarmlandPlotHandle,
+    getAnchor: () => { x: number; y: number; z: number } | null,
+  ): void {
+    if (this.disposed) return;
+    const same = this.farmlandTarget?.handle.id === handle.id && this.visible;
+    this.target = null;
+    this.fenceTarget = null;
+    this.farmlandTarget = { handle, getAnchor };
+    this.visible = true;
+    this.root.setAttribute('aria-label', '田园麦田操作');
+
+    const pct = Math.round(handle.growthProgress * 100);
+    const stageText = handle.growthProgress >= 0.99
+      ? '金黄成熟'
+      : handle.growthProgress >= 0.45
+        ? `抽穗 ${pct}%`
+        : `秧苗 ${pct}%`;
+    this.statusTag.textContent = `麦田 · ${stageText}`;
+    this.statusTag.style.display = '';
+    this.statusSep.style.display = '';
+
+    this.openBtn.style.display = 'none';
+    this.openSep.style.display = 'none';
+    this.rotateBtn.style.display = 'none';
+    this.recallSep.style.display = 'none';
+    this.recallLabel.textContent = '退田恢复草地';
     this.recallBtn.style.display = '';
 
     this.root.style.visibility = 'visible';
@@ -318,10 +389,11 @@ export class PropToolbar {
   }
 
   hide(): void {
-    if (!this.visible && !this.target && !this.fenceTarget) return;
+    if (!this.visible && !this.target && !this.fenceTarget && !this.farmlandTarget) return;
     this.visible = false;
     this.target = null;
     this.fenceTarget = null;
+    this.farmlandTarget = null;
     this.scaleSpring.setTarget(0);
     this.root.style.pointerEvents = 'none';
   }
@@ -331,7 +403,7 @@ export class PropToolbar {
   }
 
   getTargetId(): string | null {
-    return this.target?.id ?? this.fenceTarget?.handle.id ?? null;
+    return this.target?.id ?? this.fenceTarget?.handle.id ?? this.farmlandTarget?.handle.id ?? null;
   }
 
   setRotating(active: boolean): void {
@@ -355,7 +427,7 @@ export class PropToolbar {
       return;
     }
 
-    if (this.target || this.fenceTarget) {
+    if (this.target || this.fenceTarget || this.farmlandTarget) {
       if (this.target) {
         if (!this.target.isVisible || !this.target.root.parent) {
           this.hide();
@@ -365,6 +437,13 @@ export class PropToolbar {
         this.worldPoint.y += this.target.toolbarHeight;
       } else if (this.fenceTarget) {
         const anchor = this.fenceTarget.getAnchor();
+        if (!anchor) {
+          this.hide();
+          return;
+        }
+        this.worldPoint.set(anchor.x, anchor.y, anchor.z);
+      } else if (this.farmlandTarget) {
+        const anchor = this.farmlandTarget.getAnchor();
         if (!anchor) {
           this.hide();
           return;

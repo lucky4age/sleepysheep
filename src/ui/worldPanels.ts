@@ -807,6 +807,21 @@ const DECORATION_ICONS: Record<DecorationType, string> = {
   </g>
   <circle cx="12.4" cy="24" r="1.3" fill="#f7ecd8" />
 </svg>`,
+  wheat_field: `
+<svg viewBox="0 0 40 40" aria-hidden="true" focusable="false">
+  <rect x="3" y="26" width="34" height="8" rx="2" fill="#e2c06a" />
+  <g stroke="#b98a3c" stroke-width="1.8" stroke-linecap="round" fill="none">
+    <path d="M12 30V14M20 30V10M28 30V14" />
+  </g>
+  <g fill="#d9ad48">
+    <ellipse cx="9.6" cy="13.4" rx="2.3" ry="3.9" transform="rotate(-18 9.6 13.4)" />
+    <ellipse cx="14.4" cy="13.4" rx="2.3" ry="3.9" transform="rotate(18 14.4 13.4)" />
+    <ellipse cx="17.6" cy="9.4" rx="2.3" ry="3.9" transform="rotate(-18 17.6 9.4)" />
+    <ellipse cx="22.4" cy="9.4" rx="2.3" ry="3.9" transform="rotate(18 22.4 9.4)" />
+    <ellipse cx="25.6" cy="13.4" rx="2.3" ry="3.9" transform="rotate(-18 25.6 13.4)" />
+    <ellipse cx="30.4" cy="13.4" rx="2.3" ry="3.9" transform="rotate(18 30.4 13.4)" />
+  </g>
+</svg>`,
 };
 
 /**

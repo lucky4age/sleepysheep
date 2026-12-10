@@ -492,6 +492,7 @@ export class DebugConsole {
       ['windmill', '木风车'],
       ['wooden_fence', '木篱笆'],
       ['wooden_gate', '小木门'],
+      ['wheat_field', '划块麦田'],
     ];
     for (const [type, label] of decoList) {
       const btn = this.button(label, () => {
