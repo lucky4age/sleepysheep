@@ -648,7 +648,7 @@ export class PastureFences {
         const distToCursor = Math.hypot(midX - cursorX, midZ - cursorZ);
         if (distToCursor > bestScore) continue;
 
-        if (!this.field.isInPlaceableZone(midX, midZ, { radius: 0.18 })) continue;
+        if (!this.field.isInPlaceableZone(midX, midZ, { radius: 0.18, allowPath: true })) continue;
 
         // 检查是否已有木门占用此处
         let occupied = false;
@@ -1007,4 +1007,53 @@ export class PastureFences {
     this.gateMap.clear();
     this.hingeMat.dispose();
   }
+}
+
+function sampleRoadZ(field: DioramaField, x: number): number {
+  let bestZ = 0;
+  let bestDist = Infinity;
+  const steps = 40;
+  for (let i = 0; i <= steps; i++) {
+    const z = -10 + (18 * i) / steps;
+    const d = field.getPathDistance(x, z);
+    if (d < bestDist) {
+      bestDist = d;
+      bestZ = z;
+    }
+  }
+  // 局部细化
+  for (let i = -4; i <= 4; i++) {
+    const z = bestZ + i * 0.08;
+    const d = field.getPathDistance(x, z);
+    if (d < bestDist) {
+      bestDist = d;
+      bestZ = z;
+    }
+  }
+  return bestZ;
+}
+
+/**
+ * 生成地形自带的 3 段原生路边木篱笆（完全实体化，可吸附端点续接、可连接自适应小木门、可轻点收回）。
+ */
+export function createDefaultWorldFences(field: DioramaField): SavedFenceSegment[] {
+  const specs: ReadonlyArray<{ id: string; startX: number; side: 1 | -1 }> = [
+    { id: 'native-fence-west', startX: -7.2, side: 1 },
+    { id: 'native-fence-south', startX: 2.4, side: 1 },
+    { id: 'native-fence-east', startX: 5.8, side: -1 },
+  ];
+  return specs.map(({ id, startX, side }) => {
+    const x1 = startX;
+    const x2 = startX + 0.49 * 3;
+    const z1 = sampleRoadZ(field, x1) + side * 0.68;
+    const z2 = sampleRoadZ(field, x2) + side * 0.68;
+    return {
+      id,
+      x1: Number(x1.toFixed(3)),
+      z1: Number(z1.toFixed(3)),
+      x2: Number(x2.toFixed(3)),
+      z2: Number(z2.toFixed(3)),
+      seed: deriveDecorationSeed(id),
+    };
+  });
 }

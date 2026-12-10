@@ -549,7 +549,6 @@ export class PastureProps {
     // 木纹材质自带的种子 RNG 独立，提前创建不影响桥/篱笆的布点序列。
     const woodMat = this.woodMaterial();
     const footings = this.buildBridge(woodMat);
-    this.buildFences(wood);
     this.buildVillageSignpost(wood);
     const timber = new THREE.Mesh(this.keep(wood.geometry()), woodMat);
     timber.name = 'Pasture timber';
@@ -1114,44 +1113,6 @@ export class PastureProps {
             this.addGrassImpulse(part.splashPos.x, part.splashPos.z, 0.72);
           }
         }
-      }
-    }
-  }
-
-  private buildFences(wood: Carving): void {
-    for (const [start, side] of [[-7.2, 1], [2.4, 1], [5.8, -1]]) {
-      const posts: THREE.Vector3[] = [];
-      for (let i = 0; i < 4; i++) {
-        const x = start + 0.49 * i;
-        const z = this.roadZ(x) + side * (0.65 + 0.07 * this.rng());
-        const foot = V(x, this.groundY(x, z), z);
-        const neck = foot.clone().add(V((this.rng() - 0.5) * 0.056, 0.4 + this.rng() * 0.045, 0.024 * side));
-        wood.stem([foot, neck, neck.clone().add(V(0.011, 0.036, 0))], [0.064, 0.048, 0.027], 6, 0xaf8055);
-        posts.push(foot.clone().lerp(neck, 0.55));
-      }
-      // 装饰摆放用圆形保护，小羊行走用精准贴身 OBB（厚度仅 0.16m，不产生空气墙）。
-      for (const i of [1, 2]) {
-        const p = posts[i];
-        this.staticObstacles.push({ x: p.x, z: p.z, radius: 0.42 });
-      }
-      if (posts.length >= 2) {
-        const first = posts[0];
-        const last = posts[posts.length - 1];
-        const dx = last.x - first.x;
-        const dz = last.z - first.z;
-        const len = Math.hypot(dx, dz);
-        this.sheepStaticShapes.push({
-          kind: 'box',
-          x: (first.x + last.x) * 0.5,
-          z: (first.z + last.z) * 0.5,
-          halfW: len * 0.5 + 0.08,
-          halfD: 0.08,
-          yaw: Math.atan2(-dz, dx),
-        });
-      }
-      for (const lift of [-0.076, 0.084]) {
-        const rail = posts.map(p => p.clone().add(V(0, lift, 0.04 * side)));
-        wood.stem(rail, [0.034, 0.038, 0.037, 0.032], 4, 0xc7996b, 0.75);
       }
     }
   }
