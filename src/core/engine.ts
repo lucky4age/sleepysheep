@@ -31,6 +31,7 @@ const AO_BLEND_INTENSITY = 0.60;
 
 function shouldSkipAO(object: THREE.Object3D): boolean {
   if (object.userData.skipAO) return true;
+  if (object.userData.customAONormal) return false;
   const mesh = object as THREE.Mesh;
   if (!mesh.isMesh) return false;
   const material = mesh.material;

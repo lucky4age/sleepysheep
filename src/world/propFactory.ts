@@ -424,6 +424,7 @@ export class PropFactory {
   private readonly woodMaps;
   private readonly carved;
   private readonly foliage;
+  private readonly foliageNormal;
   private readonly glassMat;
   private readonly iron = this.share(ironwork());
   private readonly glass = this.share(turned([[.106,.978],[.114,1.01],[.14,1.18],[.139,1.21]], 6));
@@ -444,9 +445,15 @@ export class PropFactory {
       bumpScale: .02, roughnessMap: this.woodMaps.roughness,
     }));
     this.carved = this.share(new THREE.MeshStandardMaterial({ vertexColors: true, roughness: .92 }));
+    const cherryStamp = this.share(paintCluster(true));
+    const greenStamp = this.share(paintCluster(false));
     this.foliage = {
-      cherry: this.foliageMaterial('cherry', this.share(paintCluster(true))),
-      green: this.foliageMaterial('green', this.share(paintCluster(false))),
+      cherry: this.foliageMaterial('cherry', cherryStamp),
+      green: this.foliageMaterial('green', greenStamp),
+    };
+    this.foliageNormal = {
+      cherry: this.foliageNormalMaterial(cherryStamp),
+      green: this.foliageNormalMaterial(greenStamp),
     };
     this.glassMat = this.share(new THREE.MeshStandardMaterial({
       color: 0xffe8b5, roughness: .42, metalness: 0, transparent: true, opacity: .32, depthWrite: false,
@@ -520,6 +527,39 @@ export class PropFactory {
     return material;
   }
 
+  private foliageNormalMaterial(stamp: THREE.Texture): THREE.MeshNormalMaterial {
+    const material = this.share(new THREE.MeshNormalMaterial({ side: THREE.DoubleSide }));
+    material.customProgramCacheKey = () => 'foliage-cards-normal-crisp';
+    material.onBeforeCompile = (shader) => {
+      shader.uniforms.uTime = this.time;
+      shader.uniforms.uStamp = { value: stamp };
+      shader.vertexShader = `
+        uniform float uTime;
+        attribute vec2 crownWind;
+        attribute vec3 crownCenter;
+        varying vec2 vStampUv;
+      ` + shader.vertexShader;
+      shader.vertexShader = shader.vertexShader.replace('#include <defaultnormal_vertex>', `
+        #include <defaultnormal_vertex>
+        vec3 crownVertex = (instanceMatrix * vec4(position, 1.0)).xyz;
+        vec3 radial = normalize(crownVertex - crownCenter);
+        transformedNormal = normalMatrix * radial;
+        vStampUv = uv;
+      `).replace('#include <begin_vertex>', `
+        #include <begin_vertex>
+        float wind = sin(uTime * 0.9 + crownWind.x) * crownWind.y;
+        wind += sin(2.6 * uTime + dot(instanceMatrix[3].xyz, vec3(17.,29.,13.))) * uv.y * 0.009;
+        transformed += inverse(mat3(instanceMatrix)) * vec3(wind, 0.0, wind * 0.36);
+      `);
+      shader.fragmentShader = 'uniform sampler2D uStamp; varying vec2 vStampUv;\n' + shader.fragmentShader;
+      shader.fragmentShader = shader.fragmentShader.replace('#include <normal_fragment_begin>', `
+        if (texture2D(uStamp, vStampUv).a < 0.48) discard;
+        #include <normal_fragment_begin>
+      `);
+    };
+    return material;
+  }
+
   private crown(kind: 'cherry' | 'green', lobes: CrownLobe[], random: () => number) {
     const up = new THREE.Vector3(0, 1, 0);
     const front = new THREE.Vector3(0, 0, 1);
@@ -563,7 +603,21 @@ export class PropFactory {
     geometry.setAttribute('crownWind', new THREE.InstancedBufferAttribute(winds, 2));
     geometry.setAttribute('crownCenter', new THREE.InstancedBufferAttribute(centers, 3));
     cards.castShadow = cards.receiveShadow = true;
-    cards.userData.skipAO = true;
+    // 为 GTAO 深度/法线覆写通道同步渲染带 alphaTest 硬裁剪与风摆的树冠法线，彻底消除背后暗影透印。
+    cards.userData.customAONormal = true;
+    const normalMat = this.foliageNormal[kind];
+    let normalPassCount = 0;
+    cards.onBeforeRender = (renderer, scene, camera, geom, override, group) => {
+      if (!(override instanceof THREE.MeshNormalMaterial)) return;
+      cards.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse, cards.matrixWorld);
+      cards.normalMatrix.getNormalMatrix(cards.modelViewMatrix);
+      renderer.renderBufferDirect(camera, scene, geom, normalMat, cards, group);
+      normalPassCount = cards.count;
+      cards.count = 0;
+    };
+    cards.onAfterRender = (_renderer, _scene, _camera, _geom, override) => {
+      if (override instanceof THREE.MeshNormalMaterial) cards.count = normalPassCount;
+    };
     return cards;
   }
 
