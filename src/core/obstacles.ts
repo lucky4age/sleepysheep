@@ -200,3 +200,34 @@ export function resolveCapsuleObstacles(
 
   return { x: px, z: pz, hit: anyHit };
 }
+
+/**
+ * 通用曲线地形物件折线碰撞工厂（Polyline → Piecewise OBBs）：
+ * - 适用于弯桥护栏、弧形石墙、弯曲花坛、树篱等任意非直线地形物件；
+ * - 直接复用模型构造时的同一串曲线控制点，每段自动生成首尾微重叠的精准贴身 OBB，
+ *   彻底杜绝「模型弯曲、碰撞笔直」导致的穿模或悬空空气墙。
+ */
+export function buildPolylineObstacles(
+  points: ReadonlyArray<{ x: number; z: number }>,
+  halfThickness: number,
+  endOverlap = 0.03,
+): ObstacleShape[] {
+  const out: ObstacleShape[] = [];
+  for (let i = 0; i < points.length - 1; i++) {
+    const a = points[i];
+    const b = points[i + 1];
+    const dx = b.x - a.x;
+    const dz = b.z - a.z;
+    const len = Math.hypot(dx, dz);
+    if (len < 1e-4) continue;
+    out.push({
+      kind: 'box',
+      x: (a.x + b.x) * 0.5,
+      z: (a.z + b.z) * 0.5,
+      halfW: len * 0.5 + endOverlap,
+      halfD: halfThickness,
+      yaw: Math.atan2(-dz, dx),
+    });
+  }
+  return out;
+}
