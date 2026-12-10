@@ -2,7 +2,15 @@ import * as THREE from 'three';
 import { SheepMesh, type SheepAppearance, type SheepExpression, type SheepPoseInput } from './sheepMesh';
 import type { DioramaField } from '../world/diorama';
 import { Spring1D, TACTILE_SNAP_PRESETS } from '../core/spring';
-import { obstacleBoundRadius, queryObstacle, type ObstacleShape } from '../core/obstacles';
+import {
+  SHEEP_CAPSULE_ADULT,
+  SHEEP_CAPSULE_LAMB,
+  obstacleBoundRadius,
+  queryObstacle,
+  resolveCapsuleObstacles,
+  type ObstacleShape,
+} from '../core/obstacles';
+import type { PastureNavGrid } from '../core/pathfinding';
 import {
   createEmptyExposure,
   cloneExposure,
@@ -161,8 +169,10 @@ export class SheepFlock {
   private bridgeHeightSampler: ((x: number, z: number) => number | null) | null = null;
   /** 过桥导航路点提供器；桥搭好后引导小羊沿东桥头 → 桥心 → 西桥头过溪。 */
   private bridgeWaypointsProvider: (() => BridgeWaypointsLike) | null = null;
-  /** 实体障碍提供器；用于散步选点避让与每帧柔和推出。 */
+  /** 实体障碍提供器；用于散步选点避让与每帧胶囊硬投影防穿模。 */
   private obstacleProvider: (() => ReadonlyArray<CircleObstacle>) | null = null;
+  /** 2D 网格 A* 寻路器；让小羊在围栏前自动寻找小木门、跨溪自动走小木桥。 */
+  private navGrid: PastureNavGrid | null = null;
 
   constructor(field: DioramaField, count = 7, initialSheep?: readonly SavedSheep[]) {
     this.field = field;
@@ -397,9 +407,14 @@ export class SheepFlock {
     this.bridgeWaypointsProvider = provider;
   }
 
-  /** 绑定实体障碍提供器：散步选点避开树干、石头与桥栏，行走时柔和推出。 */
+  /** 绑定实体障碍提供器：散步选点避开树干、石头与桥栏，行走时胶囊硬投影防穿模。 */
   setObstacleProvider(provider: (() => ReadonlyArray<CircleObstacle>) | null): void {
     this.obstacleProvider = provider;
+  }
+
+  /** 绑定 2D 网格 A* 寻路器：让小羊在围栏前自动寻找小木门与过桥绕行。 */
+  setNavGrid(grid: PastureNavGrid | null): void {
+    this.navGrid = grid;
   }
 
   /** 幼年小羊羔长大定型时触发，供图鉴记录已发现品种。 */
@@ -794,15 +809,29 @@ export class SheepFlock {
   }
 
   /**
-   * 设置散步目标：明确跨溪且桥已就绪时，自动拆成
-   * 东/西桥头 → 桥心 → 对岸桥头 → 最终目标的路点队列。
+   * 设置散步目标：优先使用 2D 网格 A* 寻路（自动穿过小木门、绕开围栏、优先走小木桥）；
+   * 若目标被完全封闭围栏隔绝不可达则返回 false，供调用方换选可达目标。
    */
-  private setWalkTarget(rt: SheepRuntime, tx: number, tz: number, allowDirectWade = false): void {
+  private setWalkTarget(rt: SheepRuntime, tx: number, tz: number, allowDirectWade = false): boolean {
     rt.waypoints.length = 0;
     rt.stuckTimer = 0;
     rt.progressX = rt.agent.x;
     rt.progressZ = rt.agent.z;
     const a = rt.agent;
+
+    if (this.navGrid && !allowDirectWade) {
+      const path = this.navGrid.findPath(a.x, a.z, tx, tz);
+      if (!path || path.length === 0) return false;
+      for (const p of path) rt.waypoints.push({ x: p.x, z: p.z });
+      const first = rt.waypoints.shift()!;
+      rt.targetX = first.x;
+      rt.targetZ = first.z;
+      if (path.length > 1) {
+        rt.stateDuration = Math.max(rt.stateDuration, 8 + path.length * 2.5);
+      }
+      return true;
+    }
+
     const bridge = this.bridgeWaypointsProvider?.();
     if (bridge?.ready) {
       const startSide = a.x - this.field.getStreamCenterX(a.z);
@@ -817,30 +846,41 @@ export class SheepFlock {
         rt.targetX = first.x;
         rt.targetZ = first.z;
         rt.stateDuration = Math.max(rt.stateDuration, 12);
-        return;
+        return true;
       }
     }
     rt.targetX = tx;
     rt.targetZ = tz;
+    return true;
   }
 
-  /** 选 2.2~5.5 外且避开树篱的散步目标；夜晚优先湊向暖光路灯，性格契合时偏向偏好区域。 */
+  /** 选 2.2~5.5 外且避开树篱的可达散步目标；夜晚优先凑向暖光路灯，性格契合时偏向偏好区域。 */
   private planWalkTarget(rt: SheepRuntime): void {
     const a = rt.agent;
     if (this.tryPlanLanternWalk(rt)) return;
     if (this.random() < 0.45 && this.tryPlanTraitWalk(rt)) return;
     for (let i = 0; i < 40; i++) {
       const angle = this.random() * TAU;
-      const dist = 2.2 + this.random() * 3.3;
+      const dist = 2.0 + this.random() * 3.5;
       const tx = a.x + Math.cos(angle) * dist;
       const tz = a.z + Math.sin(angle) * dist;
       if (!this.field.isInsidePasture(tx, tz, 1.2)) continue;
       if (this.field.getHedgeMask(tx, tz) >= 0.45) continue;
       if (this.isBlockedByObstacle(tx, tz)) continue;
-      this.setWalkTarget(rt, tx, tz);
-      return;
+      if (this.setWalkTarget(rt, tx, tz)) return;
     }
-    this.setWalkTarget(rt, a.x * 0.35, a.z * 0.35);
+    // 兜底：若身处小围栏内，在身边较近范围找可达点散步，避免原地顶墙
+    for (let i = 0; i < 16; i++) {
+      const angle = this.random() * TAU;
+      const dist = 0.9 + this.random() * 1.4;
+      const tx = a.x + Math.cos(angle) * dist;
+      const tz = a.z + Math.sin(angle) * dist;
+      if (!this.field.isInsidePasture(tx, tz, 1.1)) continue;
+      if (this.isBlockedByObstacle(tx, tz)) continue;
+      if (this.setWalkTarget(rt, tx, tz)) return;
+    }
+    rt.targetX = a.x;
+    rt.targetZ = a.z;
   }
 
   /** 按天生性格，45% 概率朝偏好区域选点；成功返回 true。 */
@@ -1340,18 +1380,14 @@ export class SheepFlock {
     a.x += (moveX + sepX + pullX) * dt;
     a.z += (moveZ + sepZ + pullZ) * dt;
 
-    // 精准 OBB/圆形实体障碍硬防穿模推离（在桥上也保持生效，防止从桥护栏侧面或桥头窄缝硬钻穿模）。
+    // 随朝向旋转的双圆胶囊（前胸 + 后臀）× 3 次迭代硬投影防穿模：
+    // 头尾不再扎进栅栏或树干，在墙角或同伴拥挤时也保证零穿模。
     const obstacles = this.obstacleProvider?.();
     if (obstacles && obstacles.length > 0) {
-      const push = 1 - Math.exp(-16 * dt);
-      const coreRadius = a.lifeStage === 'lamb' ? 0.17 : 0.24;
-      for (const o of obstacles) {
-        const hit = queryObstacle(a.x, a.z, o);
-        if (hit.dist >= coreRadius) continue;
-        const pen = coreRadius - hit.dist;
-        a.x += hit.nx * pen * push;
-        a.z += hit.nz * pen * push;
-      }
+      const cap = a.lifeStage === 'lamb' ? SHEEP_CAPSULE_LAMB : SHEEP_CAPSULE_ADULT;
+      const resolved = resolveCapsuleObstacles(a.x, a.z, a.yaw, cap.halfLen, cap.radius, obstacles, 3);
+      a.x = resolved.x;
+      a.z = resolved.z;
     }
 
     rt.walkSpeed = approach(rt.walkSpeed, poseWalkSpeed, 7, dt);

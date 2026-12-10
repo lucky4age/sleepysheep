@@ -1,10 +1,15 @@
 import * as THREE from 'three';
-import type { ObstacleShape } from '../core/obstacles';
+import {
+  SHEEP_CAPSULE_ADULT,
+  SHEEP_CAPSULE_LAMB,
+  type ObstacleShape,
+} from '../core/obstacles';
 import type { DioramaField } from '../world/diorama';
 
 export interface ColliderDebugSheep {
   x: number;
   z: number;
+  yaw: number;
   lifeStage: 'lamb' | 'adult';
 }
 
@@ -196,8 +201,18 @@ export class ColliderDebugOverlay {
     const sheepVerts: number[] = [];
     for (const sheep of this.source.getSheep()) {
       const y = this.sampleY(sheep.x, sheep.z);
-      const r = sheep.lifeStage === 'lamb' ? 0.14 : 0.19;
-      pushCircle(sheepVerts, sheep.x, y, sheep.z, r, 0.28);
+      const cap = sheep.lifeStage === 'lamb' ? SHEEP_CAPSULE_LAMB : SHEEP_CAPSULE_ADULT;
+      const fx = Math.sin(sheep.yaw) * cap.halfLen;
+      const fz = Math.cos(sheep.yaw) * cap.halfLen;
+      const rx = Math.cos(sheep.yaw) * cap.radius;
+      const rz = -Math.sin(sheep.yaw) * cap.radius;
+      // 前胸圆 + 后臀圆 + 两侧胶囊切线（直观呈现随 yaw 旋转的真实胶囊碰撞体积）
+      pushCircle(sheepVerts, sheep.x + fx, y, sheep.z + fz, cap.radius, 0.28);
+      pushCircle(sheepVerts, sheep.x - fx, y, sheep.z - fz, cap.radius, 0.28);
+      for (const s of [-1, 1]) {
+        pushLine(sheepVerts, sheep.x + fx + rx * s, y, sheep.z + fz + rz * s, sheep.x - fx + rx * s, y, sheep.z - fz + rz * s);
+        pushLine(sheepVerts, sheep.x + fx + rx * s, y + 0.28, sheep.z + fz + rz * s, sheep.x - fx + rx * s, y + 0.28, sheep.z - fz + rz * s);
+      }
     }
     this.writeVertices(this.sheepLines, sheepVerts);
 
