@@ -1838,38 +1838,45 @@ export class PastureProps {
     return geometry;
   }
 
+  private applyWheatDeformation(
+    shader: THREE.WebGLProgramParametersWithUniforms,
+    emitGoldVarying = false,
+  ): void {
+    Object.assign(shader.uniforms, this.grassUniforms);
+    shader.vertexShader = `
+      uniform float uTime;
+      uniform vec4 uSheepPositions[12];
+      uniform vec4 uGrassImpulses[6];
+      uniform int uSheepCount;
+      ${emitGoldVarying ? 'varying float vGold;' : ''}
+    ` + shader.vertexShader;
+    shader.vertexShader = shader.vertexShader.replace('#include <beginnormal_vertex>', `
+      #include <beginnormal_vertex>
+      ${FIELD_WIND}
+      float flex = smoothstep(0.05, 0.75, position.y);
+      float head = smoothstep(0.13, 0.24, position.x) * smoothstep(0.52, 0.57, position.y);
+      // The hanging spike moves with its attachment even below the stem tip.
+      flex = mix(flex, 1.0, head);
+      vec2 lean = bend * 0.38;
+      vec2 drift = lean * flex + windDir * head * sin(front * 3.1 + uTime * 4.2) * 0.009;
+      vec3 shift = vec3(drift.x, -0.12 * drop * flex, drift.y);
+      ${emitGoldVarying ? 'vGold = flex;' : ''}
+    `).replace('#include <defaultnormal_vertex>', `
+      #include <defaultnormal_vertex>
+      vec3 slope = mat3(viewMatrix) * vec3(lean.x, 0., lean.y);
+      transformedNormal -= viewMatrix[1].xyz * dot(transformedNormal, slope) * (1.0 - head);
+    `).replace('#include <begin_vertex>', `
+      #include <begin_vertex>
+      transformed += transpose(mat3(placement)) * shift / dot(placement[0].xyz, placement[0].xyz);
+    `);
+  }
+
   private wheatMaterial(): THREE.MeshStandardMaterial {
     const material = this.clay(0xffffff, 0.84, 0.42);
     material.vertexColors = true;
     material.onBeforeCompile = shader => {
       this.applyStageClip(shader);
-      Object.assign(shader.uniforms, this.grassUniforms);
-      shader.vertexShader = `
-        uniform float uTime;
-        uniform vec4 uSheepPositions[12];
-        uniform vec4 uGrassImpulses[6];
-        uniform int uSheepCount;
-        varying float vGold;
-      ` + shader.vertexShader;
-      shader.vertexShader = shader.vertexShader.replace('#include <beginnormal_vertex>', `
-        #include <beginnormal_vertex>
-        ${FIELD_WIND}
-        float flex = smoothstep(0.05, 0.75, position.y);
-        float head = smoothstep(0.13, 0.24, position.x) * smoothstep(0.52, 0.57, position.y);
-        // The hanging spike moves with its attachment even below the stem tip.
-        flex = mix(flex, 1.0, head);
-        vec2 lean = bend * 0.38;
-        vec2 drift = lean * flex + windDir * head * sin(front * 3.1 + uTime * 4.2) * 0.009;
-        vec3 shift = vec3(drift.x, -0.12 * drop * flex, drift.y);
-        vGold = flex;
-      `).replace('#include <defaultnormal_vertex>', `
-        #include <defaultnormal_vertex>
-        vec3 slope = mat3(viewMatrix) * vec3(lean.x, 0., lean.y);
-        transformedNormal -= viewMatrix[1].xyz * dot(transformedNormal, slope) * (1.0 - head);
-      `).replace('#include <begin_vertex>', `
-        #include <begin_vertex>
-        transformed += transpose(mat3(placement)) * shift / dot(placement[0].xyz, placement[0].xyz);
-      `);
+      this.applyWheatDeformation(shader, true);
       shader.fragmentShader = 'varying float vGold;\n' + shader.fragmentShader;
       shader.fragmentShader = shader.fragmentShader.replace('#include <opaque_fragment>', `
         #if NUM_DIR_LIGHTS > 0
@@ -1884,8 +1891,6 @@ export class PastureProps {
 
   private buildWheat(): void {
     const mesh = this.batch('Ripening wheat', this.wheatPlant(), this.wheatMaterial(), 900);
-    // GTAO's solid override has no wind deformation. Exclude these fine moving stems.
-    mesh.userData.skipAO = true;
     mesh.frustumCulled = false;
     let count = 0;
     for (let attempt = 0; count < 900 && attempt < 48000; attempt++) {
@@ -1898,6 +1903,26 @@ export class PastureProps {
       mesh.setMatrixAt(count++, this.dummy.matrix);
     }
     mesh.count = count;
+
+    // 与草海同款：为 GTAO 深度/法线通道提供同步风弯的 normalMaterial，彻底消除背后栅栏 AO 透印到麦穗上的半透明假象。
+    const normalMaterial = new THREE.MeshNormalMaterial();
+    normalMaterial.onBeforeCompile = shader => {
+      this.applyWheatDeformation(shader, false);
+      this.applyStageClip(shader, true);
+    };
+    this.materials.add(normalMaterial);
+    let normalPassCount = 0;
+    mesh.onBeforeRender = (renderer, scene, camera, geom, override, group) => {
+      if (!(override instanceof THREE.MeshNormalMaterial)) return;
+      mesh.modelViewMatrix.multiplyMatrices(camera.matrixWorldInverse, mesh.matrixWorld);
+      mesh.normalMatrix.getNormalMatrix(mesh.modelViewMatrix);
+      renderer.renderBufferDirect(camera, scene, geom, normalMaterial, mesh, group);
+      normalPassCount = mesh.count;
+      mesh.count = 0;
+    };
+    mesh.onAfterRender = (_renderer, _scene, _camera, _geom, override) => {
+      if (override instanceof THREE.MeshNormalMaterial) mesh.count = normalPassCount;
+    };
   }
 
   // ------------------------------------------------------------------ daisies
