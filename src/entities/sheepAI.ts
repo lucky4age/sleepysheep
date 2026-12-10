@@ -1164,13 +1164,22 @@ export class SheepFlock {
                 const ahead = ox * steerX + oz * steerZ;
                 if (ahead < -0.12 || ahead > lookAhead) continue;
                 const side = ox * rightX + oz * rightZ;
-                const clearance = selfCoreRadius + 0.14;
+                const clearance = selfCoreRadius + 0.16;
                 if (Math.abs(side) >= clearance) continue;
                 const weight = (1 - Math.abs(side) / clearance)
                   * (1 - Math.max(0, ahead) / (lookAhead + 0.01));
-                const turnSign = side >= 0 ? -1 : 1;
-                avoidX += rightX * turnSign * weight * 1.6;
-                avoidZ += rightZ * turnSign * weight * 1.6;
+                // 对长条形 OBB（如栅栏/看板/推车），最近点恒在正前方导致 side≈0 左右翻跳；
+                // 改用障碍中心相对前进方向的位置（辅以小羊 id 稳定破平），让小羊坚定地沿墙滑向较近端绕过！
+                const centerSide = (o.x - a.x) * rightX + (o.z - a.z) * rightZ;
+                const stableSide = o.kind === 'box'
+                  ? (Math.abs(centerSide) > 0.06 ? centerSide : (a.id % 2 === 0 ? 1 : -1))
+                  : (Math.abs(side) > 0.03 ? side : (a.id % 2 === 0 ? 1 : -1));
+                const turnSign = stableSide >= 0 ? -1 : 1;
+                // 沿墙体表面法线的切向方向滑动，平滑绕到栅栏两头，绝不顶墙抖动。
+                const tanX = -hit.nz * turnSign;
+                const tanZ = hit.nx * turnSign;
+                avoidX += (tanX * 0.75 + rightX * turnSign * 0.65) * weight * 1.85;
+                avoidZ += (tanZ * 0.75 + rightZ * turnSign * 0.65) * weight * 1.85;
               }
             }
             // 同时提前绕开前方的其他小羊（贴合真实蓬松体积，不再离老远就被弹开）。
@@ -1217,8 +1226,8 @@ export class SheepFlock {
         }
         rt.walkCycle += dt * speed * 6.8 * (wading ? 0.8 : 1);
 
-        // 卡顿脱困检测：若被多障碍围成的窄缝挡住超过 1.15s，自动换一条开阔路径，绝不原地顶墙。
-        if (Math.hypot(a.x - rt.progressX, a.z - rt.progressZ) >= 0.22) {
+        // 卡顿脱困检测：若被多障碍围成的死角挡住超过 0.75s，自动换一条开阔路径，绝不原地顶墙。
+        if (Math.hypot(a.x - rt.progressX, a.z - rt.progressZ) >= 0.20) {
           rt.progressX = a.x;
           rt.progressZ = a.z;
           rt.stuckTimer = 0;
@@ -1226,7 +1235,7 @@ export class SheepFlock {
           rt.stuckTimer += dt;
         }
 
-        if (rt.stuckTimer >= 1.15) {
+        if (rt.stuckTimer >= 0.75) {
           rt.waypoints.length = 0;
           rt.stuckTimer = 0;
           this.chooseNext(rt);
