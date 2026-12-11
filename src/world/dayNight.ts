@@ -3,6 +3,9 @@
 export type DayPeriod = 'dawn' | 'noon' | 'dusk' | 'night';
 export type TimeMode = 'auto' | DayPeriod;
 
+/** 2 小时（7200 秒）= 1 游戏日（24 游戏小时），即 1 游戏小时 = 5 现实分钟。 */
+export const GAME_DAY_SECONDS = 7200;
+
 const rgb = (r: number, g: number, b: number) => new THREE.Color(r, g, b);
 const tint = (hex: number, gain = 1) => new THREE.Color(hex).multiplyScalar(gain);
 const vec = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
@@ -191,6 +194,8 @@ export class DayNightSystem {
   readonly skyDome: ReturnType<typeof createSky>;
   readonly starfield = createStars();
   private customHour: number | null = null;
+  /** 加速游戏时钟：开局从明媚清晨 7:30 晨牧时刻起步。 */
+  private gameHour = 7.5;
 
   constructor(initialMode: TimeMode = 'auto') {
     this.state = createFrame(initialMode);
@@ -209,11 +214,13 @@ export class DayNightSystem {
   private targetHour(): number {
     if (this.customHour !== null) return this.customHour;
     if (this.state.mode !== 'auto') return hours[this.state.mode];
-    const now = new Date();
-    return now.getHours() + (now.getMinutes() + (now.getSeconds() + now.getMilliseconds() / 1000) / 60) / 60;
+    return this.gameHour;
   }
 
   update(dt: number, elapsed: number): DayNightFrame {
+    if (this.customHour === null && this.state.mode === 'auto') {
+      this.gameHour = wrap(this.gameHour + Math.max(0, dt) * (24 / GAME_DAY_SECONDS));
+    }
     const target = this.targetHour();
     const diff = wrap(target - this.state.hour + 12) - 12;
     const remaining = diff * Math.exp(-6 * Math.max(0, dt));

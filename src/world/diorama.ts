@@ -652,6 +652,8 @@ function createTerrainMaterial(
   expansionProgress: THREE.IUniform<number> = { value: 3 },
   timeUniform: THREE.IUniform<number> = { value: 0 },
   farmlandUniforms?: FarmlandUniformData,
+  grassLushMap?: THREE.IUniform<THREE.DataTexture>,
+  grassMapBounds?: THREE.IUniform<THREE.Vector4>,
 ): THREE.MeshStandardMaterial {
   const material = new THREE.MeshStandardMaterial({ roughness: 0.92, metalness: 0 });
   const palette = {
@@ -669,6 +671,10 @@ function createTerrainMaterial(
     meta: { value: Array.from({ length: MAX_FARMLAND_PLOTS }, () => new THREE.Vector4(1, 0, 1, 0)) },
     count: { value: 0 },
   };
+  const fallbackLushTex = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+  fallbackLushTex.needsUpdate = true;
+  const fallbackLushMap = grassLushMap ?? { value: fallbackLushTex };
+  const fallbackLushBounds = grassMapBounds ?? { value: new THREE.Vector4(-22, -19, 1 / 44, 1 / 38) };
   material.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, palette, {
       uPaperColor: paperColor,
@@ -679,6 +685,8 @@ function createTerrainMaterial(
       uFarmlandRects: fallbackFarmland.rects,
       uFarmlandMeta: fallbackFarmland.meta,
       uFarmlandCount: fallbackFarmland.count,
+      uGrassLushMap: fallbackLushMap,
+      uGrassMapBounds: fallbackLushBounds,
     });
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `
@@ -709,6 +717,8 @@ function createTerrainMaterial(
         uniform vec3 uCloudShadowTint;
         uniform float uExpansionProgress;
         uniform float uTime;
+        uniform sampler2D uGrassLushMap;
+        uniform vec4 uGrassMapBounds;
       `)
       .replace('#include <color_fragment>', `
         #include <color_fragment>
@@ -728,6 +738,12 @@ function createTerrainMaterial(
 
         vec3 grass = mix(uGrassShade, uGrassLight, smoothstep(0.12, 0.88, washes));
         grass *= 0.92 + 0.14 * fibers + 0.075 * grains;
+        // 被小羊啃短的草地柔和透出清爽浅嫩草茬与微暖浅土底色（绝不秃土枯死），全景俯视一目了然。
+        vec2 lushUv = clamp((p - uGrassMapBounds.xy) * uGrassMapBounds.zw, vec2(0.0), vec2(1.0));
+        float grassLush = clamp(texture2D(uGrassLushMap, lushUv).r, 0.34, 1.0);
+        float grazedPatch = 1.0 - smoothstep(0.38, 0.94, grassLush);
+        vec3 croppedGrass = mix(uGrassLight * 1.14, uSand, 0.30) * (0.94 + 0.10 * grains);
+        grass = mix(grass, croppedGrass, grazedPatch * 0.62);
         vec3 hedge = uHedge * (0.79 + 0.31 * washes + 0.12 * fibers);
         vec3 terrain = mix(grass, hedge, vDioramaBiome.y * (1.0 - farmMask));
 
@@ -950,6 +966,9 @@ export class PastureDiorama {
     meta: { value: Array.from({ length: MAX_FARMLAND_PLOTS }, () => new THREE.Vector4(1, 0, 1, 0)) },
     count: { value: 0 },
   };
+  private readonly defaultGrassLushMap = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+  private readonly grassLushMapUniform = { value: this.defaultGrassLushMap };
+  private readonly grassMapBoundsUniform = { value: new THREE.Vector4(-22, -19, 1 / 44, 1 / 38) };
   private rippleCursor = 0;
 
   constructor(options?: {
@@ -957,6 +976,7 @@ export class PastureDiorama {
     sunDirection?: THREE.Vector3;
     initialStage?: ExpansionStage;
   }) {
+    this.defaultGrassLushMap.needsUpdate = true;
     if (options?.paperColor !== undefined) this.setPaperColor(options.paperColor);
     const { geometry, field } = buildTerrain();
     this.sampledField = field as SampledDioramaField;
@@ -974,6 +994,8 @@ export class PastureDiorama {
         this.expansionProgressUniform,
         this.time,
         this.farmlandUniforms,
+        this.grassLushMapUniform,
+        this.grassMapBoundsUniform,
       ),
     );
     this.terrainMesh.receiveShadow = true;
@@ -1000,6 +1022,12 @@ export class PastureDiorama {
   /** 返回共享的动态耕地 Uniform（供草海退让与动态麦穗复用同一引用）。 */
   getFarmlandUniforms(): FarmlandUniformData {
     return this.farmlandUniforms;
+  }
+
+  /** 绑定生态感知场草量贴图，让地表草色随啃食柔和透出浅嫩草茬肌理。 */
+  setGrassLushMap(texture: THREE.DataTexture | null, bounds?: THREE.Vector4): void {
+    this.grassLushMapUniform.value = texture ?? this.defaultGrassLushMap;
+    if (bounds) this.grassMapBoundsUniform.value.copy(bounds);
   }
 
   /** 原地同步所有动态耕地槽位到地形 Shader 与 CPU 采样场。 */

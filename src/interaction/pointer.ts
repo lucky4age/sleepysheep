@@ -14,7 +14,7 @@ export interface PasturePointerOptions {
   field: DioramaField;
   flock: SheepFlock;
   woolBalls: WoolBallSystem;
-  onSelectAgent?: (agent: SheepAgent | null) => void;
+  onSelectAgent?: (agent: SheepAgent | null, reason?: 'interact') => void;
   onSheepLand?: (x: number, z: number, biome: BiomeType) => void;
   onGroundTap?: (x: number, z: number, biome: BiomeType) => void;
   /** 世界实景入口（心愿木看板 / 园艺小推车）射线检测与交互钩子 */
@@ -184,7 +184,7 @@ export class PasturePointerController {
       mode: 'reacting',
       remaining: 0.75,
     });
-    this.options.onSelectAgent?.(null);
+    this.options.onSelectAgent?.(null, 'interact');
     return true;
   }
 
@@ -285,7 +285,7 @@ export class PasturePointerController {
         // 轻滑纯粹作为快捷撸毛，不误触发剪毛；剪毛由头顶工具条触发。
         s.mode = 'petting';
         s.puffDistance = 0;
-        this.options.onSelectAgent?.(null);
+        this.options.onSelectAgent?.(null, 'interact');
         s.agent.mesh.setRubPointWorld(s.rubPoint, 0.85);
         this.options.woolBalls.emitPetPuff(s.rubPoint, 3);
       }
@@ -319,7 +319,7 @@ export class PasturePointerController {
     s.lift.setTarget(0.95);
     this.liftRawInside = true;
     this.showLiftGizmo(s.agent.x, s.agent.z);
-    this.options.onSelectAgent?.(null);
+    this.options.onSelectAgent?.(null, 'interact');
     this.options.domElement.style.cursor = 'grabbing';
   }
 

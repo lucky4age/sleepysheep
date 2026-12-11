@@ -16,6 +16,7 @@ export type DecorationType =
   | 'stone_lantern'
   | 'flower_patch'
   | 'river_stone'
+  | 'pasture_bell'
   | 'windmill'
   | 'wooden_fence'
   | 'wooden_gate'
@@ -56,6 +57,15 @@ export const DECORATION_CATALOG: readonly DecorationCatalogItem[] = [
     effect: '点缀草坡与小径转角，增添自然溪谷庭院质感',
     footprintRadius: 0.52,
     accentColor: '#8d8774',
+  },
+  {
+    type: 'pasture_bell',
+    name: '牧场小木铃铛',
+    price: 30,
+    minStage: 2,
+    effect: '轻摇唤来羊群转场至新草坡或小院，配合木门轻松轮牧',
+    footprintRadius: 0.45,
+    accentColor: '#e2a94c',
   },
   {
     type: 'wooden_fence',

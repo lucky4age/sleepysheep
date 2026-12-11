@@ -374,6 +374,8 @@ export interface BuiltProp {
   glowDisc?: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
   blades?: THREE.Group;
   swayPivot?: THREE.Group;
+  bellPivot?: THREE.Group;
+  bellWaveMat?: THREE.ShaderMaterial;
   notePivots?: Array<{ pivot: THREE.Group; mat: THREE.MeshStandardMaterial; phase: number }>;
 }
 
@@ -1037,6 +1039,96 @@ export class PropFactory {
     return this.finish(visual,{},{});
   }
 
+  private buildPastureBell(visual: THREE.Group, random: () => number): Handles {
+    const bend = (random() - 0.5) * 0.044;
+    const wood = new Carving();
+    wood.stem([V(0, -.02, 0), V(0, .036, 0), V(0, .071, 0)],
+      [.13, .136, .089], 12, 0x896141);
+    wood.stem([V(0, .03, 0), V(-.027, .32, 0), V(bend, .68, .011), V(.02 + bend, .95, 0)],
+      [.071, .055, .05, .038], 10, 0xb78455);
+    wood.stem([V(-.083 + bend, .915, 0), V(.05 + bend, .97, 0), V(.23 + bend, .965, 0), V(.36 + bend, .907, 0)],
+      [.041, .05, .043, .025], 10, 0xc99a68);
+    wood.stem([V(bend, .69, 0), V(.108 + bend, .817, 0), V(.244 + bend, .942, 0)],
+      [.028, .031, .025], 8, 0xa57249);
+    place(visual, wood.geometry(), this.wood);
+
+    const stoneMat = this.surface(0xa79f89);
+    for (let i = 0; i < 6; i++) {
+      const angle = TAU * i / 6 + (random() - 0.5) * .18;
+      const stone = place(visual, this.orb, stoneMat, .117 * Math.cos(angle), .026, .117 * Math.sin(angle));
+      stone.scale.set(.047 + random() * .012, .025 + random() * .01, .049);
+      stone.rotation.y = angle;
+    }
+
+    const hookX = .326 + bend;
+    const cord = new Carving();
+    for (const z of [-.012, .012]) {
+      cord.stem([V(hookX, .95, z), V(hookX + .01, .891, z * 2), V(hookX, .852, 0)],
+        [.009, .009, .011], 8, 0xaa5040);
+    }
+    cord.stem([V(hookX - .018, .864, .006), V(hookX, .854, .015), V(hookX + .02, .829, .011)],
+      [.01, .014, .006], 8, 0xba5c48);
+    place(visual, cord.geometry(), this.carved);
+
+    const bellPivot = group(visual, 'BellPivot');
+    bellPivot.position.set(hookX, .85, 0);
+    const bellMat = this.surface(0xe6b55c, .36, .45);
+    const bronzeMat = this.surface(0xa67239, .48, .42);
+    place(bellPivot, new THREE.TorusGeometry(.021, .006, 8, 20), bellMat, 0, -.009, 0);
+    const shell = turned([
+      [0, -.067], [.027, -.072], [.044, -.088], [.056, -.117], [.07, -.148],
+      [.09, -.174], [.104, -.18], [.108, -.175], [.108, -.165], [.103, -.157],
+      [.086, -.148], [.071, -.127], [.062, -.095], [.05, -.063], [.035, -.042], [.02, -.032], [0, -.032],
+    ], 40);
+    place(bellPivot, shell, bellMat);
+    const rim = place(bellPivot, new THREE.TorusGeometry(.098, .004, 8, 40), bronzeMat, 0, -.16, 0);
+    rim.rotation.x = Math.PI * 0.5;
+    const clapper = place(bellPivot, this.orb, bronzeMat, 0, -.184, 0);
+    clapper.scale.set(.023, .03, .023);
+
+    const bellWaveMat = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      uniforms: { uProgress: { value: 1 }, uColor: { value: new THREE.Color(0xffce78) } },
+      vertexShader: `
+        varying vec2 vUv;
+        void main() {
+          vUv = uv;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform float uProgress;
+        uniform vec3 uColor;
+        varying vec2 vUv;
+
+        float ring(float radius, float progress, float width) {
+          float center = mix(0.07, 0.94, progress);
+          return 1.0 - smoothstep(0.0, width, abs(radius - center));
+        }
+
+        void main() {
+          if (uProgress >= 1.0) discard;
+          float radius = length(vUv * 2.0 - 1.0);
+          float echo = smoothstep(0.11, 0.28, uProgress);
+          float echoProgress = max(0.0, uProgress - 0.14);
+          float rings = ring(radius, uProgress, 0.042) + 0.58 * echo * ring(radius, echoProgress, 0.031);
+          float fade = smoothstep(0.0, 0.11, uProgress) * (1.0 - smoothstep(0.32, 1.0, uProgress));
+          float alpha = 0.36 * fade * rings;
+          if (alpha < 0.002) discard;
+          gl_FragColor = vec4(uColor, alpha);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }
+      `,
+    });
+    const wave = place(visual, new THREE.PlaneGeometry(4.4, 4.4), bellWaveMat, 0, .04, 0);
+    wave.rotation.x = -Math.PI * 0.5;
+    wave.receiveShadow = false;
+    wave.renderOrder = 4;
+    return { bellPivot, bellWaveMat };
+  }
+
   createProp(type: PropAssetType, options: CreatePropOptions = {}): BuiltProp {
     this.ensureLive();
     const visual = new THREE.Group();
@@ -1067,6 +1159,9 @@ export class PropFactory {
       case 'windmill':
         handles = this.windmill(visual);
         break;
+      case 'pasture_bell':
+        handles = this.buildPastureBell(visual, random);
+        break;
     }
     return this.finish(visual,handles,options);
   }
@@ -1080,7 +1175,8 @@ export class PropFactory {
     const measure = (root: THREE.Object3D): THREE.Box3 => {
       const box = new THREE.Box3();
       root.traverse(obj => {
-        if (obj instanceof THREE.Mesh && obj !== handles.glowDisc && obj.name !== 'sproutGroup') {
+        if (obj instanceof THREE.Mesh && obj !== handles.glowDisc
+          && (!handles.bellWaveMat || obj.material !== handles.bellWaveMat) && obj.name !== 'sproutGroup') {
           const source = obj instanceof THREE.InstancedMesh ? obj : obj.geometry;
           if (!source.boundingBox) source.computeBoundingBox();
           box.union(source.boundingBox!.clone().applyMatrix4(obj.matrixWorld));
@@ -1123,7 +1219,7 @@ export class PropFactory {
       const bounds = measure(visual);
       const boxHit = new THREE.Mesh(this.box, this.hitMat);
       bounds.getCenter(boxHit.position);
-      bounds.getSize(boxHit.scale).multiplyScalar(0.92);
+      bounds.getSize(boxHit.scale).multiplyScalar(handles.bellPivot ? 1.08 : 0.92);
       // 细高灯柱收紧水平拾取宽，避免点到路灯旁草地误触。
       if (visual.name === 'warm_lantern') {
         boxHit.scale.x = Math.min(boxHit.scale.x, 0.44);

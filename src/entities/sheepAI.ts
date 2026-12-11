@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { SheepMesh, type SheepAppearance, type SheepExpression, type SheepPoseInput } from './sheepMesh';
+import { SheepEmoteLayer, type SheepEmoteKind } from './sheepEmotes';
 import type { DioramaField } from '../world/diorama';
 import { Spring1D, TACTILE_SNAP_PRESETS } from '../core/spring';
 import {
@@ -11,6 +12,7 @@ import {
   type ObstacleShape,
 } from '../core/obstacles';
 import type { PastureNavGrid } from '../core/pathfinding';
+import type { EcologyField, EcologyQueryWeights } from '../systems/ecologyField';
 import {
   createEmptyExposure,
   cloneExposure,
@@ -31,7 +33,77 @@ import {
   type SheepTraitId,
 } from './sheepBreeds';
 
-export type SheepAIState = 'idle' | 'graze' | 'walk' | 'wade' | 'hop';
+export type SheepAIState = 'idle' | 'graze' | 'walk' | 'wade' | 'hop' | 'drink' | 'nap' | 'socialize' | 'inspect';
+
+export interface SheepNeeds {
+  hunger: number;
+  thirst: number;
+  sleepiness: number;
+  social: number;
+}
+
+/** 一只小羊的实时生理状态。所有值均为 0..1，越高越“满足”。 */
+export interface SheepPhysiology {
+  /** 饱腹度 0..1（1 = 吃饱，0 = 饥饿） */
+  fullness: number;
+  /** 水分/解渴度 0..1（1 = 解渴，0 = 口渴） */
+  hydration: number;
+  /** 精力值 0..1（1 = 精力充沛，0 = 困倦） */
+  energy: number;
+  /** 社交满足度 0..1（1 = 愉悦满足，0 = 想找同伴/好奇） */
+  social: number;
+  /** 待消化草料（反刍储备）0..1，吃草攒入，趴卧反刍消化长毛 */
+  rumination: number;
+}
+
+/** 由 seed + 天生性格确定性派生的个体生理阈值。 */
+export interface SheepPhysiologyProfile {
+  eatStart: number;
+  eatFull: number;
+  drinkStart: number;
+  drinkFull: number;
+  sleepStart: number;
+  sleepWake: number;
+  socialStart: number;
+  sunHeatSensitivity: number;
+  darkFearSensitivity: number;
+  metabolism: number;
+}
+
+/** 由上到下驱动小羊持续行为的“需求目标”，区别于单帧的动画状态。 */
+export type SheepDriveGoal =
+  | 'none'
+  | 'meal'
+  | 'hydrate'
+  | 'rest'
+  | 'socialize'
+  | 'inspect'
+  | 'bell';
+
+/** 开发期「小羊生态属性观察面板」实时渲染用的只读快照。 */
+export interface SheepInspectorSnapshot {
+  id: number;
+  breedId: string;
+  traitId: SheepTraitId;
+  lifeStage: SheepLifeStage;
+  state: SheepAIState;
+  goal: SheepDriveGoal;
+  reason: string;
+  woolGrowth: number;
+  physiology: SheepPhysiology;
+  profile: SheepPhysiologyProfile;
+  localSample: {
+    forage: number;
+    moisture: number;
+    shelter: number;
+    enclosure: number;
+    grassLush: number;
+  } | null;
+}
+
+type SheepIntent = 'none' | 'graze' | 'drink' | 'nap' | 'socialize' | 'inspect' | 'bell';
+type EcologyActivity = Exclude<SheepIntent, 'none' | 'bell'>;
+type PasturePoint = { x: number; z: number };
 
 /** 精准 2D 实体障碍（支持圆形与 360° 旋转矩形 OBB）。 */
 export type CircleObstacle = ObstacleShape;
@@ -53,6 +125,12 @@ export interface SheepEnvironmentSpots {
 export interface SheepAgent {
   readonly id: number;
   readonly mesh: SheepMesh;
+  /** 兼容既有调用的派生需求，每帧由 physiology 同步。 */
+  readonly needs: SheepNeeds;
+  /** 真实生理状态，驱动吃/喝/睡的满额闭环。 */
+  readonly physiology: SheepPhysiology;
+  /** 个体随机阈值 + 天生性格修正，终生不变。 */
+  readonly profile: SheepPhysiologyProfile;
   /** 成年定型后可变：剪毛 / 自然掉毛都会产出对应品种毛色 */
   woolColor: THREE.ColorRepresentation;
   /** 程序化外观种子与体型，存档时原样带回。 */
@@ -76,6 +154,38 @@ export interface SheepAgent {
 }
 
 const clamp = THREE.MathUtils.clamp;
+
+/** 脚底暖金选中光环：贴地平面 + 柔羽化双层暖金圆环，随呼吸极轻起伏。 */
+const SELECTION_RING_VERTEX_SHADER = /* glsl */ `
+  varying vec2 vUv;
+  void main() {
+    vUv = uv;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const SELECTION_RING_FRAGMENT_SHADER = /* glsl */ `
+  uniform float uTime;
+  uniform float uAlpha;
+  uniform vec3 uColor;
+  varying vec2 vUv;
+
+  void main() {
+    float r = length(vUv * 2.0 - 1.0);
+    // 极温柔呼吸：主环半径随 sin(uTime * 3.2) 轻微起伏。
+    float breath = 0.5 + 0.5 * sin(uTime * 3.2);
+    float ringRadius = 0.68 + breath * 0.014;
+    // 主环：柔羽暖金圆环。
+    float ring = 1.0 - smoothstep(0.0, 0.09, abs(r - ringRadius));
+    // 内圈极淡暖光晕。
+    float halo = (1.0 - smoothstep(0.0, 0.66, r)) * 0.18;
+    // 外缘平滑归零，杜绝方形边界。
+    float edge = 1.0 - smoothstep(0.80, 1.0, r);
+    float alpha = (ring * 0.9 + halo) * edge * uAlpha;
+    if (alpha < 0.004) discard;
+    gl_FragColor = vec4(uColor * (1.0 + ring * 0.16), alpha);
+  }
+`;
 const TAU = Math.PI * 2;
 const WOOL_COLORS: readonly THREE.ColorRepresentation[] = [
   0xfaf5ea, 0xfcf7ee, 0xf6efe0, 0xfbf3e6,
@@ -91,6 +201,105 @@ function mulberry32(seed: number): () => number {
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
+
+/** 由 seed 与天生性格确定性派生一只羊独有的生理阈值（含性格修正与合理钳制）。 */
+function makePhysiologyProfile(seed: number, traitId: SheepTraitId): SheepPhysiologyProfile {
+  const random = mulberry32(seed ^ 0x9e3779b9);
+  const spread = (base: number, range: number) => base + (random() * 2 - 1) * range;
+  const profile: SheepPhysiologyProfile = {
+    eatStart: spread(0.42, 0.08),
+    eatFull: spread(0.90, 0.05),
+    drinkStart: spread(0.42, 0.08),
+    drinkFull: spread(0.92, 0.04),
+    sleepStart: spread(0.38, 0.08),
+    sleepWake: spread(0.88, 0.05),
+    socialStart: spread(0.45, 0.08),
+    sunHeatSensitivity: 0.78 + random() * 0.47,
+    darkFearSensitivity: 0.78 + random() * 0.67,
+    metabolism: 0.88 + random() * 0.26,
+  };
+  switch (traitId) {
+    case 'foodie':
+      profile.eatStart += 0.10;
+      profile.eatFull += 0.06;
+      profile.metabolism *= 1.12;
+      break;
+    case 'playful':
+      profile.drinkStart += 0.08;
+      profile.socialStart += 0.08;
+      break;
+    case 'gentle':
+      profile.sleepStart += 0.07;
+      profile.sunHeatSensitivity += 0.12;
+      profile.socialStart -= 0.10;
+      break;
+    case 'clingy':
+      profile.darkFearSensitivity += 0.28;
+      profile.socialStart += 0.10;
+      break;
+    case 'curious':
+      profile.socialStart += 0.12;
+      profile.metabolism *= 1.06;
+      break;
+    case 'early_bird':
+      profile.sleepStart -= 0.06;
+      profile.sleepWake -= 0.05;
+      break;
+    case 'dreamy':
+      profile.sleepStart += 0.05;
+      profile.metabolism *= 0.92;
+      break;
+    case 'breezy':
+      profile.sunHeatSensitivity -= 0.08;
+      break;
+  }
+  const bound = (value: number) => clamp(value, 0.22, 0.98);
+  profile.eatStart = bound(profile.eatStart);
+  profile.eatFull = bound(Math.max(profile.eatFull, profile.eatStart + 0.25));
+  profile.drinkStart = bound(profile.drinkStart);
+  profile.drinkFull = bound(Math.max(profile.drinkFull, profile.drinkStart + 0.25));
+  profile.sleepStart = bound(profile.sleepStart);
+  profile.sleepWake = bound(Math.max(profile.sleepWake, profile.sleepStart + 0.25));
+  profile.socialStart = bound(profile.socialStart);
+  profile.sunHeatSensitivity = clamp(profile.sunHeatSensitivity, 0.55, 1.45);
+  profile.darkFearSensitivity = clamp(profile.darkFearSensitivity, 0.55, 1.6);
+  profile.metabolism = clamp(profile.metabolism, 0.8, 1.3);
+  return profile;
+}
+
+/** 开局清晨按 seed 温和错开生理初值，让羊群陆续开吃而非整齐同步。 */
+function makeInitialPhysiology(seed: number): SheepPhysiology {
+  const random = mulberry32(seed ^ 0x1b873593);
+  return {
+    fullness: 0.28 + random() * 0.28,
+    hydration: 0.55 + random() * 0.30,
+    energy: 0.68 + random() * 0.27,
+    social: 0.55 + random() * 0.30,
+    rumination: 0.10 + random() * 0.20,
+  };
+}
+
+function needsFromPhysiology(p: SheepPhysiology): SheepNeeds {
+  return {
+    hunger: 1 - p.fullness,
+    thirst: 1 - p.hydration,
+    sleepiness: 1 - p.energy,
+    social: 1 - p.social,
+  };
+}
+
+/** 每帧把真实生理值映射到既有 needs 视图，保证 getEcologySummary 等零破坏。 */
+function syncNeeds(agent: SheepAgent): void {
+  const { needs, physiology } = agent;
+  needs.hunger = 1 - physiology.fullness;
+  needs.thirst = 1 - physiology.hydration;
+  needs.sleepiness = 1 - physiology.energy;
+  needs.social = 1 - physiology.social;
+}
+
+function isStationary(state: SheepAIState): boolean {
+  return state !== 'walk' && state !== 'wade' && state !== 'hop';
 }
 
 function approach(current: number, target: number, rate: number, dt: number): number {
@@ -142,6 +351,25 @@ interface SheepRuntime {
   headRoll: Spring1D;
   squashY: Spring1D;
   pose: SheepPoseInput;
+  pendingIntent: SheepIntent;
+  lieDown: number;
+  emoteCooldown: number;
+  sipTimer: number;
+  socialPartnerId: number | null;
+  inspectTarget: PasturePoint | null;
+  bellUrgency: boolean;
+  /** 摇铃转场留驻期：铃铛坐标与剩余秒数，期间选点优先贴近铃铛周边新草坡/小院。 */
+  bellAnchor: { x: number; z: number; ttl: number } | null;
+  /** 当前持续追求的生理目标（与单帧 state 解耦，需求满足才结束）。 */
+  goal: SheepDriveGoal;
+  /** 实时中文原因，供开发期观察面板展示。 */
+  reason: string;
+  /** 本顿饭是否已经因脚下草短挪过步（仅影响文案）。 */
+  mealMoved: boolean;
+  /** 挪步找草失败后的节流，避免每帧重复全场搜索。 */
+  grazeSearchCooldown: number;
+  /** 夜晚续睡决策的节流；>0 时安心继续睡、不反复起身判断。 */
+  nightStayTimer: number;
 }
 
 export class SheepFlock {
@@ -152,11 +380,11 @@ export class SheepFlock {
   private readonly random = mulberry32(0x5eed);
   private readonly runtimes: SheepRuntime[] = [];
   private naturalDropHandler: ((agent: SheepAgent, origin: THREE.Vector3) => void) | null = null;
-  /** 0..1 的夜晚强度，由昼夜系统每帧写入；白天保持 0，行为完全不变。 */
+  /** 0..1 的夜晚强度，由昼夜系统每帧写入。 */
   private nightFactor = 0;
   /** 路灯坐标引用，避免每帧或每次规划散步时重新分配数组。 */
   private lanternSpots: ReadonlyArray<{ x: number; z: number }> = [];
-  /** 当前锁定的昼夜时段，仅用于按帧累计环境浸润秒数。 */
+  /** 当前昼夜时段，供环境浸润和作息使用。 */
   private period: 'dawn' | 'noon' | 'dusk' | 'night' = 'noon';
   /** 樱花树 / 雏菊花丛 / 云影锚点，供性格偏好与实时浸润使用。 */
   private envSpots: Required<SheepEnvironmentSpots> = {
@@ -173,12 +401,64 @@ export class SheepFlock {
   private obstacleProvider: (() => ReadonlyArray<CircleObstacle>) | null = null;
   /** 2D 网格 A* 寻路器；让小羊在围栏前自动寻找小木门、跨溪自动走小木桥。 */
   private navGrid: PastureNavGrid | null = null;
+  private ecologyField: EcologyField | null = null;
+  private waterSipHandler: ((x: number, z: number, strength: number) => void) | null = null;
+  private readonly emotes = new SheepEmoteLayer();
+  /** 是否存在可达溪岸饮水点（Stage 1 无溪时为 false，鲜草露水补水的依据）。 */
+  private waterAvailable = true;
+  private waterCheckTimer = 0;
+  /** 点选小羊脚底暖金选中光环：全群复用一枚，跟随选中羊平滑浮现 / 淡出。 */
+  private selectedSheepId: number | null = null;
+  private readonly selectionRing: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>;
+  private readonly selectionRingSpring = new Spring1D(0, TACTILE_SNAP_PRESETS.snappy);
+  /** 截图期间强制隐藏光环，保证无 UI 拍照依然纯净。 */
+  private selectionRingHidden = false;
 
   constructor(field: DioramaField, count = 7, initialSheep?: readonly SavedSheep[]) {
     this.field = field;
     this.group.name = 'Sheep Flock';
+    this.group.add(this.emotes.group);
+
+    // 半透明贴地光环：遵守 GTAO skipAO 铁律，不写入深度、不参与色调映射。
+    const ringGeometry = new THREE.PlaneGeometry(1.18, 1.18);
+    ringGeometry.rotateX(-Math.PI / 2);
+    const ringMaterial = new THREE.ShaderMaterial({
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+      uniforms: {
+        uTime: { value: 0 },
+        uAlpha: { value: 0 },
+        uColor: { value: new THREE.Color('#f2be5c') },
+      },
+      vertexShader: SELECTION_RING_VERTEX_SHADER,
+      fragmentShader: SELECTION_RING_FRAGMENT_SHADER,
+    });
+    this.selectionRing = new THREE.Mesh(ringGeometry, ringMaterial);
+    this.selectionRing.userData.skipAO = true;
+    this.selectionRing.renderOrder = 3;
+    this.selectionRing.visible = false;
+    this.group.add(this.selectionRing);
+
     if (initialSheep && initialSheep.length > 0) this.restoreFromSave(initialSheep);
     else this.spawnDefault(count);
+  }
+
+  /** 设置当前选中的小羊 id；null 表示取消选中，光环由弹簧平滑淡出。 */
+  setSelectedSheepId(id: number | null): void {
+    this.selectedSheepId = id;
+    this.selectionRingSpring.setTarget(id !== null ? 1 : 0);
+  }
+
+  getSelectedSheepId(): number | null {
+    return this.selectedSheepId;
+  }
+
+  /** 截图期间隐藏 / 恢复脚底光环（不改变选中状态）。 */
+  setSelectionRingHidden(hidden: boolean): void {
+    this.selectionRingHidden = hidden;
+    if (hidden) this.selectionRing.visible = false;
   }
 
   /** 原有确定性初始生成逻辑：5 只成年原野羊 + 2 只圆滚滚幼年小羊羔。 */
@@ -212,9 +492,14 @@ export class SheepFlock {
       mesh.root.rotation.y = this.random() * TAU;
       this.group.add(mesh.root);
 
+      const physiology = makeInitialPhysiology(seed);
+      const profile = makePhysiologyProfile(seed, traitId);
       const agent: SheepAgent = {
         id: i,
         mesh,
+        needs: needsFromPhysiology(physiology),
+        physiology,
+        profile,
         woolColor,
         seed,
         scale,
@@ -278,9 +563,14 @@ export class SheepFlock {
       this.group.add(mesh.root);
 
       const personality = clamp(Number.isFinite(saved.personality) ? saved.personality : 0.5, 0, 1);
+      const physiology = makeInitialPhysiology(seed);
+      const profile = makePhysiologyProfile(seed, traitId);
       const agent: SheepAgent = {
         id: Number.isFinite(saved.id) ? Math.max(0, Math.round(saved.id)) : index,
         mesh,
+        needs: needsFromPhysiology(physiology),
+        physiology,
+        profile,
         woolColor,
         seed,
         scale,
@@ -355,7 +645,151 @@ export class SheepFlock {
 
   update(dt: number, elapsed: number): void {
     const step = clamp(dt, 0, 0.1);
+    this.waterCheckTimer = Math.max(0, this.waterCheckTimer - step);
+    this.emotes.update(step, elapsed);
     for (const runtime of this.runtimes) this.updateAgent(runtime, step, elapsed);
+    this.updateSelectionRing(step, elapsed);
+  }
+
+  /** 弹簧步进 + 光环跟随选中羊；无选中 / 淡出到底时隐藏。 */
+  private updateSelectionRing(dt: number, elapsed: number): void {
+    this.selectionRingSpring.step(dt);
+    const s = Math.max(0, this.selectionRingSpring.value);
+    const agent = this.selectedSheepId === null
+      ? undefined
+      : this.agents.find((a) => a.id === this.selectedSheepId);
+    if (this.selectionRingHidden || !agent || s <= 0.02) {
+      this.selectionRing.visible = false;
+      return;
+    }
+
+    const bridgeY = this.bridgeHeightSampler ? this.bridgeHeightSampler(agent.x, agent.z) : null;
+    const groundY = bridgeY !== null
+      ? bridgeY
+      : Math.max(this.field.getGroundHeight(agent.x, agent.z), this.field.waterLevel - 0.14);
+    this.selectionRing.position.set(agent.x, groundY + 0.028, agent.z);
+    // 幼羊随 root 缩放自动小一圈；弹簧浮现时由略小贴合到刚刚好的包覆尺寸。
+    this.selectionRing.scale.setScalar(agent.mesh.root.scale.x * (0.86 + 0.14 * s));
+    this.selectionRing.visible = true;
+    const uniforms = this.selectionRing.material.uniforms;
+    uniforms.uAlpha.value = clamp(s, 0, 1);
+    uniforms.uTime.value = elapsed;
+  }
+
+  /** 全岛是否存在可达溪岸饮水点；每 2 秒重算一次，兼容阶段解锁后新增的小溪。 */
+  private hasWaterAccess(): boolean {
+    if (this.waterCheckTimer > 0) return this.waterAvailable;
+    this.waterCheckTimer = 2;
+    let found = false;
+    for (let z = -15; z <= 15 && !found; z += 2) {
+      for (let x = -18; x <= 18; x += 2) {
+        if (!this.field.isInsidePasture(x, z)) continue;
+        if (this.field.getBiomeAt(x, z) !== 'stream') continue;
+        if (this.getSipPoint(x, z)) { found = true; break; }
+      }
+    }
+    this.waterAvailable = found;
+    return found;
+  }
+
+  setEcologyField(ecology: EcologyField | null): void {
+    if (this.ecologyField && !ecology) {
+      for (const rt of this.runtimes) {
+        if (!rt.agent.externalControl && (rt.goal === 'meal' || rt.goal === 'hydrate' || rt.goal === 'rest'
+          || rt.pendingIntent === 'graze' || rt.pendingIntent === 'nap'
+          || rt.pendingIntent === 'drink' || rt.agent.state === 'nap' || rt.agent.state === 'drink'
+          || rt.socialPartnerId !== null || rt.inspectTarget)) {
+          rt.goal = 'none';
+          this.enterIdle(rt);
+        }
+      }
+    }
+    this.ecologyField = ecology;
+  }
+
+  setWaterSipHandler(handler: ((x: number, z: number, strength: number) => void) | null): void {
+    this.waterSipHandler = handler;
+  }
+
+  callToPoint(x: number, z: number, radius = 11.5): number {
+    if (!Number.isFinite(x) || !Number.isFinite(z) || !(radius > 0)) return 0;
+    const bell = { x, z };
+    const seats: PasturePoint[] = [];
+    const obstacles = this.obstacleProvider?.() ?? [];
+    // 铃铛自身的底座可占据中心，集合点仍须与铃铛处于同一侧。
+    const barriers = obstacles.filter(obstacle => queryObstacle(x, z, obstacle).dist >= 0);
+    const startAngle = this.random() * TAU;
+    for (const rt of this.runtimes) {
+      const a = rt.agent;
+      if (a.externalControl || Math.hypot(a.x - x, a.z - z) > radius) continue;
+      for (let i = 0; i < 24; i++) {
+        const angle = startAngle + (seats.length * 0.618 + i * 0.382) * TAU;
+        const distance = 2.1 - (i % 3) * 0.55;
+        const seat = { x: x + Math.cos(angle) * distance, z: z + Math.sin(angle) * distance };
+        if (seats.some(other => Math.hypot(other.x - seat.x, other.z - seat.z) < 0.72)) continue;
+        if (this.agents.some(other => other !== a && Math.hypot(other.x - seat.x, other.z - seat.z) < 0.68)) continue;
+        if (!this.isActivityPoint(seat.x, seat.z, obstacles)) continue;
+        if (!this.isClearSegment(bell, seat, barriers)) continue;
+        if (!this.navGrid && !this.isClearSegment(a, seat, obstacles)) continue;
+        if (!this.startActivityWalk(rt, seat, 'bell')) continue;
+        rt.goal = 'bell';
+        rt.bellUrgency = true;
+        // 摇铃留驻 32 秒：到达铃铛开心微跳后，顺势留在周边新草坡/小院活动，不立刻折返。
+        rt.bellAnchor = { x, z, ttl: 32 };
+        rt.emoteCooldown = 0.75;
+        this.emitAboveSheep(a, 'bell', 0.82);
+        seats.push(seat);
+        break;
+      }
+    }
+    return seats.length;
+  }
+
+  getEcologySummary(): { stateCounts: Record<SheepAIState, number>; avgNeeds: SheepNeeds } {
+    const stateCounts: Record<SheepAIState, number> = {
+      idle: 0, graze: 0, walk: 0, wade: 0, hop: 0, drink: 0, nap: 0, socialize: 0, inspect: 0,
+    };
+    const avgNeeds: SheepNeeds = { hunger: 0, thirst: 0, sleepiness: 0, social: 0 };
+    const count = this.agents.length || 1;
+    for (const agent of this.agents) {
+      stateCounts[agent.state]++;
+      avgNeeds.hunger += agent.needs.hunger / count;
+      avgNeeds.thirst += agent.needs.thirst / count;
+      avgNeeds.sleepiness += agent.needs.sleepiness / count;
+      avgNeeds.social += agent.needs.social / count;
+    }
+    return { stateCounts, avgNeeds };
+  }
+
+  /**
+   * 开发期「小羊生态属性观察面板」用的实时只读快照：生理、个体阈值、
+   * 当前需求目标 / 中文原因，以及脚下生态场采样。
+   */
+  getInspectorSnapshots(): SheepInspectorSnapshot[] {
+    const ecology = this.ecologyField;
+    return this.agents.map((agent, index) => {
+      const runtime = this.runtimes[index];
+      const ground = ecology ? ecology.sample(agent.x, agent.z, agent.id) : null;
+      return {
+        id: agent.id,
+        breedId: agent.breedId,
+        traitId: agent.traitId,
+        lifeStage: agent.lifeStage,
+        state: agent.state,
+        goal: runtime ? runtime.goal : 'none',
+        reason: runtime ? runtime.reason : '静静发呆 · 享受牧场时光',
+        woolGrowth: agent.woolGrowth,
+        physiology: { ...agent.physiology },
+        profile: { ...agent.profile },
+        localSample: ground ? {
+          forage: ground.forage,
+          moisture: ground.moisture,
+          shelter: ground.shelter,
+          enclosure: ground.enclosure,
+          grassLush: ground.grassLush,
+        } : null,
+      };
+    });
   }
 
   /** 控制台一键测试：0 为刚剪完毛，1 为满毛。 */
@@ -485,9 +919,14 @@ export class SheepFlock {
     const personality = clamp(Number.isFinite(saved.personality) ? saved.personality : 0.5, 0, 1);
     let id = Number.isFinite(saved.id) ? Math.max(0, Math.round(saved.id)) : this.getNextId();
     if (this.agents.some((agent) => agent.id === id)) id = this.getNextId();
+    const physiology = makeInitialPhysiology(seed);
+    const profile = makePhysiologyProfile(seed, traitId);
     const agent: SheepAgent = {
       id,
       mesh,
+      needs: needsFromPhysiology(physiology),
+      physiology,
+      profile,
       woolColor,
       seed,
       scale,
@@ -533,9 +972,14 @@ export class SheepFlock {
     mesh.root.rotation.y = yaw;
     this.group.add(mesh.root);
 
+    const physiology = makeInitialPhysiology(seed);
+    const profile = makePhysiologyProfile(seed, trait);
     const agent: SheepAgent = {
       id: this.getNextId(),
       mesh,
+      needs: needsFromPhysiology(physiology),
+      physiology,
+      profile,
       woolColor,
       seed,
       scale,
@@ -605,6 +1049,7 @@ export class SheepFlock {
     agent.externalControl = false;
     if (!rt) return;
 
+    agent.mesh.setInteractionLieDown(0);
     rt.targetX = agent.x;
     rt.targetZ = agent.z;
     rt.waypoints.length = 0;
@@ -620,6 +1065,7 @@ export class SheepFlock {
       rt.squashY.setTarget(1);
     }
 
+    rt.goal = 'none';
     this.enterIdle(rt);
     rt.stateDuration = options?.idleSeconds ?? 1.4;
     rt.sleepy = false;
@@ -634,6 +1080,9 @@ export class SheepFlock {
 
   dispose(): void {
     for (const agent of this.agents) agent.mesh.dispose();
+    this.emotes.dispose();
+    this.selectionRing.geometry.dispose();
+    this.selectionRing.material.dispose();
     this.agents.length = 0;
     this.runtimes.length = 0;
     this.group.removeFromParent();
@@ -729,6 +1178,19 @@ export class SheepFlock {
         earBounce: 0, tailWag: 0, squashY: 1,
         liftHeight: 0, inAirKick: 0, expression: 'normal',
       },
+      pendingIntent: 'none',
+      lieDown: 0,
+      emoteCooldown: 0,
+      sipTimer: 0,
+      socialPartnerId: null,
+      inspectTarget: null,
+      bellUrgency: false,
+      bellAnchor: null,
+      goal: 'none',
+      reason: '静静发呆 · 享受牧场时光',
+      mealMoved: false,
+      grazeSearchCooldown: 0,
+      nightStayTimer: 0,
     };
     // 错开初始状态与计时器，避免整齐划一的机械感。
     const roll = this.random();
@@ -739,6 +1201,7 @@ export class SheepFlock {
   }
 
   private enterIdle(rt: SheepRuntime, initial = false): void {
+    this.clearIntent(rt);
     rt.agent.state = 'idle';
     rt.stateTime = 0;
     // 夜晚靠近路灯时，小羊更安心：打盹概率显著提升，停留也更久一点。
@@ -756,22 +1219,29 @@ export class SheepFlock {
   }
 
   private enterGraze(rt: SheepRuntime, initial = false): void {
+    this.clearIntent(rt);
     rt.agent.state = 'graze';
     rt.stateTime = 0;
-    rt.stateDuration = 3.0 + this.random() * 3.0;
-    if (initial) rt.stateTime = this.random() * rt.stateDuration;
+    // 真正吃饱才结束；这里仅保留极宽松的兜底上限，绝非 3 秒硬切。
+    rt.stateDuration = 46;
+    rt.goal = 'meal';
+    if (initial) rt.stateTime = this.random() * 6;
     rt.sleepy = false;
     rt.expression = 'normal';
+    // 非初始首帧进入吃草立即冒芽，初始帧则等首轮冷却结束再冒。
+    rt.emoteCooldown = 3.8;
+    if (!initial) this.emitAboveSheep(rt.agent, 'graze', 0.78);
   }
 
   private enterWalk(rt: SheepRuntime, initial = false): void {
+    this.clearIntent(rt);
     rt.agent.state = 'walk';
     rt.stateTime = 0;
     rt.stateDuration = 5 + this.random() * 4;
     if (initial) rt.stateTime = this.random() * 2;
     rt.sleepy = false;
     rt.expression = 'normal';
-    this.planWalkTarget(rt);
+    if (!this.tryFollowCompanion(rt, 'none')) this.planWalkTarget(rt);
   }
 
   private enterWade(rt: SheepRuntime): void {
@@ -781,21 +1251,484 @@ export class SheepFlock {
   }
 
   private enterHop(rt: SheepRuntime): void {
+    this.clearIntent(rt);
     rt.agent.state = 'hop';
     rt.stateTime = 0;
     rt.stateDuration = 0.85;
     rt.hopLanded = false;
     rt.sleepy = false;
     rt.expression = 'normal';
+    this.emitAboveSheep(rt.agent, 'sparkle', 0.82);
   }
 
-  /** 状态结束后按脚下生境挑选下一个行为。 */
+  private clearIntent(rt: SheepRuntime): void {
+    rt.pendingIntent = 'none';
+    rt.socialPartnerId = null;
+    rt.inspectTarget = null;
+    rt.bellUrgency = false;
+    rt.emoteCooldown = 0;
+  }
+
+  private startActivityWalk(rt: SheepRuntime, point: PasturePoint, intent: SheepIntent): boolean {
+    if (!this.setWalkTarget(rt, point.x, point.z, false, true)) return false;
+    this.clearIntent(rt);
+    rt.pendingIntent = intent;
+    rt.agent.state = 'walk';
+    rt.stateTime = 0;
+    rt.stateDuration = Math.max(rt.stateDuration, 5 + Math.hypot(point.x - rt.agent.x, point.z - rt.agent.z) * 2);
+    rt.sleepy = false;
+    rt.expression = 'normal';
+    // 长距离赴水/赴眠起步时轻提示一次，让玩家提前看懂它正往小溪或树荫走。
+    if ((intent === 'drink' || intent === 'nap')
+      && Math.hypot(point.x - rt.agent.x, point.z - rt.agent.z) > 4) {
+      this.emitAboveSheep(rt.agent, intent === 'drink' ? 'drink' : 'zzz', intent === 'drink' ? 0.72 : 0.62);
+    }
+    return true;
+  }
+
+  private isActivityPoint(x: number, z: number, obstacles: ReadonlyArray<CircleObstacle>): boolean {
+    return this.field.isInsidePasture(x, z, 1.05)
+      && this.field.getGroundHeight(x, z) > this.field.waterLevel
+      && this.field.getBiomeAt(x, z) !== 'stream'
+      && this.field.getHedgeMask(x, z) < 0.45
+      && this.bridgeHeightSampler?.(x, z) == null
+      && obstacles.every(obstacle => queryObstacle(x, z, obstacle).dist >= 0.38);
+  }
+
+  private isClearSegment(from: PasturePoint, to: PasturePoint, obstacles: ReadonlyArray<CircleObstacle>): boolean {
+    const steps = Math.ceil(Math.hypot(to.x - from.x, to.z - from.z) / 0.15);
+    for (let i = 1; i <= steps; i++) {
+      const x = THREE.MathUtils.lerp(from.x, to.x, i / steps);
+      const z = THREE.MathUtils.lerp(from.z, to.z, i / steps);
+      if (!this.field.isInsidePasture(x, z) || this.field.getBiomeAt(x, z) === 'stream'
+        || this.field.getHedgeMask(x, z) >= 0.45
+        || obstacles.some(obstacle => queryObstacle(x, z, obstacle).dist < 0.12)) return false;
+    }
+    return true;
+  }
+
+  private emitAboveSheep(agent: SheepAgent, kind: SheepEmoteKind, height: number, forward = 0): void {
+    // 被拎起/撸毛等外部接管期间保持纯净，不冒气泡。
+    if (agent.externalControl) return;
+    const scale = agent.mesh.root.scale.y;
+    this.emotes.emit(kind, agent.x + Math.sin(agent.yaw) * forward * scale,
+      agent.mesh.root.position.y + height * scale, agent.z + Math.cos(agent.yaw) * forward * scale);
+  }
+
+  /** 一个目标结束后，按“饱 → 渴 → 困 → 玩”的优先级挑选下一个持续需求。 */
   private chooseNext(rt: SheepRuntime): void {
-    const biome = this.field.getBiomeAt(rt.agent.x, rt.agent.z);
-    const roll = this.random();
-    if (roll < 0.34) this.enterIdle(rt);
-    else if (roll < 0.78 && (biome === 'meadow' || biome === 'wheat')) this.enterGraze(rt);
+    const a = rt.agent;
+    const p = a.physiology;
+    const prof = a.profile;
+    rt.goal = 'none';
+
+    // 同伴已经约好碰鼻头时，安静等候，别打断社交。
+    if (this.canApproachSocially(rt) && this.runtimes.some(peer =>
+      peer.pendingIntent === 'socialize' && peer.socialPartnerId === a.id && !peer.agent.externalControl
+      && Math.hypot(peer.agent.x - a.x, peer.agent.z - a.z) < 2.5)) {
+      this.enterIdle(rt);
+      rt.stateDuration = 1.2;
+      return;
+    }
+
+    const peerGrazing = this.runtimes.some(peer => peer !== rt && !peer.agent.externalControl
+      && peer.agent.state === 'graze' && Math.hypot(peer.agent.x - a.x, peer.agent.z - a.z) < 4);
+    const hungry = p.fullness <= prof.eatStart
+      || ((this.period === 'dawn' || this.period === 'dusk') && p.fullness <= prof.eatStart + 0.14)
+      || (peerGrazing && p.fullness <= prof.eatStart + 0.18);
+    if (hungry && this.beginMeal(rt)) return;
+
+    const thirsty = p.hydration <= prof.drinkStart
+      || (p.fullness > 0.78 && p.hydration <= prof.drinkStart + 0.16);
+    if (thirsty && this.hasWaterAccess() && this.beginHydrate(rt)) return;
+
+    const sleepy = p.energy <= prof.sleepStart
+      || (this.period === 'noon' && p.energy <= prof.sleepStart + 0.25 && p.fullness > 0.55)
+      || (this.nightFactor > 0.5 && p.fullness > 0.22);
+    if (sleepy && this.beginRest(rt)) return;
+
+    // 吃饱喝足精力充沛的自由时光。
+    rt.goal = 'none';
+    if (this.beginInspect(rt)) return;
+    if (this.beginSocialize(rt)) return;
+    if (this.random() < 0.45) this.enterIdle(rt);
     else this.enterWalk(rt);
+  }
+
+  /** 开饭：脚下方草够就原地开吃，否则奔向丰茂草地 / 同伴，吃饱才结束。 */
+  private beginMeal(rt: SheepRuntime): boolean {
+    const a = rt.agent;
+    const ecology = this.ecologyField;
+    const obstacles = this.obstacleProvider?.() ?? [];
+    rt.mealMoved = false;
+    rt.grazeSearchCooldown = 0;
+    const biome = this.field.getBiomeAt(a.x, a.z);
+    const onGrass = this.isActivityPoint(a.x, a.z, obstacles) && (biome === 'meadow' || biome === 'wheat');
+    const lush = ecology ? ecology.sample(a.x, a.z, a.id).grassLush : 1;
+    if (onGrass && lush >= 0.5) {
+      this.enterGraze(rt);
+      rt.goal = 'meal';
+      return true;
+    }
+    if (ecology) {
+      if (this.tryFollowCompanion(rt, 'graze')) { rt.goal = 'meal'; return true; }
+      if (this.tryEcologySpot(rt, ecology, 'graze', { forage: 1.2, avoidCrowd: 0.24 },
+        (x, z) => this.isForageSpot(ecology, x, z))) { rt.goal = 'meal'; return true; }
+    }
+    // 整片都短也留在原地啃，绝不饿着发呆。
+    if (onGrass) {
+      this.enterGraze(rt);
+      rt.goal = 'meal';
+      return true;
+    }
+    return false;
+  }
+
+  /** 口渴：已到溪边就低头慢啜，否则寻一处可达溪岸喝到解渴。 */
+  private beginHydrate(rt: SheepRuntime): boolean {
+    const a = rt.agent;
+    const ecology = this.ecologyField;
+    if (this.getSipPoint(a.x, a.z)
+      && this.isActivityPoint(a.x, a.z, this.obstacleProvider?.() ?? [])) {
+      this.beginDrink(rt);
+      return true;
+    }
+    if (ecology && this.tryEcologySpot(rt, ecology, 'drink', { moisture: 1, avoidCrowd: 0.15 },
+      (x, z) => this.getSipPoint(x, z) !== null)) { rt.goal = 'hydrate'; return true; }
+    const bank = this.findNearbyBank(rt);
+    if (bank && this.startActivityWalk(rt, bank, 'drink')) { rt.goal = 'hydrate'; return true; }
+    return false;
+  }
+
+  /** 没有生态场时，就近找个能够到溪水的岸边落点。 */
+  private findNearbyBank(rt: SheepRuntime): PasturePoint | null {
+    const a = rt.agent;
+    const obstacles = this.obstacleProvider?.() ?? [];
+    for (let i = 0; i < 48; i++) {
+      const angle = this.random() * TAU;
+      const dist = 0.8 + this.random() * 12;
+      const x = a.x + Math.cos(angle) * dist;
+      const z = a.z + Math.sin(angle) * dist;
+      if (!this.isActivityPoint(x, z, obstacles)) continue;
+      if (this.getSipPoint(x, z)) return { x, z };
+    }
+    return null;
+  }
+
+  /** 困了 / 正午避暑 / 夜晚怕黑：去庇护处或同伴身旁睡到真正睡醒。 */
+  private beginRest(rt: SheepRuntime): boolean {
+    const a = rt.agent;
+    const ecology = this.ecologyField;
+    const obstacles = this.obstacleProvider?.() ?? [];
+    const canStand = this.isActivityPoint(a.x, a.z, obstacles);
+    const shelter = ecology ? ecology.sample(a.x, a.z, a.id).shelter : 0;
+    if (canStand && (shelter >= 0.3 || this.nightFactor > 0.55)) {
+      this.beginNap(rt);
+      return true;
+    }
+    if (this.tryFollowCompanion(rt, 'nap')) { rt.goal = 'rest'; return true; }
+    if (ecology && this.tryEcologySpot(rt, ecology, 'nap',
+      { shelter: 1.45, enclosure: 0.42, avoidCrowd: 0.18 })) { rt.goal = 'rest'; return true; }
+    if (canStand) { this.beginNap(rt); return true; }
+    return false;
+  }
+
+  private beginDrink(rt: SheepRuntime): void {
+    // 28s 仅作极端防卡死上限，正常 7~10s 喝满自动离开。
+    this.beginActivity(rt, 'drink', 28);
+    rt.goal = 'hydrate';
+    rt.sipTimer = 0.9;
+    this.emitAboveSheep(rt.agent, 'drink', 0.72);
+    rt.emoteCooldown = 2.6;
+  }
+
+  private beginNap(rt: SheepRuntime): void {
+    const a = rt.agent;
+    const comfort = (1 - getTraitById(a.traitId).baseActivity + this.nightFactor) / 2;
+    this.beginActivity(rt, 'nap', 34 + 4 * comfort);
+    rt.goal = 'rest';
+    rt.nightStayTimer = 0;
+    this.emitAboveSheep(a, 'zzz', 0.62);
+    rt.emoteCooldown = 2.6;
+  }
+
+  /** 新奇热点围观 4~6s。 */
+  private beginInspect(rt: SheepRuntime): boolean {
+    const ecology = this.ecologyField;
+    if (!ecology) return false;
+    const a = rt.agent;
+    const novelty = ecology.getDynamicNoveltySpots()
+      .map(spot => ({ spot, appeal: spot.strength - 0.045 * Math.hypot(a.x - spot.x, a.z - spot.z) }))
+      .filter(({ appeal }) => appeal > 0.12)
+      .sort((first, second) => second.appeal - first.appeal);
+    for (const { spot } of novelty.slice(0, 3)) {
+      if (this.tryEcologySpot(rt, ecology, 'inspect', { novelty: 0.8, avoidCrowd: 0.19 },
+        (x, z) => {
+          const distance = Math.hypot(x - spot.x, z - spot.z);
+          return distance >= 0.75 && distance <= 2.5;
+        })) {
+        rt.inspectTarget = spot;
+        rt.goal = 'inspect';
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 闲适同伴碰鼻头 4.5~6.5s。 */
+  private beginSocialize(rt: SheepRuntime): boolean {
+    const a = rt.agent;
+    if (a.physiology.social > a.profile.socialStart + 0.15 || !this.canApproachSocially(rt)) return false;
+    const peers = this.getSocialPeers(rt);
+    if (!peers.length || !this.tryPlanSocialize(rt, peers)) return false;
+    rt.goal = 'socialize';
+    return true;
+  }
+
+  /**
+   * 脚下草被啃短但还没吃饱：保持 meal 目标，就近挪步到丰茂草地 / 麦田接着吃，
+   * 直到真正吃饱；整片都短时留在原地啃短草茬，绝不饿死或报错。
+   */
+  private continueGrazingNearby(rt: SheepRuntime): boolean {
+    const a = rt.agent;
+    const ecology = this.ecologyField;
+    if (!ecology) return false;
+    const obstacles = this.obstacleProvider?.() ?? [];
+    for (const [minDist, maxDist, lushMin] of [[1.1, 3.8, 0.52], [0.8, 13, 0.46]] as const) {
+      const candidates: Array<{ x: number; z: number; lush: number }> = [];
+      for (let i = 0; i < 26; i++) {
+        const angle = this.random() * TAU;
+        const dist = minDist + this.random() * (maxDist - minDist);
+        const x = a.x + Math.cos(angle) * dist;
+        const z = a.z + Math.sin(angle) * dist;
+        if (!this.isActivityPoint(x, z, obstacles)) continue;
+        const lush = ecology.sample(x, z).grassLush;
+        if (lush >= lushMin) candidates.push({ x, z, lush });
+      }
+      candidates.sort((first, second) => second.lush - first.lush);
+      for (const candidate of candidates) {
+        if (!this.startActivityWalk(rt, { x: candidate.x, z: candidate.z }, 'graze')) continue;
+        rt.goal = 'meal';
+        rt.mealMoved = true;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** 实时刷新中文原因文本，供开发期生态属性观察面板直接展示。 */
+  private refreshReason(rt: SheepRuntime): void {
+    const a = rt.agent;
+    const p = a.physiology;
+    const prof = a.profile;
+    switch (a.state) {
+      case 'graze':
+        rt.reason = p.fullness < prof.eatStart
+          ? '肚子饿了 · 正在吃草'
+          : rt.mealMoved ? '脚下草短了 · 挪步吃旁边' : '悠闲啃嫩草 · 攒反刍';
+        break;
+      case 'walk':
+      case 'wade':
+        if (rt.goal === 'meal') rt.reason = rt.mealMoved ? '脚下草短了 · 挪步吃旁边' : '肚子饿了 · 去找丰茂草地';
+        else if (rt.goal === 'hydrate') rt.reason = '吃饱口渴 · 去溪边喝水';
+        else if (rt.goal === 'rest') {
+          rt.reason = this.period === 'noon' ? '正午避暑 · 去树荫反刍'
+            : this.nightFactor > 0.55 ? '入夜怕黑 · 灯下抱团睡' : '吃饱犯困 · 找窝打盹';
+        } else if (rt.goal === 'bell') rt.reason = '摇铃集合 · 开心赴约';
+        else rt.reason = '惬意散步 · 看看牧场';
+        break;
+      case 'drink': rt.reason = '溪边低头慢啜 · 慢慢解渴'; break;
+      case 'nap':
+        rt.reason = this.nightFactor > 0.55 ? '入夜怕黑 · 灯下抱团睡'
+          : this.period === 'noon' ? '正午避暑 · 树荫反刍'
+            : p.rumination > 0.2 ? '吃饱犯困 · 趴卧反刍长毛' : '暖阳下打盹 · 养足精神';
+        break;
+      case 'socialize': rt.reason = '碰到同伴 · 碰鼻头打招呼'; break;
+      case 'inspect': rt.reason = '好奇围观 · 新摆件真好玩'; break;
+      case 'hop': rt.reason = rt.goal === 'bell' ? '摇铃集合 · 开心赴约'
+        : a.woolGrowth >= 0.98 ? '毛儿蓬松 · 开心小跳' : '精神不错 · 轻快跳一步'; break;
+      default: rt.reason = '静静发呆 · 享受牧场时光'; break;
+    }
+  }
+
+  private tryEcologySpot(
+    rt: SheepRuntime, ecology: EcologyField, activity: EcologyActivity, weights: EcologyQueryWeights,
+    predicate?: (x: number, z: number) => boolean, intent: SheepIntent = activity,
+  ): boolean {
+    const a = rt.agent;
+    const obstacles = this.obstacleProvider?.() ?? [];
+    const anchor = rt.bellAnchor;
+    // 摇铃留驻期先只在铃铛周边 4.5m 选点；实在找不到再放开全岛，绝不把小羊卡住。
+    for (const limited of (anchor ? [true, false] : [false])) {
+      const rejected: PasturePoint[] = [];
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const spot = ecology.findBestSpot(a.x, a.z, weights, {
+          excludeSheepId: a.id,
+          maxDist: activity === 'drink' ? 26 : 13,
+          requireDry: true,
+          nearWaterBank: activity === 'drink',
+          random: this.random,
+          predicate: (x, z) => this.isActivityPoint(x, z, obstacles)
+            && rejected.every(other => Math.hypot(x - other.x, z - other.z) > 0.9)
+            && (!predicate || predicate(x, z))
+            && (!limited || this.withinBellAnchor(anchor, x, z)),
+        });
+        if (!spot) break;
+        if (this.startActivityWalk(rt, spot, intent)) return true;
+        rejected.push(spot);
+      }
+    }
+    return false;
+  }
+
+  private isForageSpot(ecology: EcologyField, x: number, z: number): boolean {
+    const biome = this.field.getBiomeAt(x, z);
+    return (biome === 'meadow' || biome === 'wheat') && ecology.sample(x, z).grassLush >= 0.45;
+  }
+
+  /** 摇铃留驻期内选点优先贴近铃铛 4.5m 的新草坡/小院；无锚点时不限制。 */
+  private withinBellAnchor(anchor: { x: number; z: number } | null, x: number, z: number, radius = 4.5): boolean {
+    return !anchor || Math.hypot(x - anchor.x, z - anchor.z) <= radius;
+  }
+
+  private tryFollowCompanion(rt: SheepRuntime, intent: 'none' | 'graze' | 'nap'): boolean {
+    const a = rt.agent;
+    const ecology = this.ecologyField;
+    if (!ecology) return false;
+    if (intent === 'none') {
+      // 原有散步跟屁虫行为（幼羊 / 粘人性格）保持不变。
+      if ((a.lifeStage !== 'lamb' && a.traitId !== 'clingy') || a.needs.social <= 0.35
+        || this.random() >= 0.7) return false;
+    } else {
+      // 真实羊群效应：所有成年羊也会跟群吃草 / 抱团打盹，夜晚抱团更积极。
+      const chance = intent === 'graze' ? 0.55 : (this.period === 'night' ? 0.8 : 0.68);
+      if (this.random() >= chance) return false;
+    }
+    const companions = this.runtimes
+      .filter(peer => peer !== rt && !peer.agent.externalControl
+        && (intent === 'none' || peer.agent.state === intent))
+      .map(peer => ({ peer: peer.agent, distance: Math.hypot(peer.agent.x - a.x, peer.agent.z - a.z) }))
+      .filter(({ distance }) => distance > 0.4 && distance <= (intent === 'none' ? 7 : 6.5))
+      .sort((first, second) => first.distance - second.distance);
+    const obstacles = this.obstacleProvider?.() ?? [];
+    for (const { peer } of companions) {
+      const bearing = Math.atan2(a.x - peer.x, a.z - peer.z);
+      for (const offset of [0.65, -0.65, 1.6, -1.6]) {
+        const distance = intent === 'none' ? 1 + this.random() * 0.8 : 1 + this.random();
+        const x = peer.x + Math.sin(bearing + offset) * distance;
+        const z = peer.z + Math.cos(bearing + offset) * distance;
+        if (!this.isActivityPoint(x, z, obstacles)) continue;
+        if (intent === 'graze' && !this.isForageSpot(ecology, x, z)) continue;
+        if (intent === 'nap' && (peer.state !== 'nap' || ecology.sample(x, z).shelter < 0.18)) continue;
+        if (!this.withinBellAnchor(rt.bellAnchor, x, z)) continue;
+        if (this.startActivityWalk(rt, { x, z }, intent)) return true;
+      }
+    }
+    return false;
+  }
+
+  private getSocialPeers(rt: SheepRuntime): Array<{ peer: SheepRuntime; distance: number }> {
+    const a = rt.agent;
+    const reserved = new Set(this.runtimes
+      .filter(peer => peer !== rt && peer.pendingIntent === 'socialize' && !peer.agent.externalControl)
+      .map(peer => peer.socialPartnerId));
+    return this.runtimes
+      .filter(peer => peer !== rt && !reserved.has(peer.agent.id) && this.canApproachSocially(peer))
+      .map(peer => ({ peer, distance: Math.hypot(peer.agent.x - a.x, peer.agent.z - a.z) }))
+      .filter(({ distance }) => distance > 0.05 && distance <= 5)
+      .sort((first, second) => first.distance - second.distance);
+  }
+
+  private tryPlanSocialize(rt: SheepRuntime, peers: ReadonlyArray<{ peer: SheepRuntime; distance: number }>): boolean {
+    const a = rt.agent;
+    const obstacles = this.obstacleProvider?.() ?? [];
+    for (const { peer, distance } of peers) {
+      const b = peer.agent;
+      const x = b.x + (a.x - b.x) / distance * 0.78;
+      const z = b.z + (a.z - b.z) / distance * 0.78;
+      if (!this.isActivityPoint(x, z, obstacles) || !this.isClearSegment({ x, z }, b, obstacles)) continue;
+      if (this.startActivityWalk(rt, { x, z }, 'socialize')) {
+        rt.socialPartnerId = b.id;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private canApproachSocially(rt: SheepRuntime): boolean {
+    const a = rt.agent;
+    return !a.externalControl && (a.state === 'idle' || a.state === 'graze');
+  }
+
+  private finishActivityWalk(rt: SheepRuntime): boolean {
+    const a = rt.agent;
+    const { pendingIntent: intent, socialPartnerId, inspectTarget } = rt;
+    const ecology = this.ecologyField;
+    if (intent === 'bell') {
+      rt.goal = 'bell';
+      this.enterHop(rt);
+      return true;
+    }
+    if (intent === 'none' || !ecology) return false;
+    if (!this.isActivityPoint(a.x, a.z, this.obstacleProvider?.() ?? [])) return false;
+    if (intent === 'graze') {
+      if (!this.isForageSpot(ecology, a.x, a.z)) return false;
+      this.enterGraze(rt);
+      return true;
+    }
+    if (intent === 'drink' && !this.getSipPoint(a.x, a.z)) return false;
+    if (intent === 'inspect' && !inspectTarget) return false;
+    if (intent === 'socialize') {
+      const peer = this.runtimes.find(other => other.agent.id === socialPartnerId);
+      if (!peer || !this.canApproachSocially(peer)) return false;
+      const b = peer.agent;
+      const distance = Math.hypot(a.x - b.x, a.z - b.z);
+      if (distance < 0.62 || distance > 0.95 || !this.isClearSegment(a, b, this.obstacleProvider?.() ?? [])) return false;
+      const duration = 4.5 + this.random() * 2.0;
+      this.beginActivity(rt, 'socialize', duration);
+      this.beginActivity(peer, 'socialize', duration);
+      rt.goal = 'socialize';
+      peer.goal = 'socialize';
+      rt.socialPartnerId = b.id;
+      peer.socialPartnerId = a.id;
+      // 碰鼻头社交：两羊各冒一颗暖粉爱心。
+      this.emitAboveSheep(a, 'social', 0.78);
+      this.emitAboveSheep(b, 'social', 0.78);
+      return true;
+    }
+
+    if (intent === 'drink') {
+      this.beginDrink(rt);
+    } else if (intent === 'nap') {
+      this.beginNap(rt);
+    } else {
+      this.beginActivity(rt, 'inspect', 4 + this.random() * 2);
+      rt.goal = 'inspect';
+      rt.inspectTarget = inspectTarget;
+      this.emitAboveSheep(a, 'inspect', 0.78);
+      rt.emoteCooldown = 0;
+    }
+    return true;
+  }
+
+  private beginActivity(rt: SheepRuntime, state: 'drink' | 'nap' | 'socialize' | 'inspect', duration: number): void {
+    this.clearIntent(rt);
+    rt.agent.state = state;
+    rt.stateTime = 0;
+    rt.stateDuration = duration;
+    rt.sleepy = state === 'nap';
+    rt.expression = state === 'nap' ? 'sleepy' : state === 'socialize' ? 'happy' : 'normal';
+  }
+
+  private getSipPoint(x: number, z: number): PasturePoint | null {
+    const center = this.field.getStreamCenterX(z);
+    const direction = Math.sign(center - x);
+    for (const reach of [0.38, 0.54, 0.72, 0.92]) {
+      const sip = { x: x + reach * direction, z };
+      if (this.field.getBiomeAt(sip.x, sip.z) === 'stream'
+        && this.bridgeHeightSampler?.(sip.x, sip.z) == null) return sip;
+    }
+    return null;
   }
 
   /** 若目标点与任一实体障碍重叠（精确表面距离 < pad），则跳过该候选点。 */
@@ -812,16 +1745,33 @@ export class SheepFlock {
    * 设置散步目标：优先使用 2D 网格 A* 寻路（自动穿过小木门、绕开围栏、优先走小木桥）；
    * 若目标被完全封闭围栏隔绝不可达则返回 false，供调用方换选可达目标。
    */
-  private setWalkTarget(rt: SheepRuntime, tx: number, tz: number, allowDirectWade = false): boolean {
+  private setWalkTarget(
+    rt: SheepRuntime, tx: number, tz: number, allowDirectWade = false, preferBridge = false,
+  ): boolean {
+    const a = rt.agent;
+    const nav = this.navGrid;
+    let path = nav && !allowDirectWade
+      ? nav.findPath(a.x, a.z, tx, tz)
+      : undefined;
+    if (path === null || path?.length === 0) return false;
+    if (path && nav && preferBridge) {
+      const bridge = this.bridgeWaypointsProvider?.();
+      const startSide = a.x - this.field.getStreamCenterX(a.z);
+      const endSide = tx - this.field.getStreamCenterX(tz);
+      if (bridge?.ready && startSide * endSide < -0.15) {
+        const entry = startSide > 0 ? bridge.east : bridge.west;
+        const exit = startSide > 0 ? bridge.west : bridge.east;
+        const approach = nav.findPath(a.x, a.z, entry.x, entry.z);
+        const deck = nav.findPath(entry.x, entry.z, exit.x, exit.z);
+        const departure = nav.findPath(exit.x, exit.z, tx, tz);
+        if (approach && deck && departure) path = [...approach, ...deck, ...departure];
+      }
+    }
     rt.waypoints.length = 0;
     rt.stuckTimer = 0;
     rt.progressX = rt.agent.x;
     rt.progressZ = rt.agent.z;
-    const a = rt.agent;
-
-    if (this.navGrid && !allowDirectWade) {
-      const path = this.navGrid.findPath(a.x, a.z, tx, tz);
-      if (!path || path.length === 0) return false;
+    if (path) {
       for (const p of path) rt.waypoints.push({ x: p.x, z: p.z });
       const first = rt.waypoints.shift()!;
       rt.targetX = first.x;
@@ -857,17 +1807,24 @@ export class SheepFlock {
   /** 选 2.2~5.5 外且避开树篱的可达散步目标；夜晚优先凑向暖光路灯，性格契合时偏向偏好区域。 */
   private planWalkTarget(rt: SheepRuntime): void {
     const a = rt.agent;
-    if (this.tryPlanLanternWalk(rt)) return;
-    if (this.random() < 0.45 && this.tryPlanTraitWalk(rt)) return;
-    for (let i = 0; i < 40; i++) {
-      const angle = this.random() * TAU;
-      const dist = 2.0 + this.random() * 3.5;
-      const tx = a.x + Math.cos(angle) * dist;
-      const tz = a.z + Math.sin(angle) * dist;
-      if (!this.field.isInsidePasture(tx, tz, 1.2)) continue;
-      if (this.field.getHedgeMask(tx, tz) >= 0.45) continue;
-      if (this.isBlockedByObstacle(tx, tz)) continue;
-      if (this.setWalkTarget(rt, tx, tz)) return;
+    const anchor = rt.bellAnchor;
+    // 摇铃留驻期不往远处路灯/性格偏好区跑，先只在铃铛 4.5m 内散步，找不到再放开全岛。
+    if (!anchor) {
+      if (this.tryPlanLanternWalk(rt)) return;
+      if (this.random() < 0.45 && this.tryPlanTraitWalk(rt)) return;
+    }
+    for (const limited of (anchor ? [true, false] : [false])) {
+      for (let i = 0; i < 40; i++) {
+        const angle = this.random() * TAU;
+        const dist = 2.0 + this.random() * 3.5;
+        const tx = a.x + Math.cos(angle) * dist;
+        const tz = a.z + Math.sin(angle) * dist;
+        if (limited && !this.withinBellAnchor(anchor, tx, tz)) continue;
+        if (!this.field.isInsidePasture(tx, tz, 1.2)) continue;
+        if (this.field.getHedgeMask(tx, tz) >= 0.45) continue;
+        if (this.isBlockedByObstacle(tx, tz)) continue;
+        if (this.setWalkTarget(rt, tx, tz)) return;
+      }
     }
     // 兜底：若身处小围栏内，在身边较近范围找可达点散步，避免原地顶墙
     for (let i = 0; i < 16; i++) {
@@ -924,8 +1881,7 @@ export class SheepFlock {
       if (this.field.getHedgeMask(tx, tz) >= 0.45) continue;
       if (this.field.getStreamDistance(tx, tz) <= 0.8) continue;
       if (this.isBlockedByObstacle(tx, tz)) continue;
-      this.setWalkTarget(rt, tx, tz);
-      return true;
+      if (this.setWalkTarget(rt, tx, tz)) return true;
     }
     return false;
   }
@@ -946,8 +1902,7 @@ export class SheepFlock {
       if (this.field.getStreamDistance(tx, tz) <= 0.8) continue;
       if (!predicate(tx, tz)) continue;
       if (this.isBlockedByObstacle(tx, tz)) continue;
-      this.setWalkTarget(rt, tx, tz);
-      return true;
+      if (this.setWalkTarget(rt, tx, tz)) return true;
     }
     return false;
   }
@@ -972,8 +1927,7 @@ export class SheepFlock {
       if (this.field.getHedgeMask(tx, tz) >= 0.45) continue;
       if (this.field.getStreamDistance(tx, tz) <= 0.85) continue;
       if (this.isBlockedByObstacle(tx, tz)) continue;
-      this.setWalkTarget(rt, tx, tz);
-      return true;
+      if (this.setWalkTarget(rt, tx, tz)) return true;
     }
     return false;
   }
@@ -1075,12 +2029,95 @@ export class SheepFlock {
     return false;
   }
 
+  /**
+   * 每帧推进真实生理闭环（外部接管期间冻结）。返回值表示当前吃草地是否
+   * “脚下草已被啃短、但还没吃饱”，供挪步续吃逻辑使用。
+   */
+  private updatePhysiology(rt: SheepRuntime, dt: number): boolean {
+    const a = rt.agent;
+    const p = a.physiology;
+    const prof = a.profile;
+    const state = a.state;
+    const ecology = this.ecologyField;
+    const sample = ecology ? ecology.sample(a.x, a.z, a.id) : null;
+    const grassLush = sample?.grassLush ?? 1;
+
+    // 饱腹度：走动耗得多、睡眠耗得少；吃草则从脚下草地真实进食并攒反刍草料。
+    if (state === 'graze') {
+      const intake = 0.042 * (0.45 + 0.55 * grassLush);
+      p.fullness = clamp(p.fullness + intake * dt, 0, 1);
+      p.rumination = clamp(p.rumination + intake * 0.85 * dt, 0, 1);
+      ecology?.consumeForage(a.x, a.z, dt * 0.48);
+      // 一阶无小溪时，鲜草露水顺带解渴。
+      if (!this.hasWaterAccess()) p.hydration = clamp(p.hydration + 0.022 * dt, 0, 1);
+    } else {
+      const activity = state === 'walk' || state === 'wade' || state === 'hop' ? 1.25
+        : state === 'nap' ? 0.55 : 1;
+      p.fullness = clamp(p.fullness - dt * 0.0052 * prof.metabolism * activity, 0, 1);
+    }
+
+    // 水分：吃干草与正午暴晒最易口渴，溪边低头慢啜稳稳补满。
+    if (state === 'drink') {
+      p.hydration = clamp(p.hydration + 0.072 * dt, 0, 1);
+    } else {
+      const rate = 0.0038 + (state === 'graze' ? 0.0075 : 0)
+        + (this.period === 'noon' ? 0.0025 * prof.sunHeatSensitivity : 0);
+      p.hydration = clamp(p.hydration - dt * rate, 0, 1);
+    }
+
+    // 精力：正午怕晒、夜晚怕黑消耗更快；刚吃饱且反刍草料充足时犯困加速。
+    if (state === 'nap') {
+      const shelter = sample?.shelter ?? 0;
+      p.energy = clamp(p.energy + dt * 0.024 * (1 + 0.45 * shelter), 0, 1);
+      if (p.rumination > 0.01) {
+        const digested = Math.min(p.rumination, dt * 0.032);
+        p.rumination -= digested;
+        a.woolGrowth = clamp(a.woolGrowth + digested * 0.65, 0, 1);
+        a.mesh.setWoolGrowth(a.woolGrowth);
+      }
+    } else {
+      const periodFactor = this.period === 'noon' ? 1.25 * prof.sunHeatSensitivity
+        : this.period === 'night' ? 1.45 * prof.darkFearSensitivity : 0.85;
+      let rate = 0.0040 * prof.metabolism * periodFactor;
+      if (p.fullness > 0.78 && p.rumination > 0.35) rate += 0.0035;
+      p.energy = clamp(p.energy - dt * rate, 0, 1);
+    }
+
+    // 社交：独处变闷，身旁同伴一起吃 / 睡缓慢回温，碰鼻头与围观回温最快。
+    const hasCompany = this.runtimes.some(peer => peer !== rt && !peer.agent.externalControl
+      && Math.hypot(peer.agent.x - a.x, peer.agent.z - a.z) <= 2.5
+      && (peer.agent.state === 'graze' || peer.agent.state === 'nap' || peer.agent.state === 'idle'));
+    let socialDelta = hasCompany ? 0.003 : -0.0045;
+    if (state === 'socialize' || state === 'inspect') socialDelta = 0.095;
+    p.social = clamp(p.social + dt * socialDelta, 0, 1);
+
+    syncNeeds(a);
+    return state === 'graze' && rt.stateTime > 2.0
+      && grassLush < 0.37 && p.fullness < prof.eatFull;
+  }
+
+  private facePoint(agent: SheepAgent, point: PasturePoint, dt: number): void {
+    const yaw = Math.atan2(point.x - agent.x, point.z - agent.z);
+    agent.yaw += angleDelta(agent.yaw, yaw) * (1 - Math.exp(-6 * dt));
+  }
+
   private updateAgent(rt: SheepRuntime, dt: number, elapsed: number): void {
     const a = rt.agent;
 
     this.accumulateEnvironment(rt, dt);
 
+    if (rt.bellAnchor) {
+      rt.bellAnchor.ttl -= dt;
+      if (rt.bellAnchor.ttl <= 0) rt.bellAnchor = null;
+    }
+
     if (a.externalControl) {
+      if (a.state === 'nap') {
+        rt.goal = 'none';
+        this.enterIdle(rt);
+      }
+      rt.lieDown = approach(rt.lieDown, 0, 9, dt);
+      a.mesh.setInteractionLieDown(rt.lieDown);
       // 交互接管期间完全交出位置与姿态控制权，由交互控制器驱动。
       return;
     }
@@ -1107,6 +2144,7 @@ export class SheepFlock {
     }
 
     rt.stateTime += dt;
+    const depletedForage = this.updatePhysiology(rt, dt);
 
     let moveX = 0;
     let moveZ = 0;
@@ -1139,23 +2177,37 @@ export class SheepFlock {
         break;
       }
       case 'graze': {
+        // 吃草本身保留轻度即时长毛，大量长毛来自后续趴卧反刍。
         const previous = a.woolGrowth;
-        a.woolGrowth = Math.min(1, a.woolGrowth + 0.045 * dt);
+        a.woolGrowth = Math.min(1, a.woolGrowth + 0.016 * dt);
         if (a.woolGrowth !== previous) a.mesh.setWoolGrowth(a.woolGrowth);
+        rt.grazeSearchCooldown = Math.max(0, rt.grazeSearchCooldown - dt);
+        // 吃草期间每隔 3.8s 轻柔再冒一次草芽气泡。
+        rt.emoteCooldown -= dt;
+        if (rt.emoteCooldown <= 0) {
+          rt.emoteCooldown += 3.8;
+          this.emitAboveSheep(a, 'graze', 0.78);
+        }
         headPitchTarget = 0.56 + 0.06 * Math.sin(elapsed * 5.5 + a.id);
         tailWagTarget = 0.22;
         earBounceTarget = 0.06;
         tremble = 0.3;
         rt.expression = 'normal';
-        if (previous < 0.98 && a.woolGrowth >= 0.98) {
-          if (this.random() < 0.75) {
+        if (a.physiology.fullness >= a.profile.eatFull) {
+          // 真正吃饱，才结束这顿饭。
+          rt.goal = 'none';
+          if (a.woolGrowth >= 0.98 && this.random() < 0.75) {
             this.enterHop(rt);
             squashTarget = 0.84;
             rt.expression = 'normal';
-          } else if (rt.stateTime >= rt.stateDuration) {
+          } else {
             this.chooseNext(rt);
           }
+        } else if (depletedForage && rt.grazeSearchCooldown <= 0) {
+          // 没吃饱但草被啃短：不放弃进餐目标，挪步到旁边丰茂草地接着吃。
+          if (!this.continueGrazingNearby(rt)) rt.grazeSearchCooldown = 1.5;
         } else if (rt.stateTime >= rt.stateDuration) {
+          rt.goal = 'none';
           this.chooseNext(rt);
         }
         break;
@@ -1169,11 +2221,17 @@ export class SheepFlock {
         const wading = a.state === 'wade';
         // baseActivity 微调散步速度：活泼的小羊脚步更轻快，慢吞吞的更悠闲。
         const activity = getTraitById(a.traitId).baseActivity;
-        const speed = (0.72 + (1 - rt.personality) * 0.23) * (0.92 + 0.16 * activity);
-        poseWalkSpeed = 0.85;
+        const urgency = rt.bellUrgency ? 1.22 : 1;
+        const speed = (0.72 + (1 - rt.personality) * 0.23) * (0.92 + 0.16 * activity) * urgency;
+        poseWalkSpeed = 0.85 * urgency;
         tailWagTarget = wading ? 1.2 : 0.6;
         earBounceTarget = wading ? 0.35 : 0.12;
         headPitchTarget = wading ? 0.1 : 0.06;
+        if (rt.bellUrgency && rt.emoteCooldown > 0) {
+          rt.emoteCooldown -= dt;
+          headPitchTarget = -0.22;
+          earBounceTarget = 0.75;
+        }
         lift = wading ? 0.014 * (0.5 + 0.5 * Math.sin(rt.walkCycle * 2)) : 0;
         rt.expression = 'normal';
 
@@ -1275,10 +2333,15 @@ export class SheepFlock {
           rt.stuckTimer += dt;
         }
 
-        if (rt.stuckTimer >= 0.75) {
+        const arrivalRadius = rt.pendingIntent === 'none' ? 0.28 : 0.38;
+        if (rt.pendingIntent !== 'none' && rt.waypoints.length === 0 && dist < arrivalRadius) {
+          moveX = moveZ = 0;
+          if (!this.finishActivityWalk(rt)) this.enterWalk(rt);
+        } else if (rt.stuckTimer >= (rt.goal !== 'none' ? 1.8 : 0.75)) {
           rt.waypoints.length = 0;
           rt.stuckTimer = 0;
-          this.chooseNext(rt);
+          if (rt.pendingIntent === 'none') this.chooseNext(rt);
+          else this.enterWalk(rt);
         } else if (dist < 0.32 && rt.waypoints.length > 0) {
           // 平滑衔接下一个过桥路点，不在桥中央停下或改道。
           const next = rt.waypoints.shift()!;
@@ -1289,8 +2352,9 @@ export class SheepFlock {
           rt.stuckTimer = 0;
           rt.progressX = a.x;
           rt.progressZ = a.z;
-        } else if (rt.stateTime >= rt.stateDuration || dist < 0.28) {
-          this.chooseNext(rt);
+        } else if (rt.stateTime >= rt.stateDuration || dist < arrivalRadius) {
+          if (rt.pendingIntent === 'none') this.chooseNext(rt);
+          else this.enterWalk(rt);
         }
         break;
       }
@@ -1329,6 +2393,89 @@ export class SheepFlock {
         if (t >= rt.stateDuration) this.chooseNext(rt);
         break;
       }
+      case 'drink': {
+        const sip = this.getSipPoint(a.x, a.z);
+        const p = a.physiology;
+        // 解渴了才离开溪边；28s 仅作极端防卡死兜底。
+        if (!sip || p.hydration >= a.profile.drinkFull || rt.stateTime >= rt.stateDuration) {
+          if (p.hydration >= a.profile.drinkFull) rt.goal = 'none';
+          this.chooseNext(rt);
+          break;
+        }
+        this.facePoint(a, sip, dt);
+        headPitchTarget = 0.86 + Math.sin(elapsed * 5.2) * 0.08;
+        earBounceTarget = 0.15;
+        // 喝水期间每隔 2.6s 轻柔再冒一次水滴气泡。
+        rt.emoteCooldown -= dt;
+        if (rt.emoteCooldown <= 0) {
+          rt.emoteCooldown += 2.6;
+          this.emitAboveSheep(a, 'drink', 0.72);
+        }
+        rt.sipTimer -= dt;
+        if (rt.sipTimer <= 0) {
+          rt.sipTimer += 0.9;
+          this.waterSipHandler?.(sip.x, sip.z, 0.22);
+        }
+        break;
+      }
+      case 'nap': {
+        headPitchTarget = 0.23;
+        headRollTarget = 0.12;
+        tailWagTarget = 0;
+        rt.nightStayTimer = Math.max(0, rt.nightStayTimer - dt);
+        const p = a.physiology;
+        const prof = a.profile;
+        const isNight = this.period === 'night' || this.nightFactor > 0.55;
+        const wakeTarget = isNight ? Math.min(0.98, prof.sleepWake + 0.06) : prof.sleepWake;
+        let awake = p.energy >= wakeTarget;
+        if (awake && rt.nightStayTimer > 0) awake = false;
+        if (awake && !isNight && p.rumination > 0.2 && rt.stateTime < 12) awake = false;
+        if (awake && isNight && rt.stateTime < 22) awake = false;
+        if (awake || rt.stateTime >= rt.stateDuration) {
+          // 夜里只要还没饿到极低，醒来多半继续在灯下 / 小院安心续睡直到天亮。
+          if (isNight && p.fullness > 0.20 && rt.stateTime < rt.stateDuration && this.random() < 0.7) {
+            rt.nightStayTimer = 6 + this.random() * 4;
+            rt.stateTime = 0;
+            rt.goal = 'rest';
+          } else {
+            rt.goal = 'none';
+            this.chooseNext(rt);
+          }
+          break;
+        }
+        // 打盹期间每隔 2.6s 轻柔再冒一次 zZ 气泡。
+        rt.emoteCooldown -= dt;
+        if (rt.emoteCooldown <= 0) {
+          rt.emoteCooldown += 2.6;
+          this.emitAboveSheep(a, 'zzz', 0.62, 0.18);
+        }
+        break;
+      }
+      case 'socialize': {
+        const peer = this.agents.find(other => other.id === rt.socialPartnerId);
+        if (!peer || peer.externalControl || peer.state !== 'socialize' || rt.stateTime >= rt.stateDuration
+          || Math.hypot(peer.x - a.x, peer.z - a.z) > 1.15) {
+          this.chooseNext(rt);
+          break;
+        }
+        this.facePoint(a, peer, dt);
+        headPitchTarget = 0.17 + 0.12 * Math.sin(rt.stateTime * 3);
+        headRollTarget = 0.15 * Math.sin(rt.stateTime * 3) * (a.id < peer.id ? 1 : -1);
+        tailWagTarget = 1.45;
+        earBounceTarget = 0.22;
+        break;
+      }
+      case 'inspect': {
+        if (!rt.inspectTarget || rt.stateTime >= rt.stateDuration) {
+          this.chooseNext(rt);
+          break;
+        }
+        this.facePoint(a, rt.inspectTarget, dt);
+        headPitchTarget = -0.15;
+        headRollTarget = 0.19 * Math.sin(rt.stateTime * 2.8);
+        earBounceTarget = 0.23;
+        break;
+      }
     }
 
     // 羊间极克制防穿模兜底：每只羊无论在做什么都有稳重的地面分量，
@@ -1336,7 +2483,7 @@ export class SheepFlock {
     // 且静止站立的羊几乎纹丝不动，靠走路方主动礼貌减速绕行。
     let sepX = 0;
     let sepZ = 0;
-    const selfStationary = a.state === 'graze' || a.state === 'idle';
+    const selfStationary = isStationary(a.state);
     const selfMass = (a.lifeStage === 'lamb' ? 0.8 : 1.25) * (selfStationary ? 8.0 : 1.8);
     for (const other of this.runtimes) {
       if (other === rt) continue;
@@ -1345,7 +2492,7 @@ export class SheepFlock {
       const d = Math.hypot(dx, dz);
       const bodyDist = (a.lifeStage === 'lamb' || other.agent.lifeStage === 'lamb') ? 0.44 : 0.54;
       if (d > 0 && d < bodyDist) {
-        const otherStationary = other.agent.state === 'graze' || other.agent.state === 'idle';
+        const otherStationary = isStationary(other.agent.state);
         const otherMass = (other.agent.lifeStage === 'lamb' ? 0.8 : 1.25) * (otherStationary ? 8.0 : 1.8);
         const yieldRatio = otherMass / (selfMass + otherMass);
         const strength = ((bodyDist - d) * 1.45 * yieldRatio) / d;
@@ -1371,7 +2518,9 @@ export class SheepFlock {
       const d = Math.max(0.001, Math.hypot(a.x, a.z));
       pullX = (-a.x / d) * 1.35;
       pullZ = (-a.z / d) * 1.35;
-      if (!rt.wasOutside && (a.state === 'walk' || a.state === 'wade')) this.planWalkTarget(rt);
+      if (!rt.wasOutside && rt.pendingIntent === 'none' && (a.state === 'walk' || a.state === 'wade')) {
+        this.planWalkTarget(rt);
+      }
       rt.wasOutside = true;
     } else {
       rt.wasOutside = false;
@@ -1391,6 +2540,7 @@ export class SheepFlock {
     }
 
     rt.walkSpeed = approach(rt.walkSpeed, poseWalkSpeed, 7, dt);
+    rt.lieDown = approach(rt.lieDown, a.state === 'nap' ? 1 : 0, a.state === 'nap' ? 3.2 : 8, dt);
     rt.earBounce = approach(rt.earBounce, earBounceTarget, 9, dt);
     rt.tailWag = approach(rt.tailWag, tailWagTarget, 6, dt);
     rt.liftHeight = lift;
@@ -1409,6 +2559,7 @@ export class SheepFlock {
       : Math.max(this.field.getGroundHeight(a.x, a.z), this.field.waterLevel - 0.14);
     a.mesh.root.position.set(a.x, groundY, a.z);
     a.mesh.root.rotation.y = a.yaw;
+    this.refreshReason(rt);
     this.applyPose(rt, dt, elapsed);
   }
 
@@ -1435,6 +2586,7 @@ export class SheepFlock {
     p.inAirKick = rt.inAirKick;
     p.expression = rt.expression;
     p.woolTremble = rt.woolTremble;
+    p.lieDown = rt.lieDown;
     rt.agent.mesh.applyPose(p);
   }
 }

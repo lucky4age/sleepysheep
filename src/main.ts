@@ -23,6 +23,7 @@ import { FencePlacementController } from './interaction/fencePlacement';
 import { CornerControls } from './ui/cornerControls';
 import { BreedCodexPanel } from './ui/breedCodex';
 import { DebugConsole } from './ui/debugConsole';
+import { EcologyInspector } from './ui/ecologyInspector';
 import { ColliderDebugOverlay } from './ui/colliderDebugOverlay';
 import { PropToolbar } from './ui/propToolbar';
 import { SheepToolbar } from './ui/sheepToolbar';
@@ -56,6 +57,12 @@ import {
   type SavedDecoration,
   type SavedSheep,
 } from './systems/saveSystem';
+import {
+  ECOLOGY_BOUNDS,
+  EcologyField,
+  type EcologyFenceSegment,
+  type EcologySpot,
+} from './systems/ecologyField';
 
 const DEFAULT_SUN_DIRECTION = new THREE.Vector3(-13, 8.5, 6.5).normalize();
 
@@ -276,6 +283,8 @@ interface SheepDebug {
   isPostProcessing(): boolean;
   setShowColliders(enabled: boolean): void;
   isShowColliders(): boolean;
+  setShowEcologyInspector(enabled: boolean): void;
+  isShowEcologyInspector(): boolean;
   resetView(): void;
   setAllWoolGrowth(growth: number): void;
   getWoolCount(): number;
@@ -324,6 +333,14 @@ interface SheepDebug {
   removeFarmlandPlot: (id: string) => boolean;
   setFarmlandGrowth: (progress: number) => void;
   getFarmlands: () => ReturnType<PastureFarmland['exportSaveData']>;
+  /** 摇响第一座可见的小木铃铛并唤羊，返回被唤动的小羊数。 */
+  ringBell: () => number;
+  getEcologySummary: () => {
+    averageGrassLush: number;
+    sheep: ReturnType<typeof flock.getEcologySummary>;
+  };
+  sampleEcology: (x: number, z: number) => ReturnType<typeof ecologyField.sample>;
+  consumeGrass: (x: number, z: number, amount?: number) => number;
 }
 
 declare global {
@@ -395,6 +412,12 @@ const pastureCamera = new PastureCamera({
   aspect: Math.max(1, app.clientWidth) / Math.max(1, app.clientHeight),
   defaultDistance: initialStageConfig.defaultCameraDistance,
   minDistance: 3.2,
+  onUserPan: () => {
+    if (followedSheepId !== null) {
+      followedSheepId = null;
+      ecologyInspector?.refreshNow();
+    }
+  },
   maxDistance: 30,
   minElevationDeg: 8,
   panBounds: initialStageConfig.panBounds,
@@ -508,6 +531,7 @@ const initialDecorations: SavedDecoration[] = (() => {
     ];
   }
   const savedList = loadedSave.decorations ?? [];
+  let result: SavedDecoration[];
   // 西岸北部樱花林 + 南部开阔空地布景迁移：仅刷新西岸原生植物/河石（保留东岸布局与玩家全部自购装饰）。
   if (!savedList.some((d) => d.id === 'native-sakura-n1')) {
     const freshDefaults = createDefaultWorldProps(diorama.field);
@@ -516,9 +540,12 @@ const initialDecorations: SavedDecoration[] = (() => {
     const freshWest = freshDefaults.filter(
       (d) => d.id.startsWith('native-') && d.x < -4.2 && !existingIds.has(d.id),
     );
-    return [...keepSaved, ...freshWest];
+    result = [...keepSaved, ...freshWest];
+  } else {
+    result = savedList;
   }
-  return savedList;
+  // 牧场小木铃铛为 2 阶推车解锁道具；玩家已摆放或库存中的铃铛原样保留，不再为旧存档自动补塞。
+  return result;
 })();
 
 const decorations = new PastureDecorations(diorama.field, propFactory, initialDecorations);
@@ -616,6 +643,85 @@ const navGrid = new PastureNavGrid({
 
 flock.setObstacleProvider(getAllSolidObstacles);
 flock.setNavGrid(navGrid);
+
+// Step 2.4a：活生态感知场，桥接草海局部啃食贴图与小羊的 Utility AI / 饮水涟漪。
+const ecologyField = new EcologyField(diorama.field);
+props.setGrassLushMap(ecologyField.getGrassLushTexture(), ECOLOGY_BOUNDS);
+diorama.setGrassLushMap(ecologyField.getGrassLushTexture(), ECOLOGY_BOUNDS);
+flock.setEcologyField(ecologyField);
+flock.setWaterSipHandler((x, z, strength) => diorama.addWaterRipple(x, z, strength));
+if (startupSettlement?.applied) {
+  ecologyField.applyOfflineRecovery(startupSettlement.elapsedSeconds);
+}
+
+// 开发期「小羊生态属性观察面板」：平时 0 HUD，仅在调试开关打开时显示。
+const ecologyInspector = new EcologyInspector({
+  container: app,
+  getData: () => ({
+    hour: dayNight.frame.hour,
+    period: dayNight.frame.period,
+    averageGrassLush: ecologyField.getAverageGrassLush(),
+    sheep: flock.getInspectorSnapshots(),
+    selectedSheepId,
+    followedSheepId,
+  }),
+  onSelectSheep: (id) => {
+    if (id === null) {
+      sheepToolbar.hide();
+      setSelectedSheep(null);
+    } else {
+      setSelectedSheep(id);
+    }
+  },
+  onFocusSheep: (id) => {
+    if (followedSheepId === id) {
+      followedSheepId = null;
+      ecologyInspector.refreshNow();
+      return;
+    }
+    const agent = flock.agents.find((s) => s.id === id);
+    if (!agent) return;
+    followedSheepId = id;
+    pastureCamera.focusOn(agent.x, agent.z, 7.6);
+    ecologyInspector.refreshNow();
+  },
+  onRosterChange: () => debugConsole?.refresh(),
+  onClose: () => debugConsole?.refresh(),
+});
+
+// Step 2.4a 精修：点选小羊 ↔ 左侧生态面板的双向同步（脚底光环 + 原地展开 + 跟踪镜头）。
+let selectedSheepId: number | null = null;
+let followedSheepId: number | null = null;
+const setSelectedSheep = (id: number | null): void => {
+  selectedSheepId = id;
+  if (followedSheepId !== null && followedSheepId !== id) {
+    followedSheepId = null;
+  }
+  flock.setSelectedSheepId(id);
+  // 即使花名册收起，也要立刻弹出或收起单羊浮卡。
+  ecologyInspector.refreshNow();
+};
+
+// 复用的每帧生态快照（避免重型分配），在 flock.update 之前刷新。
+const ecologySnapshot = {
+  nightFactor: 0,
+  noonFactor: 0,
+  sakuraTrees: [] as EcologySpot[],
+  greenTrees: [] as EcologySpot[],
+  lanterns: [] as EcologySpot[],
+  daisies: [] as EcologySpot[],
+  riverStones: [] as EcologySpot[],
+  windmills: [] as EcologySpot[],
+  farmlands: [] as EcologySpot[],
+  fences: [] as EcologyFenceSegment[],
+  sheep: [] as Array<{ id: number; x: number; z: number }>,
+};
+/** 新摆件/篱笆/木门/麦田落位时，唤醒附近好奇小羊并刷新静态生态场。 */
+const notifyPlacementNovelty = (x: number, z: number): void => {
+  ecologyField.notifyNovelty(x, z);
+  ecologyField.markStaticDirty();
+};
+
 const syncEnvironmentSpots = () => {
   navGrid.markDirty();
   flock.setEnvironmentSpots({
@@ -624,6 +730,7 @@ const syncEnvironmentSpots = () => {
     cloudShadows: props.getCloudShadows(),
   });
   props.setSakuraCanopies(decorations.getSakuraCanopies());
+  ecologyField.markStaticDirty();
 };
 syncEnvironmentSpots();
 if (!loadedSave) {
@@ -688,6 +795,7 @@ const propToolbar = new PropToolbar({
     placementController.stopRotateMode();
     decorations.triggerTapBounce(handle.id);
     sheepToolbar.hide();
+    setSelectedSheep(null);
     codexPanel?.close();
     worldPanels?.open(handle.type);
   },
@@ -706,6 +814,21 @@ const propToolbar = new PropToolbar({
   onToggleGateSwing: (handle) => {
     if (handle.kind !== 'gate') return;
     fences.toggleGateSwing(handle.id);
+  },
+  onToggleGateLock: (handle) => {
+    if (handle.kind !== 'gate') return;
+    fences.toggleGateLock(handle.id);
+    navGrid.markDirty();
+    ecologyField.markStaticDirty();
+    // 同步头顶动作条的上锁 / 解锁按钮状态。
+    propToolbar.showFence(handle, () => fences.getEntityAnchor(handle.id));
+    scheduleSave();
+  },
+  onRingBell: (handle) => {
+    const pos = decorations.ringBell(handle.id);
+    if (!pos) return;
+    props.addGrassImpulse(pos.x, pos.z, 0.95);
+    flock.callToPoint(pos.x, pos.z);
   },
   onRecallFence: (handle) => {
     const removed = fences.removeEntity(handle.id);
@@ -744,6 +867,7 @@ const placementController = new DecorationPlacementController({
   getFixedObstacles: () => props.getPlacementObstacles(),
   onTapExisting: (handle) => {
     sheepToolbar.hide();
+    setSelectedSheep(null);
     farmlandPlacement.setSelectedPlot(null);
     decorations.triggerTapBounce(handle.id);
     propToolbar.show(handle);
@@ -754,6 +878,7 @@ const placementController = new DecorationPlacementController({
     placementController.stopRotateMode();
     propToolbar.hide();
     sheepToolbar.hide();
+    setSelectedSheep(null);
     codexPanel?.close();
     decorations.triggerTapBounce(handle.id);
     worldPanels?.open(handle.type);
@@ -787,6 +912,7 @@ const placementController = new DecorationPlacementController({
       removable: true,
     }, true);
     props.addGrassImpulse(x, z, 1.05);
+    notifyPlacementNovelty(x, z);
     syncEnvironmentSpots();
     worldPanels?.refresh();
     debugConsole?.refresh();
@@ -823,6 +949,7 @@ const fencePlacement = new FencePlacementController({
     else decorationInventory.wooden_fence = owned - 1;
     fences.addFence(x1, z1, x2, z2, { animate: true });
     props.addGrassImpulse((x1 + x2) * 0.5, (z1 + z2) * 0.5, 0.9);
+    notifyPlacementNovelty((x1 + x2) * 0.5, (z1 + z2) * 0.5);
     navGrid.markDirty();
     worldPanels?.refresh();
     debugConsole?.refresh();
@@ -836,6 +963,7 @@ const fencePlacement = new FencePlacementController({
     else decorationInventory.wooden_gate = owned - 1;
     fences.addGate(x1, z1, x2, z2, { animate: true });
     props.addGrassImpulse((x1 + x2) * 0.5, (z1 + z2) * 0.5, 0.95);
+    notifyPlacementNovelty((x1 + x2) * 0.5, (z1 + z2) * 0.5);
     navGrid.markDirty();
     worldPanels?.refresh();
     debugConsole?.refresh();
@@ -844,6 +972,7 @@ const fencePlacement = new FencePlacementController({
   },
   onTapExisting: (handle) => {
     sheepToolbar.hide();
+    setSelectedSheep(null);
     farmlandPlacement.setSelectedPlot(null);
     placementController.stopRotateMode();
     propToolbar.showFence(handle, () => fences.getEntityAnchor(handle.id));
@@ -872,6 +1001,7 @@ const farmlandPlacement = new FarmlandPlacementController({
     if (owned <= 1) delete decorationInventory.wheat_field;
     else decorationInventory.wheat_field = owned - 1;
     props.addGrassImpulse(x, z, 1.15);
+    notifyPlacementNovelty(x, z);
     worldPanels?.refresh();
     debugConsole?.refresh();
     scheduleSave();
@@ -879,6 +1009,7 @@ const farmlandPlacement = new FarmlandPlacementController({
   },
   onTapExisting: (handle) => {
     sheepToolbar.hide();
+    setSelectedSheep(null);
     placementController.stopRotateMode();
     farmlandPlacement.setSelectedPlot(handle);
     propToolbar.showFarmland(handle, () => {
@@ -900,10 +1031,16 @@ pointerController = new PasturePointerController({
   field: diorama.field,
   flock,
   woolBalls,
-  onSelectAgent: (agent) => {
+  onSelectAgent: (agent, reason) => {
     propToolbar.hide();
     farmlandPlacement.setSelectedPlot(null);
     sheepToolbar.show(agent);
+    // 与当前小羊撸毛/剪毛/拎起互动时仅收起头顶操作条，保持左侧生态观察的选中焦点与脚底光环。
+    if (agent) {
+      setSelectedSheep(agent.id);
+    } else if (reason !== 'interact') {
+      setSelectedSheep(null);
+    }
   },
   onSheepLand: (x, z, biome) => {
     if (biome === 'stream') diorama.addWaterRipple(x, z, 0.72);
@@ -980,12 +1117,17 @@ const captureCleanScreenshot = (): string | null => {
   farmlandPlacement.setSelectedPlot(null);
   cornerControls.setHiddenForCapture(true);
   debugConsole?.setHiddenForCapture(true);
+  ecologyInspector.setCaptured(true);
+  // 截图同步渲染一帧，必须在 render 前立即隐藏光环（仅视觉隐藏，保留选中状态）。
+  flock.setSelectionRingHidden(true);
   const wasColliderVisible = colliderOverlay.isEnabled();
   if (wasColliderVisible) colliderOverlay.setEnabled(false);
   const dataUrl = engine.captureScreenshot();
   if (wasColliderVisible) colliderOverlay.setEnabled(true);
+  flock.setSelectionRingHidden(false);
   cornerControls.setHiddenForCapture(false);
   debugConsole?.setHiddenForCapture(false);
+  ecologyInspector.setCaptured(false);
   return dataUrl;
 };
 
@@ -1014,7 +1156,10 @@ const cornerControls = new CornerControls({
     link.click();
     link.remove();
   },
-  onOpenCodex: () => codexPanel?.open('codex'),
+  onOpenCodex: () => {
+    setSelectedSheep(null);
+    codexPanel?.open('codex');
+  },
   onToggleDebug: () => debugConsole?.toggle(),
 });
 
@@ -1026,6 +1171,7 @@ codexPanel = new BreedCodexPanel({
   getDiscoveredBreeds: () => discoveredBreeds,
   onSendToCloud: (id) => {
     sheepToolbar.hide();
+    setSelectedSheep(null);
     const snapshot = flock.removeSheepById(id);
     if (!snapshot) return false;
     cloudPasture.push(snapshot);
@@ -1091,6 +1237,7 @@ worldPanels = new WorldPanels({
     );
     if (!eligible.some((e) => e.id === sheepId)) return false;
     sheepToolbar.hide();
+    setSelectedSheep(null);
     const removed = flock.removeSheepById(sheepId);
     if (!removed) return false;
     coins += wish.rewardCoins;
@@ -1134,6 +1281,7 @@ worldPanels = new WorldPanels({
   onStartPlaceDecoration: (type) => {
     if ((decorationInventory[type] ?? 0) <= 0) return;
     sheepToolbar.hide();
+    setSelectedSheep(null);
     propToolbar.hide();
     farmlandPlacement.setSelectedPlot(null);
     codexPanel?.close();
@@ -1234,6 +1382,7 @@ const applyDayNightFrame = (frame: DayNightFrame) => {
   codexPanel?.setNightTheme(frame.nightFactor > 0.45);
   worldPanels?.setNightTheme(frame.nightFactor > 0.45);
   debugConsole?.setNightTheme(frame.nightFactor > 0.45);
+  ecologyInspector.setNightTheme(frame.nightFactor > 0.45);
   propToolbar.setNightTheme(frame.nightFactor > 0.45);
 };
 
@@ -1281,6 +1430,7 @@ debugConsole = new DebugConsole({
       powerSave: engine.isPowerSave(),
       postProcessing: engine.isPostProcessingEnabled(),
       showColliders: colliderOverlay.isEnabled(),
+      showEcologyInspector: ecologyInspector.isVisible(),
       avgPlantGrowth,
       placingType:
         farmlandPlacement.getActiveType()
@@ -1307,6 +1457,7 @@ debugConsole = new DebugConsole({
         return '已退出测试划块种麦田模式';
       }
       sheepToolbar.hide();
+      setSelectedSheep(null);
       propToolbar.hide();
       farmlandPlacement.setSelectedPlot(null);
       codexPanel?.close();
@@ -1319,6 +1470,7 @@ debugConsole = new DebugConsole({
           const added = farmland.addPlot({ x, z, halfWidth, halfDepth, yaw, growthProgress: 0 });
           if (!added) return false;
           props.addGrassImpulse(x, z, 1.15);
+          notifyPlacementNovelty(x, z);
           worldPanels?.refresh();
           debugConsole?.refresh();
           scheduleSave();
@@ -1334,6 +1486,7 @@ debugConsole = new DebugConsole({
         return '已退出测试拉墙/木门模式';
       }
       sheepToolbar.hide();
+      setSelectedSheep(null);
       propToolbar.hide();
       farmlandPlacement.setSelectedPlot(null);
       codexPanel?.close();
@@ -1346,6 +1499,7 @@ debugConsole = new DebugConsole({
           onPlace: (x1, z1, x2, z2) => {
             fences.addFence(x1, z1, x2, z2, { animate: true });
             props.addGrassImpulse((x1 + x2) * 0.5, (z1 + z2) * 0.5, 0.9);
+            notifyPlacementNovelty((x1 + x2) * 0.5, (z1 + z2) * 0.5);
             navGrid.markDirty();
             worldPanels?.refresh();
             debugConsole?.refresh();
@@ -1361,6 +1515,7 @@ debugConsole = new DebugConsole({
         onPlace: (x1, z1, x2, z2) => {
           fences.addGate(x1, z1, x2, z2, { animate: true });
           props.addGrassImpulse((x1 + x2) * 0.5, (z1 + z2) * 0.5, 0.95);
+          notifyPlacementNovelty((x1 + x2) * 0.5, (z1 + z2) * 0.5);
           navGrid.markDirty();
           worldPanels?.refresh();
           debugConsole?.refresh();
@@ -1380,6 +1535,7 @@ debugConsole = new DebugConsole({
     farmlandPlacement.cancel();
     farmlandPlacement.setSelectedPlot(null);
     sheepToolbar.hide();
+    setSelectedSheep(null);
     codexPanel?.close();
     worldPanels?.close();
     const item = getDecorationCatalogItem(type);
@@ -1400,6 +1556,7 @@ debugConsole = new DebugConsole({
           removable: true,
         }, true);
         props.addGrassImpulse(x, z, 1.0);
+        notifyPlacementNovelty(x, z);
         syncEnvironmentSpots();
         worldPanels?.refresh();
         debugConsole?.refresh();
@@ -1429,6 +1586,7 @@ debugConsole = new DebugConsole({
         removable: true,
       }, true);
       props.addGrassImpulse(spot.x, spot.z, 1.0);
+      notifyPlacementNovelty(spot.x, spot.z);
     }
     syncEnvironmentSpots();
     worldPanels?.refresh();
@@ -1453,11 +1611,13 @@ debugConsole = new DebugConsole({
   },
   onOpenWorldPanel: (kind) => {
     sheepToolbar.hide();
+    setSelectedSheep(null);
     codexPanel?.close();
     worldPanels?.open(kind);
   },
   onOpenCodex: () => {
     sheepToolbar.hide();
+    setSelectedSheep(null);
     worldPanels?.close();
     codexPanel?.open('codex');
   },
@@ -1504,6 +1664,7 @@ debugConsole = new DebugConsole({
     scheduleSave();
   },
   onSetShowColliders: (enabled) => colliderOverlay.setEnabled(enabled),
+  onSetShowEcologyInspector: (enabled) => ecologyInspector.setVisible(enabled),
   onResetView: () => pastureCamera.resetView(),
   onSaveNow: () => persistSaveNow(),
   onResetSaveAndReload: () => {
@@ -1521,6 +1682,7 @@ window.addEventListener('keydown', (event) => {
     return;
   }
   if (event.key === 'Escape') {
+    setSelectedSheep(null);
     if (placementController.getRotatingId() !== null) {
       placementController.stopRotateMode();
       return;
@@ -1599,6 +1761,7 @@ function persistSaveNow(): void {
     saveTimer = null;
   }
   autoSaveElapsed = 0;
+  grassHealth = ecologyField.getAverageGrassLush();
   saveSystem.saveSync(buildSaveSnapshot());
 }
 
@@ -1626,6 +1789,7 @@ function settleAndApply(elapsedSeconds: number): OfflineSettlementSummary {
   if (summary.applied) {
     flock.applyOfflineState(summary.updatedSheep);
     grassHealth = summary.grassHealthAfter;
+    ecologyField.applyOfflineRecovery(summary.elapsedSeconds);
     for (const breedId of summary.maturedBreeds) discoveredBreeds.add(breedId);
     for (const drop of summary.newDrops) {
       woolBalls.spawnResting(drop.x, drop.z, drop.color);
@@ -1653,7 +1817,11 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-window.addEventListener('pagehide', () => persistSaveNow());
+window.addEventListener('pagehide', (event) => {
+  persistSaveNow();
+  // 页面真正卸载时释放生态场贴图；bfcache 恢复时保留。
+  if (!event.persisted) ecologyField.dispose();
+});
 window.addEventListener('beforeunload', () => persistSaveNow());
 
 engine.onResize((width, height) => pastureCamera.resize(width, height));
@@ -1680,8 +1848,60 @@ engine.onUpdate((dt, elapsed) => {
   fencePlacement.update(dt, elapsed);
   farmlandPlacement.update(dt, elapsed);
 
+  if (followedSheepId !== null) {
+    const followed = flock.agents.find((s) => s.id === followedSheepId);
+    if (followed) {
+      pastureCamera.followPoint(followed.x, followed.z);
+    } else {
+      followedSheepId = null;
+    }
+  }
+
   pastureCamera.update(dt);
   diorama.update(dt, elapsed);
+
+  // 生态感知场：复用快照容器，收集当前可见的静态场物件、麦田、篱笆与羊群位置。
+  const eco = ecologySnapshot;
+  eco.nightFactor = dnFrame.nightFactor;
+  eco.noonFactor = dnFrame.period === 'noon' ? 1
+    : dnFrame.period === 'dawn' || dnFrame.period === 'dusk' ? 0.35 : 0;
+  eco.sakuraTrees.length = 0;
+  eco.greenTrees.length = 0;
+  eco.lanterns.length = 0;
+  eco.daisies.length = 0;
+  eco.riverStones.length = 0;
+  eco.windmills.length = 0;
+  eco.farmlands.length = 0;
+  eco.fences.length = 0;
+  eco.sheep.length = 0;
+  for (const d of decorations.getVisibleAll()) {
+    const spot = { x: d.x, z: d.z, strength: d.growthProgress };
+    switch (d.type) {
+      case 'sakura_tree': eco.sakuraTrees.push(spot); break;
+      case 'green_tree': eco.greenTrees.push(spot); break;
+      case 'warm_lantern':
+      case 'stone_lantern': eco.lanterns.push(spot); break;
+      case 'flower_patch': eco.daisies.push(spot); break;
+      case 'river_stone': eco.riverStones.push(spot); break;
+      case 'windmill': eco.windmills.push(spot); break;
+      default: break;
+    }
+  }
+  for (const plot of farmland.exportSaveData()) {
+    eco.farmlands.push({ x: plot.x, z: plot.z, strength: plot.growthProgress });
+  }
+  const fenceSnapshot = fences.getSnapshot();
+  for (const f of fenceSnapshot.fences) {
+    eco.fences.push({ x1: f.x1, z1: f.z1, x2: f.x2, z2: f.z2 });
+  }
+  for (const g of fenceSnapshot.gates) {
+    eco.fences.push({ x1: g.x1, z1: g.z1, x2: g.x2, z2: g.z2 });
+  }
+  for (const a of flock.agents) {
+    eco.sheep.push({ id: a.id, x: a.x, z: a.z });
+  }
+  ecologyField.update(dt, eco);
+
   flock.update(dt, elapsed);
   pointerController?.update(dt, elapsed);
   const sheepCount = Math.min(flock.agents.length, MAX_GRASS_CONTACTS);
@@ -1726,6 +1946,7 @@ engine.onUpdate((dt, elapsed) => {
   sheepToolbar.update(dt, pastureCamera.camera);
   propToolbar.update(dt, pastureCamera.camera);
   colliderOverlay.update();
+  ecologyInspector.update(dt);
 });
 engine.start(pastureCamera.camera);
 applyDayNightFrame(initialFrame);
@@ -1745,6 +1966,11 @@ window.__sheepDebug = {
     debugConsole?.refresh();
   },
   isShowColliders: () => colliderOverlay.isEnabled(),
+  setShowEcologyInspector: (enabled) => {
+    ecologyInspector.setVisible(enabled);
+    debugConsole?.refresh();
+  },
+  isShowEcologyInspector: () => ecologyInspector.isVisible(),
   resetView: () => pastureCamera.resetView(),
   setAllWoolGrowth: (growth) => flock.setAllWoolGrowth(growth),
   getWoolCount: () => woolHud.getCount(),
@@ -1845,6 +2071,7 @@ window.__sheepDebug = {
     }, true);
     if (!handle) return null;
     props.addGrassImpulse(x, z, 1.0);
+    notifyPlacementNovelty(x, z);
     syncEnvironmentSpots();
     worldPanels?.refresh();
     scheduleSave();
@@ -1862,6 +2089,7 @@ window.__sheepDebug = {
     });
     if (!added) return null;
     props.addGrassImpulse(x, z, 1.15);
+    notifyPlacementNovelty(x, z);
     scheduleSave();
     return added.id;
   },
@@ -1876,4 +2104,18 @@ window.__sheepDebug = {
     scheduleSave();
   },
   getFarmlands: () => farmland.exportSaveData(),
+  ringBell: () => {
+    const bell = decorations.getVisibleAll().find((d) => d.type === 'pasture_bell');
+    if (!bell) return 0;
+    const pos = decorations.ringBell(bell.id);
+    if (!pos) return 0;
+    props.addGrassImpulse(pos.x, pos.z, 0.95);
+    return flock.callToPoint(pos.x, pos.z);
+  },
+  getEcologySummary: () => ({
+    averageGrassLush: ecologyField.getAverageGrassLush(),
+    sheep: flock.getEcologySummary(),
+  }),
+  sampleEcology: (x, z) => ecologyField.sample(x, z),
+  consumeGrass: (x, z, amount = 1) => ecologyField.consumeForage(x, z, amount),
 };

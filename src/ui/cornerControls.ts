@@ -116,14 +116,13 @@ const CORNER_STYLE = `
   --cc-shadow: rgba(92, 74, 58, 0.16);
   --cc-focus: rgba(216, 155, 72, 0.62);
   position: fixed;
-  right: 14px;
-  bottom: 14px;
-  width: ${HOTSPOT_WIDTH}px;
-  height: ${HOTSPOT_HEIGHT}px;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
   z-index: 26;
   display: flex;
   align-items: center;
-  justify-content: flex-end;
+  justify-content: center;
   box-sizing: border-box;
   pointer-events: none;
   font-family: ui-rounded, 'Nunito', 'Quicksand', 'PingFang SC', 'Microsoft YaHei', sans-serif;
@@ -143,7 +142,7 @@ const CORNER_STYLE = `
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 4px 6px;
+  padding: 5px 8px;
   border-radius: 999px;
   background: var(--cc-surface);
   border: 1px solid var(--cc-border);
@@ -151,12 +150,12 @@ const CORNER_STYLE = `
   -webkit-backdrop-filter: blur(12px);
   backdrop-filter: blur(12px);
   color: var(--cc-text);
-  opacity: 0;
-  pointer-events: none;
-  transform: translateY(6px);
+  opacity: 0.92;
+  pointer-events: auto;
+  transform: translateY(0);
   transition:
-    opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 200ms cubic-bezier(0.22, 1, 0.36, 1),
     background-color 320ms ease,
     border-color 320ms ease,
     box-shadow 320ms ease,
@@ -165,11 +164,9 @@ const CORNER_STYLE = `
   user-select: none;
   -webkit-user-select: none;
 }
-#${ROOT_ID}.cc-visible .cc-capsule,
+#${ROOT_ID} .cc-capsule:hover,
 #${ROOT_ID} .cc-capsule:has(:focus-visible) {
   opacity: 1;
-  pointer-events: auto;
-  transform: translateY(0);
 }
 #${ROOT_ID}.cc-captured .cc-capsule {
   opacity: 0 !important;
@@ -281,7 +278,7 @@ interface TimeOption {
 }
 
 const TIME_OPTIONS: readonly TimeOption[] = [
-  { mode: 'auto', label: '跟随系统时间', title: '跟随系统时间', icon: AUTO_ICON },
+  { mode: 'auto', label: '昼夜自然流转', title: '昼夜自然流转', icon: AUTO_ICON },
   { mode: 'dawn', label: '清晨微雾', title: '清晨微雾', icon: DAWN_ICON },
   { mode: 'noon', label: '正午暖阳', title: '正午暖阳', icon: NOON_ICON },
   { mode: 'dusk', label: '黄昏晚霞', title: '黄昏晚霞', icon: DUSK_ICON },
