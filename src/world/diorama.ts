@@ -999,6 +999,7 @@ export class PastureDiorama {
       ),
     );
     this.terrainMesh.receiveShadow = true;
+    this.terrainMesh.userData.navStatic = true;
     this.waterMesh = new THREE.Mesh(
       buildWater(geometry),
       createWaterMaterial(

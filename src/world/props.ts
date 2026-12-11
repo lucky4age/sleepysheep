@@ -631,6 +631,7 @@ export class PastureProps {
     const timber = new THREE.Mesh(this.keep(wood.geometry()), woodMat);
     timber.name = 'Pasture timber';
     timber.castShadow = timber.receiveShadow = true;
+    timber.userData.navStatic = true;
     this.group.add(timber);
 
     // 逐节搭建的桥体：1 阶与 2 阶隐藏无桥，进入 3 阶（修桥渡溪解锁西北樱花丘陵）时按序落位。
@@ -975,6 +976,7 @@ export class PastureProps {
       const mesh = new THREE.Mesh(geo, woodMat);
       mesh.position.copy(center);
       mesh.castShadow = mesh.receiveShadow = true;
+      mesh.userData.navStatic = true;
       const spring = new Spring1D(0, TACTILE_SNAP_PRESETS.snappy);
       if (built) {
         spring.snapTo(1);
@@ -1154,6 +1156,45 @@ export class PastureProps {
   /** 小羊行走专用精准障碍：路边细长木栅栏 OBB + 木指路牌细柱 + 桥两侧护栏。 */
   getSheepStaticObstacles(): ObstacleShape[] {
     return [...this.sheepStaticShapes, ...this.getBridgeRailObstacles()];
+  }
+
+  /** 小木桥是否已进入可通行/可烘焙阶段（3 阶解锁且桥体就绪）。 */
+  isBridgeNavReady(): boolean {
+    return Boolean(this.bridgeMeta && this.expansionProgress.value >= 2.65);
+  }
+
+  /**
+   * 收集所有标有 `userData.navStatic = true` 的真实静态实体 Mesh 供 `threeToTileCache` 直读烘焙：
+   * - 固定静态地景（如东北村口木指路牌立柱）始终纳入；
+   * - 3 阶小木桥就绪后纳入全部真实桥板/桥柱/纵梃/护栏几何体（若仍在落位弹簧动画中则自动取终态位置，避免半空烘焙出缺口）。
+   */
+  getNavStaticMeshes(): THREE.Mesh[] {
+    const meshes: THREE.Mesh[] = [];
+    for (const child of this.group.children) {
+      if (child === this.bridgeGroup) continue;
+      child.traverse((obj) => {
+        if (obj instanceof THREE.Mesh && obj.userData.navStatic === true && obj.visible) {
+          meshes.push(obj);
+        }
+      });
+    }
+    if (this.isBridgeNavReady()) {
+      for (const part of this.bridgeParts) {
+        if (part.mesh.userData.navStatic !== true) continue;
+        if (part.mesh.visible && part.spring.value >= 0.99) {
+          meshes.push(part.mesh);
+        } else {
+          // 共享同一 BufferGeometry，仅取落位终态矩阵，零几何拷贝
+          const settled = new THREE.Mesh(part.mesh.geometry, part.mesh.material);
+          settled.position.copy(part.basePos);
+          settled.userData.navStatic = true;
+          settled.updateMatrix();
+          settled.updateMatrixWorld(true);
+          meshes.push(settled);
+        }
+      }
+    }
+    return meshes;
   }
 
   /** 逐帧驱动各桥段的搭建弹簧、落位缩放与入水/草浪反馈。 */

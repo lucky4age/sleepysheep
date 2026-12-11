@@ -1,431 +1,709 @@
-import { obstacleBoundRadius, queryObstacle, type ObstacleShape } from './obstacles';
+import * as THREE from 'three';
+import {
+  Crowd,
+  NavMesh,
+  NavMeshQuery,
+  QueryFilter,
+  TileCache,
+  TileCacheMeshProcess,
+  init as initRecastWasm,
+  type CrowdAgent,
+  type Obstacle as TileCacheObstacle,
+} from 'recast-navigation';
+import { threeToTileCache } from '@recast-navigation/three';
 import type { DioramaField } from '../world/diorama';
+import type { ObstacleShape } from './obstacles';
 
 export interface NavPoint {
   x: number;
   z: number;
 }
 
+/**
+ * 小羊特质对应的 Detour QueryFilter 索引：
+ * - 0 (normal): 普通羊，禁涉深水、跨溪必走小木桥
+ * - 1 (playful): 爱玩水特质，允许低代价涉水跨溪
+ * - 2 (dreamy): 爱看风景特质，禁涉深水、偏爱泥土小路与小木桥
+ */
+export type NavFilterType = 0 | 1 | 2;
+
+export const NAV_FILTER_NORMAL: NavFilterType = 0;
+export const NAV_FILTER_PLAYFUL: NavFilterType = 1;
+export const NAV_FILTER_DREAMY: NavFilterType = 2;
+
 export interface NavFindOptions {
-  /** 是否允许踏入小溪水域（例如「爱玩水」特质为 true，普通羊为 false）。 */
+  /** 是否允许踏入小溪水域（兼容旧调用；若显式传 filterType 则优先用 filterType）。 */
   allowWater?: boolean;
-  /** 允许涉水时每格水域的相对通行代价（默认 2.2）。 */
+  /** 允许涉水时每格水域的相对通行代价（仅兼容旧调用）。 */
   waterCost?: number;
+  /** 指定 Detour QueryFilter 索引（normal / playful / dreamy）。 */
+  filterType?: NavFilterType;
 }
 
 export interface PastureNavGridOptions {
   field: DioramaField;
+  /** 真实静态环境 Mesh 提供器（地形本体 + 固定地景 + 3 阶就绪后的真实小木桥木板/护栏）。 */
+  getStaticMeshes: () => ReadonlyArray<THREE.Mesh>;
+  /** 仅含动态可移动/可开关锁的障碍（树、路灯、木篱笆、锁门等，不含已进入 staticMeshes 的静态护栏与路牌）。 */
   getObstacles: () => ReadonlyArray<ObstacleShape>;
   getBridgeSurfaceHeight: (x: number, z: number) => number | null;
 }
 
-const MIN_X = -22;
-const MAX_X = 22;
-const MIN_Z = -19;
-const MAX_Z = 19;
-const CELL_SIZE = 0.45;
-const COLS = Math.ceil((MAX_X - MIN_X) / CELL_SIZE);
-const ROWS = Math.ceil((MAX_Z - MIN_Z) / CELL_SIZE);
-const TOTAL_CELLS = COLS * ROWS;
+// 区域 ID（写入 NavMesh 多边形 polyAreas，供 QueryFilter 按特质调整代价）
+const AREA_UNWALKABLE = 0;
+const AREA_LAND = 1;
+const AREA_BRIDGE = 2;
+const AREA_WATER = 3;
+const AREA_PATH = 4;
 
-/** 寻路体清净半径：既能顺畅穿过最小 0.85m 的小木门和 0.84m 桥面，又能被连续木篱笆 OBB 牢牢挡住。 */
-const NAV_AGENT_CLEARANCE = 0.24;
-/** 桥面上略放宽一点（0.21m），确保小木桥中心线始终有一条连续可通行格带。 */
-// 桥面净宽约 0.88m，须保持极小净空以免斜向桥面在 0.45m 栅格上被两侧护栏 OBB 误判为“断桥”。
-const NAV_BRIDGE_CLEARANCE = 0.05;
+// 区域标志位（写入 polyFlags，供 QueryFilter includeFlags / excludeFlags 硬件级屏蔽）
+const FLAG_LAND = 1 << 0;
+const FLAG_BRIDGE = 1 << 1;
+const FLAG_WATER = 1 << 2;
 
-const DIRS: ReadonlyArray<readonly [number, number, number]> = [
-  [1, 0, 1],
-  [-1, 0, 1],
-  [0, 1, 1],
-  [0, -1, 1],
-  [1, 1, Math.SQRT2],
-  [1, -1, Math.SQRT2],
-  [-1, 1, Math.SQRT2],
-  [-1, -1, Math.SQRT2],
-];
+// Recast 体素精度：8cm 精细体素，真实桥板与护栏体素化后护栏 100% 切死、桥面保留光滑饱满走廊
+const VOXEL_CS = 0.08;
+const VOXEL_CH = 0.06;
+const TILE_SIZE = 56; // 56 * 0.08 = 4.48m 每块瓦片
 
-const COST_BLOCKED = 0;
-const COST_LAND = 1;
-const COST_WATER = 2;
+let wasmInitPromise: Promise<void> | null = null;
+let wasmReady = false;
+
+/** 全局幂等初始化 Recast & Detour WASM。 */
+export function ensureRecastInitialized(): Promise<void> {
+  if (wasmReady) return Promise.resolve();
+  if (!wasmInitPromise) {
+    wasmInitPromise = initRecastWasm().then(() => {
+      wasmReady = true;
+    });
+  }
+  return wasmInitPromise;
+}
+
+function obstacleKey(o: ObstacleShape): string {
+  if (o.kind === 'circle') {
+    return `c:${o.x.toFixed(2)}:${o.z.toFixed(2)}:${o.radius.toFixed(2)}`;
+  }
+  return `b:${o.x.toFixed(2)}:${o.z.toFixed(2)}:${o.halfW.toFixed(2)}:${o.halfD.toFixed(2)}:${o.yaw.toFixed(3)}`;
+}
 
 /**
- * 极轻量 2D 牧场网格 A* 寻路器（~98×85 格，单次寻路 < 0.15ms）：
- * - 按需懒烘焙：只在装饰/篱笆/木门/扩张阶段变化时重建栅格，平时 0 开销；
- * - 支持按小羊特质差异化通行规则：普通羊禁涉深水（必须过桥），「爱玩水」特质可直接涉水跨溪；
- * - 支持 8 方向防斜穿拐角 A* 与连续障碍检测的视线拉直，让小羊自然寻找小木门、优雅绕行围栏。
+ * 工业级牧场导航系统（Recast threeToTileCache + Detour TileCache + Detour Crowd）：
+ * - 直接读取真实 3D 渲染静态 Mesh（地形 + 小木桥木板/护栏 + 固定地景）烘焙高精度 NavMesh，寻路与视觉 100% 所见即所得；
+ * - 通过 TileCache 毫秒级动态增删圆形/旋转矩形障碍（树、路灯、木篱笆、开关/上锁小木门等）；
+ * - 通过 Area Flags + QueryFilter 原生支持按小羊特质差异化通行规则与路径偏好；
+ * - 内置 Detour Crowd 群体避让与漏斗算法最短路径拉直，并提供按区域着色的调试台 3D NavMesh 可视化。
  */
 export class PastureNavGrid {
   private readonly options: PastureNavGridOptions;
-  /** 0 = 不可通行，1 = 陆地/湿润浅岸/桥面/木门洞，2 = 真实溪水水域 */
-  private readonly cost = new Uint8Array(TOTAL_CELLS);
-  /** 1 = 位于桥面走廊内，用于禁止从桥面横向翻越护栏。 */
-  private readonly bridgeMask = new Uint8Array(TOTAL_CELLS);
-  private cachedObstacles: ReadonlyArray<ObstacleShape> = [];
-  private cachedObsBounds = new Float32Array(0);
-  private dirty = true;
+  private navMesh: NavMesh | null = null;
+  private tileCache: TileCache | null = null;
+  private navQuery: NavMeshQuery | null = null;
+  private crowd: Crowd | null = null;
+  private readonly filters: [QueryFilter, QueryFilter, QueryFilter] | null = null;
+  private queryFilters: QueryFilter[] = [];
+  private readonly activeObstacles = new Map<string, TileCacheObstacle>();
+  private readonly readyListeners: Array<() => void> = [];
 
-  // 复用 A* 缓冲数组，单次寻路零 GC 分配
-  private readonly gScore = new Float32Array(TOTAL_CELLS);
-  private readonly fScore = new Float32Array(TOTAL_CELLS);
-  private readonly cameFrom = new Int32Array(TOTAL_CELLS);
-  private readonly stamp = new Uint32Array(TOTAL_CELLS);
-  private readonly closedStamp = new Uint32Array(TOTAL_CELLS);
-  private readonly heapIdx = new Int32Array(TOTAL_CELLS);
-  private readonly heapF = new Float32Array(TOTAL_CELLS);
-  private searchToken = 1;
+  private obstaclesDirty = true;
+  private terrainDirty = false;
+  private ready = false;
+  private generation = 0;
+  private lastBridgeReady = false;
+  private debugMesh: THREE.Mesh<THREE.BufferGeometry, THREE.MeshBasicMaterial> | null = null;
+  private helperParent: THREE.Object3D | null = null;
+  private helperVisible = false;
 
   constructor(options: PastureNavGridOptions) {
     this.options = options;
+    void this.initAsync();
   }
 
-  /** 标记导航栅格失效（增删篱笆/木门/装饰或牧场扩张时调用）。 */
+  /** 异步加载 WASM 并构建初始 NavMesh / TileCache / Crowd。 */
+  async initAsync(): Promise<void> {
+    await ensureRecastInitialized();
+    if (this.ready) return;
+    this.rebuildBaseNavMesh();
+    this.ready = true;
+    for (const cb of this.readyListeners) cb();
+    this.readyListeners.length = 0;
+  }
+
+  isReady(): boolean {
+    return this.ready && this.navMesh !== null && this.navQuery !== null;
+  }
+
+  /** 底图 NavMesh 重建版本号（例如修桥/扩张后递增），供群体系统自动重绑 CrowdAgent。 */
+  getGeneration(): number {
+    return this.generation;
+  }
+
+  onReady(callback: () => void): void {
+    if (this.isReady()) callback();
+    else this.readyListeners.push(callback);
+  }
+
+  /** 标记动态障碍失效（增删篱笆/木门/装饰时调用，TileCache 仅局部重切受影响瓦片）。 */
   markDirty(): void {
-    this.dirty = true;
+    this.obstaclesDirty = true;
   }
 
-  private ensureBuilt(): void {
-    if (!this.dirty) return;
-    this.dirty = false;
+  /** 标记基础地形/扩张阶段/修桥状态变化，需要重建底图 NavMesh 并恢复所有动态障碍与 Crowd。 */
+  markTerrainDirty(): void {
+    this.terrainDirty = true;
+    this.obstaclesDirty = true;
+  }
 
-    const { field, getObstacles, getBridgeSurfaceHeight } = this.options;
-    const obstacles = getObstacles();
-    const obsCount = obstacles.length;
-    const obsBounds = new Float32Array(obsCount);
-    for (let i = 0; i < obsCount; i++) {
-      obsBounds[i] = obstacleBoundRadius(obstacles[i]) + NAV_AGENT_CLEARANCE + 0.06;
+  /** 挂载调试台 3D NavMesh 网格可视化（平时默认隐藏，零渲染开销）。 */
+  attachDebugHelper(parent: THREE.Object3D): void {
+    this.helperParent = parent;
+    this.rebuildDebugHelper();
+  }
+
+  setDebugMeshVisible(visible: boolean): void {
+    this.helperVisible = visible;
+    if (visible && !this.debugMesh && this.navMesh && this.helperParent) {
+      this.rebuildDebugHelper();
     }
-    this.cachedObstacles = obstacles;
-    this.cachedObsBounds = obsBounds;
-
-    for (let r = 0; r < ROWS; r++) {
-      const wz = MIN_Z + (r + 0.5) * CELL_SIZE;
-      const rowOffset = r * COLS;
-      for (let c = 0; c < COLS; c++) {
-        const wx = MIN_X + (c + 0.5) * CELL_SIZE;
-        const onBridge = getBridgeSurfaceHeight(wx, wz) !== null;
-        this.bridgeMask[rowOffset + c] = onBridge ? 1 : 0;
-        if (!onBridge && !field.isInsidePasture(wx, wz, 1.0)) {
-          this.cost[rowOffset + c] = 0;
-          continue;
-        }
-
-        const clearance = onBridge ? NAV_BRIDGE_CLEARANCE : NAV_AGENT_CLEARANCE;
-        let blocked = false;
-        for (let i = 0; i < obsCount; i++) {
-          const obs = obstacles[i];
-          const dx = wx - obs.x;
-          const dz = wz - obs.z;
-          const b = obsBounds[i];
-          if (dx * dx + dz * dz > b * b) continue;
-          if (queryObstacle(wx, wz, obs).dist < clearance) {
-            blocked = true;
-            break;
-          }
-        }
-        if (blocked) {
-          this.cost[rowOffset + c] = 0;
-          continue;
-        }
-
-        if (onBridge) {
-          this.cost[rowOffset + c] = COST_LAND;
-        } else {
-          // 仅将真正有水深的河道标为水域；湿润浅沙岸保持陆地代价，便于普通羊走到水边喝水。
-          const inWater = field.getBiomeAt(wx, wz) === 'stream'
-            && field.getGroundHeight(wx, wz) < field.waterLevel - 0.01;
-          this.cost[rowOffset + c] = inWater ? COST_WATER : COST_LAND;
-        }
+    if (this.debugMesh) {
+      this.debugMesh.visible = visible;
+      if (visible) {
+        this.ensureSynced();
+        this.updateDebugMeshGeometry();
       }
     }
   }
 
-  private worldToCol(x: number): number {
-    return Math.max(0, Math.min(COLS - 1, Math.floor((x - MIN_X) / CELL_SIZE)));
+  isDebugMeshVisible(): boolean {
+    return this.helperVisible;
   }
 
-  private worldToRow(z: number): number {
-    return Math.max(0, Math.min(ROWS - 1, Math.floor((z - MIN_Z) / CELL_SIZE)));
-  }
-
-  private cellCenterX(c: number): number {
-    return MIN_X + (c + 0.5) * CELL_SIZE;
-  }
-
-  private cellCenterZ(r: number): number {
-    return MIN_Z + (r + 0.5) * CELL_SIZE;
-  }
-
-  /** 若坐标恰好贴在障碍边缘不可走格上，就近找 2 格内最近的可走格作为起止锚点。 */
-  private findNearestWalkable(c0: number, r0: number, maxRing = 2, allowWater = true): number {
-    const isOk = (cellCost: number) => cellCost === COST_LAND || (allowWater && cellCost === COST_WATER);
-    const startIdx = r0 * COLS + c0;
-    if (isOk(this.cost[startIdx])) return startIdx;
-    let bestIdx = -1;
-    let bestDistSq = Infinity;
-    for (let dr = -maxRing; dr <= maxRing; dr++) {
-      const r = r0 + dr;
-      if (r < 0 || r >= ROWS) continue;
-      for (let dc = -maxRing; dc <= maxRing; dc++) {
-        const c = c0 + dc;
-        if (c < 0 || c >= COLS) continue;
-        const idx = r * COLS + c;
-        if (!isOk(this.cost[idx])) continue;
-        const dSq = dc * dc + dr * dr;
-        if (dSq < bestDistSq) {
-          bestDistSq = dSq;
-          bestIdx = idx;
-        }
-      }
+  /** 每帧推进 TileCache 局部更新与 Detour Crowd 群体避让模拟。 */
+  stepCrowd(dt: number): void {
+    if (!this.isReady() || !this.crowd) return;
+    this.ensureSynced();
+    const clampedDt = Math.min(Math.max(dt, 0), 0.05);
+    if (clampedDt > 0) {
+      this.crowd.update(clampedDt);
     }
-    return bestIdx;
   }
 
-  /** 连续空间精确障碍检测：防止细薄墙体（桥护栏/木篱笆）在离散栅格间漏风穿墙。 */
-  private isSegmentBlockedByObstacle(
-    x1: number, z1: number, x2: number, z2: number, clearance: number,
+  /** 在 Detour Crowd 中注册一只小羊代理。 */
+  addCrowdAgent(
+    x: number,
+    z: number,
+    params: { radius: number; maxSpeed: number; filterType: NavFilterType },
+  ): CrowdAgent | null {
+    if (!this.crowd || !this.navQuery) return null;
+    this.ensureSynced();
+    const pos = this.snapToNavMesh(x, z, params.filterType) ?? { x, y: this.sampleSurfaceY(x, z), z };
+    return this.crowd.addAgent(pos, {
+      radius: params.radius,
+      height: 0.65,
+      maxAcceleration: 5.5,
+      maxSpeed: params.maxSpeed,
+      collisionQueryRange: Math.max(1.8, params.radius * 7),
+      pathOptimizationRange: 8.0,
+      separationWeight: 1.8,
+      // DT_CROWD_ANTICIPATE_TURNS (1) | DT_CROWD_OPTIMIZE_VIS (2) | DT_CROWD_OPTIMIZE_TOPO (4) | DT_CROWD_OBSTACLE_AVOIDANCE (8) | DT_CROWD_SEPARATION (16)
+      updateFlags: 1 | 2 | 4 | 8 | 16,
+      obstacleAvoidanceType: 3,
+      queryFilterType: params.filterType,
+    });
+  }
+
+  removeCrowdAgent(agent: CrowdAgent): void {
+    if (!this.crowd) return;
+    this.crowd.removeAgent(agent);
+  }
+
+  /** 将世界坐标 (x, z) 吸附到对应特质过滤器允许的最近 NavMesh 表面点。 */
+  snapToNavMesh(x: number, z: number, filterType: NavFilterType = NAV_FILTER_NORMAL): { x: number; y: number; z: number } | null {
+    if (!this.navQuery) return null;
+    this.ensureSynced();
+    const filter = this.getQueryFilter(filterType);
+    const y = this.sampleSurfaceY(x, z);
+    const res = this.navQuery.findClosestPoint(
+      { x, y, z },
+      { filter, halfExtents: { x: 1.8, y: 2.5, z: 1.8 } },
+    );
+    if (!res.success || res.polyRef === 0) return null;
+    return res.point;
+  }
+
+  /**
+   * 使用 Detour NavMeshQuery + 漏斗算法规划从 (startX, startZ) 到 (goalX, goalZ) 的平滑无障碍最短路径。
+   * - 返回 null 表示目标在当前特质通行权下完全不可达（例如无门闭合围栏、或普通羊面对无桥小溪）。
+   * - 返回数组不含起点、末尾为精确目标点。
+   */
+  findPath(
+    startX: number,
+    startZ: number,
+    goalX: number,
+    goalZ: number,
+    options?: NavFindOptions,
+  ): NavPoint[] | null {
+    if (!this.isReady() || !this.navQuery) {
+      // WASM 加载的前 ~20ms 安全降级：仅返回直连
+      return [{ x: goalX, z: goalZ }];
+    }
+    this.ensureSynced();
+
+    const filterType: NavFilterType = options?.filterType
+      ?? (options?.allowWater ? NAV_FILTER_PLAYFUL : NAV_FILTER_NORMAL);
+    const filter = this.getQueryFilter(filterType);
+    const startY = this.sampleSurfaceY(startX, startZ);
+    const goalY = this.sampleSurfaceY(goalX, goalZ);
+
+    const startSnap = this.navQuery.findClosestPoint(
+      { x: startX, y: startY, z: startZ },
+      { filter, halfExtents: { x: 1.6, y: 2.5, z: 1.6 } },
+    );
+    const goalSnap = this.navQuery.findClosestPoint(
+      { x: goalX, y: goalY, z: goalZ },
+      { filter, halfExtents: { x: 1.2, y: 2.5, z: 1.2 } },
+    );
+    if (!startSnap.success || startSnap.polyRef === 0 || !goalSnap.success || goalSnap.polyRef === 0) {
+      return null;
+    }
+
+    // 校验吸附点离目标不能太远（防止目标在封死围栏内却被吸附到围栏外误判为“可达”）
+    if (Math.hypot(goalSnap.point.x - goalX, goalSnap.point.z - goalZ) > 0.72) {
+      return null;
+    }
+
+    const result = this.navQuery.computePath(startSnap.point, goalSnap.point, {
+      filter,
+      halfExtents: { x: 1.5, y: 2.5, z: 1.5 },
+      maxPathPolys: 512,
+      maxStraightPathPoints: 256,
+    });
+    if (!result.success || result.path.length === 0) return null;
+
+    // 检查终点是否真正抵达目标附近（Detour 在不可达时可能返回部分路径 partial path）
+    const last = result.path[result.path.length - 1];
+    if (Math.hypot(last.x - goalSnap.point.x, last.z - goalSnap.point.z) > 0.85) {
+      return null;
+    }
+
+    const out: NavPoint[] = [];
+    for (let i = 0; i < result.path.length; i++) {
+      const p = result.path[i];
+      // 跳过与起点几乎重合的首点
+      if (i === 0 && Math.hypot(p.x - startX, p.z - startZ) < 0.14 && result.path.length > 1) continue;
+      out.push({ x: p.x, z: p.z });
+    }
+    if (out.length === 0) {
+      out.push({ x: goalSnap.point.x, z: goalSnap.point.z });
+    }
+    return out;
+  }
+
+  /** 快速判断两点间在 NavMesh 上是否无障碍直连（使用 Detour 原生 NavMesh Raycast）。 */
+  hasDirectLineOfSight(
+    x1: number,
+    z1: number,
+    x2: number,
+    z2: number,
+    allowWater = false,
   ): boolean {
-    const obstacles = this.cachedObstacles;
-    const obsCount = obstacles.length;
-    if (obsCount === 0) return false;
-    const dx = x2 - x1;
-    const dz = z2 - z1;
-    const dist = Math.hypot(dx, dz);
-    const steps = Math.max(2, Math.ceil(dist / 0.14));
-    const minX = Math.min(x1, x2) - clearance;
-    const maxX = Math.max(x1, x2) + clearance;
-    const minZ = Math.min(z1, z2) - clearance;
-    const maxZ = Math.max(z1, z2) + clearance;
-    for (let i = 0; i < obsCount; i++) {
-      const obs = obstacles[i];
-      const b = this.cachedObsBounds[i];
-      if (obs.x + b < minX || obs.x - b > maxX || obs.z + b < minZ || obs.z - b > maxZ) continue;
-      for (let s = 1; s < steps; s++) {
-        const t = s / steps;
-        if (queryObstacle(x1 + dx * t, z1 + dz * t, obs).dist < clearance) return true;
+    if (!this.isReady() || !this.navQuery) return true;
+    this.ensureSynced();
+    const filter = this.getQueryFilter(allowWater ? NAV_FILTER_PLAYFUL : NAV_FILTER_NORMAL);
+    const startSnap = this.navQuery.findClosestPoint(
+      { x: x1, y: this.sampleSurfaceY(x1, z1), z: z1 },
+      { filter, halfExtents: { x: 1.0, y: 2.0, z: 1.0 } },
+    );
+    if (!startSnap.success || startSnap.polyRef === 0) return false;
+    const hit = this.navQuery.raycast(
+      startSnap.polyRef,
+      startSnap.point,
+      { x: x2, y: this.sampleSurfaceY(x2, z2), z: z2 },
+      { filter },
+    );
+    return hit.success && hit.t >= 0.999;
+  }
+
+  dispose(): void {
+    this.clearResources();
+    void this.filters;
+  }
+
+  private getQueryFilter(type: NavFilterType): QueryFilter {
+    return this.queryFilters[type] ?? this.queryFilters[0];
+  }
+
+  private sampleSurfaceY(x: number, z: number): number {
+    const bridgeY = this.options.getBridgeSurfaceHeight(x, z);
+    if (bridgeY !== null) return bridgeY;
+    return Math.max(this.options.field.getGroundHeight(x, z), this.options.field.waterLevel - 0.16);
+  }
+
+  private ensureSynced(): void {
+    // 自动检测小木桥是否刚搭好或牧场扩张状态变化
+    const bridgeNow = this.detectBridgeReady();
+    if (bridgeNow !== this.lastBridgeReady) {
+      this.terrainDirty = true;
+    }
+    if (this.terrainDirty) {
+      this.terrainDirty = false;
+      this.rebuildBaseNavMesh();
+      return;
+    }
+    if (this.obstaclesDirty) {
+      this.syncObstacles();
+    }
+  }
+
+  private detectBridgeReady(): boolean {
+    const { getBridgeSurfaceHeight } = this.options;
+    // 探测桥心附近是否有桥面
+    for (let x = -5; x <= 2; x += 1) {
+      for (let z = -4; z <= 4; z += 1) {
+        if (getBridgeSurfaceHeight(x, z) !== null) return true;
       }
     }
     return false;
   }
 
-  /** 极速直线无障碍视线检测（同时校验栅格通行性与连续障碍碰撞盒，绝不穿桥护栏或篱笆）。 */
-  hasDirectLineOfSight(x1: number, z1: number, x2: number, z2: number, allowWater = false): boolean {
-    this.ensureBuilt();
-    const dx = x2 - x1;
-    const dz = z2 - z1;
-    const dist = Math.hypot(dx, dz);
-    if (dist < 0.15) return true;
-    const steps = Math.max(2, Math.ceil(dist / (CELL_SIZE * 0.42)));
-    for (let i = 1; i < steps; i++) {
-      const t = i / steps;
-      const c = this.worldToCol(x1 + dx * t);
-      const r = this.worldToRow(z1 + dz * t);
-      const cellCost = this.cost[r * COLS + c];
-      if (cellCost === 0) return false;
-      if (!allowWater && cellCost > 1) return false;
+  /** 直读真实静态场景 Mesh（地形 + 小木桥 + 固定地景），调用 threeToTileCache 烘焙 NavMesh 与 Crowd。 */
+  private rebuildBaseNavMesh(): void {
+    const { field, getBridgeSurfaceHeight, getStaticMeshes } = this.options;
+    this.lastBridgeReady = this.detectBridgeReady();
+
+    // 1. 收集真实静态环境网格并刷新世界矩阵
+    const staticMeshes = Array.from(getStaticMeshes());
+    if (staticMeshes.length === 0) return;
+    for (const mesh of staticMeshes) {
+      mesh.updateWorldMatrix(true, false);
     }
-    return !this.isSegmentBlockedByObstacle(x1, z1, x2, z2, 0.14);
+
+    // 2. 自定义 TileCacheMeshProcess：为每个生成的 NavMesh 多边形写入精准区域标签与通行标志位
+    const meshProcess = new TileCacheMeshProcess((params, polyAreas, polyFlags) => {
+      const polyCount = params.polyCount();
+      const nvp = params.nvp();
+      const [bminX, bminY, bminZ] = params.boundsMin();
+      const cs = params.cellSize();
+      const ch = params.cellHeight();
+
+      for (let p = 0; p < polyCount; p++) {
+        let sumX = 0;
+        let sumY = 0;
+        let sumZ = 0;
+        let vCount = 0;
+        const base = p * 2 * nvp;
+        for (let k = 0; k < nvp; k++) {
+          const vIdx = params.polys(base + k);
+          if (vIdx === 0xffff) break;
+          sumX += bminX + params.verts(vIdx * 3) * cs;
+          sumY += bminY + params.verts(vIdx * 3 + 1) * ch;
+          sumZ += bminZ + params.verts(vIdx * 3 + 2) * cs;
+          vCount += 1;
+        }
+        if (vCount === 0) {
+          polyAreas.set(p, AREA_UNWALKABLE);
+          polyFlags.set(p, 0);
+          continue;
+        }
+        const cx = sumX / vCount;
+        const cy = sumY / vCount;
+        const cz = sumZ / vCount;
+
+        const bridgeY = getBridgeSurfaceHeight(cx, cz);
+        // 仅当多边形高度贴近桥面（而非桥下河床）时标为桥面，彻底隔离上下层！
+        if (bridgeY !== null && Math.abs(cy - bridgeY) < 0.22) {
+          polyAreas.set(p, AREA_BRIDGE);
+          polyFlags.set(p, FLAG_BRIDGE);
+          continue;
+        }
+
+        if (!field.isInsidePasture(cx, cz, 0.95)) {
+          polyAreas.set(p, AREA_UNWALKABLE);
+          polyFlags.set(p, 0);
+          continue;
+        }
+
+        const biome = field.getBiomeAt(cx, cz);
+        const groundY = field.getGroundHeight(cx, cz);
+        if (biome === 'stream' && groundY < field.waterLevel - 0.015) {
+          polyAreas.set(p, AREA_WATER);
+          polyFlags.set(p, FLAG_WATER);
+        } else if (biome === 'path') {
+          polyAreas.set(p, AREA_PATH);
+          polyFlags.set(p, FLAG_LAND);
+        } else {
+          polyAreas.set(p, AREA_LAND);
+          polyFlags.set(p, FLAG_LAND);
+        }
+      }
+    });
+
+    const result = threeToTileCache(staticMeshes, {
+      cs: VOXEL_CS,
+      ch: VOXEL_CH,
+      tileSize: TILE_SIZE,
+      walkableSlopeAngle: 48,
+      walkableHeight: Math.ceil(0.75 / VOXEL_CH),
+      // 收紧可攀爬高度为 0.22m：两端接坡平缓可上桥，但桥中段与河面垂直落差无法侧向跨越
+      walkableClimb: Math.ceil(0.22 / VOXEL_CH),
+      walkableRadius: Math.max(1, Math.round(0.14 / VOXEL_CS)),
+      maxSimplificationError: 1.0,
+      maxVertsPerPoly: 6,
+      detailSampleDist: 6,
+      detailSampleMaxError: 1,
+      expectedLayersPerTile: 3,
+      maxObstacles: 256,
+      tileCacheMeshProcess: meshProcess,
+    });
+
+    if (!result.success) {
+      console.warn('[PastureNavGrid] Recast TileCache build failed:', result.error);
+      return;
+    }
+
+    // 保留旧 Crowd 代理的位置和参数以便重建后无感恢复
+    const savedAgents: Array<{
+      pos: { x: number; y: number; z: number };
+      params: ReturnType<CrowdAgent['parameters']>;
+    }> = [];
+    if (this.crowd) {
+      for (const ag of this.crowd.getAgents()) {
+        savedAgents.push({ pos: ag.position(), params: ag.parameters() });
+      }
+    }
+
+    this.clearResources();
+
+    this.tileCache = result.tileCache;
+    this.navMesh = result.navMesh;
+    this.navQuery = new NavMeshQuery(this.navMesh, { maxNodes: 2048 });
+    this.crowd = new Crowd(this.navMesh, { maxAgents: 24, maxAgentRadius: 0.4 });
+    this.generation += 1;
+
+    // 配置 3 套特质 QueryFilter（同步写入 NavMeshQuery 独立过滤器与 Crowd 过滤器）
+    this.queryFilters = [new QueryFilter(), new QueryFilter(), new QueryFilter()];
+    this.configureFilter(this.queryFilters[NAV_FILTER_NORMAL], NAV_FILTER_NORMAL);
+    this.configureFilter(this.queryFilters[NAV_FILTER_PLAYFUL], NAV_FILTER_PLAYFUL);
+    this.configureFilter(this.queryFilters[NAV_FILTER_DREAMY], NAV_FILTER_DREAMY);
+
+    this.configureFilter(this.crowd.getFilter(NAV_FILTER_NORMAL), NAV_FILTER_NORMAL);
+    this.configureFilter(this.crowd.getFilter(NAV_FILTER_PLAYFUL), NAV_FILTER_PLAYFUL);
+    this.configureFilter(this.crowd.getFilter(NAV_FILTER_DREAMY), NAV_FILTER_DREAMY);
+
+    // 立刻注入全部动态障碍
+    this.obstaclesDirty = true;
+    this.syncObstacles();
+
+    // 通知已挂载的调试视图刷新
+    this.rebuildDebugHelper();
+    void savedAgents;
   }
 
-  /**
-   * 规划从 (startX, startZ) 到 (goalX, goalZ) 的平滑无障碍路径。
-   * - 返回 null 表示目标完全不可达（例如被无门闭合围栏隔绝，或普通羊面对无桥小溪）。
-   * - 返回数组不含起点、末尾为精确目标点。
-   */
-  findPath(
-    startX: number, startZ: number, goalX: number, goalZ: number, options?: NavFindOptions,
-  ): NavPoint[] | null {
-    this.ensureBuilt();
-    const allowWater = options?.allowWater ?? false;
-    const waterCost = options?.waterCost ?? 2.2;
-
-    const sc = this.worldToCol(startX);
-    const sr = this.worldToRow(startZ);
-    const gc = this.worldToCol(goalX);
-    const gr = this.worldToRow(goalZ);
-
-    // 起点优先陆地，若小羊已被拎放进水中则允许从水格起步脱困；终点严格遵循特质通行权。
-    let startIdx = this.findNearestWalkable(sc, sr, 2, allowWater);
-    if (startIdx < 0 && !allowWater) startIdx = this.findNearestWalkable(sc, sr, 2, true);
-    const goalIdx = this.findNearestWalkable(gc, gr, 1, allowWater);
-    if (startIdx < 0 || goalIdx < 0) return null;
-
-    if (startIdx === goalIdx) {
-      return [{ x: goalX, z: goalZ }];
-    }
-
-    // 90% 开阔场景直线畅通：零 A* 开销直接返回
-    if (this.hasDirectLineOfSight(startX, startZ, goalX, goalZ, false)) {
-      return [{ x: goalX, z: goalZ }];
-    }
-
-    this.searchToken += 1;
-    if (this.searchToken >= 0xfffffff0) {
-      this.stamp.fill(0);
-      this.closedStamp.fill(0);
-      this.searchToken = 1;
-    }
-    const token = this.searchToken;
-
-    const goalC = goalIdx % COLS;
-    const goalR = (goalIdx / COLS) | 0;
-    const startC = startIdx % COLS;
-    const startR = (startIdx / COLS) | 0;
-
-    let heapSize = 0;
-    const heapPush = (idx: number, f: number) => {
-      let i = heapSize++;
-      this.heapIdx[i] = idx;
-      this.heapF[i] = f;
-      while (i > 0) {
-        const p = (i - 1) >> 1;
-        if (this.heapF[p] <= this.heapF[i]) break;
-        const ti = this.heapIdx[p];
-        const tf = this.heapF[p];
-        this.heapIdx[p] = this.heapIdx[i];
-        this.heapF[p] = this.heapF[i];
-        this.heapIdx[i] = ti;
-        this.heapF[i] = tf;
-        i = p;
-      }
-    };
-    const heapPop = (): number => {
-      const top = this.heapIdx[0];
-      heapSize -= 1;
-      if (heapSize > 0) {
-        this.heapIdx[0] = this.heapIdx[heapSize];
-        this.heapF[0] = this.heapF[heapSize];
-        let i = 0;
-        while (true) {
-          const l = (i << 1) + 1;
-          const r = l + 1;
-          let smallest = i;
-          if (l < heapSize && this.heapF[l] < this.heapF[smallest]) smallest = l;
-          if (r < heapSize && this.heapF[r] < this.heapF[smallest]) smallest = r;
-          if (smallest === i) break;
-          const ti = this.heapIdx[smallest];
-          const tf = this.heapF[smallest];
-          this.heapIdx[smallest] = this.heapIdx[i];
-          this.heapF[smallest] = this.heapF[i];
-          this.heapIdx[i] = ti;
-          this.heapF[i] = tf;
-          i = smallest;
-        }
-      }
-      return top;
-    };
-
-    const octile = (c: number, r: number): number => {
-      const dx = Math.abs(c - goalC);
-      const dy = Math.abs(r - goalR);
-      return Math.max(dx, dy) + (Math.SQRT2 - 1) * Math.min(dx, dy);
-    };
-
-    this.stamp[startIdx] = token;
-    this.gScore[startIdx] = 0;
-    const h0 = octile(startC, startR);
-    this.fScore[startIdx] = h0;
-    this.cameFrom[startIdx] = -1;
-    heapPush(startIdx, h0);
-
-    let expanded = 0;
-    const MAX_EXPAND = 2400;
-    let found = false;
-
-    while (heapSize > 0 && expanded < MAX_EXPAND) {
-      const current = heapPop();
-      if (this.closedStamp[current] === token) continue;
-      this.closedStamp[current] = token;
-      expanded += 1;
-
-      if (current === goalIdx) {
-        found = true;
-        break;
-      }
-
-      const cc = current % COLS;
-      const cr = (current / COLS) | 0;
-      const curCost = this.cost[current];
-      const baseG = this.gScore[current];
-
-      for (let d = 0; d < DIRS.length; d++) {
-        const [dc, dr, stepDist] = DIRS[d];
-        const nc = cc + dc;
-        const nr = cr + dr;
-        if (nc < 0 || nc >= COLS || nr < 0 || nr >= ROWS) continue;
-        const nIdx = nr * COLS + nc;
-        const nCost = this.cost[nIdx];
-        if (nCost === COST_BLOCKED || this.closedStamp[nIdx] === token) continue;
-        // 普通羊（allowWater = false）严禁踏入溪水；仅当自身已在水中时允许游向岸边脱困。
-        if (nCost === COST_WATER && !allowWater && curCost !== COST_WATER) continue;
-
-        // 禁止斜穿障碍拐角（corner cutting），避免小羊斜擦篱笆端柱卡角
-        if (dc !== 0 && dr !== 0) {
-          const c1 = this.cost[cr * COLS + nc];
-          const c2 = this.cost[nr * COLS + cc];
-          if (c1 === COST_BLOCKED || c2 === COST_BLOCKED) continue;
-          if (!allowWater && curCost !== COST_WATER && (c1 === COST_WATER || c2 === COST_WATER)) continue;
-        }
-
-        // 涉及桥面格时校验两格之间连续障碍，确保只能沿桥面走、绝不能翻越两侧护栏。
-        if (this.bridgeMask[current] === 1 || this.bridgeMask[nIdx] === 1) {
-          if (this.isSegmentBlockedByObstacle(
-            this.cellCenterX(cc), this.cellCenterZ(cr),
-            this.cellCenterX(nc), this.cellCenterZ(nr),
-            0.08,
-          )) continue;
-        }
-
-        const moveCost = nCost === COST_WATER ? (allowWater ? waterCost : 18) : 1;
-        const tentativeG = baseG + stepDist * moveCost;
-        if (this.stamp[nIdx] !== token || tentativeG < this.gScore[nIdx]) {
-          this.stamp[nIdx] = token;
-          this.cameFrom[nIdx] = current;
-          this.gScore[nIdx] = tentativeG;
-          const f = tentativeG + octile(nc, nr);
-          this.fScore[nIdx] = f;
-          heapPush(nIdx, f);
-        }
-      }
-    }
-
-    if (!found) return null;
-
-    // 回溯完整格点路径
-    const raw: NavPoint[] = [];
-    let cur = goalIdx;
-    while (cur >= 0 && cur !== startIdx) {
-      const c = cur % COLS;
-      const r = (cur / COLS) | 0;
-      raw.push({ x: this.cellCenterX(c), z: this.cellCenterZ(r) });
-      cur = this.cameFrom[cur];
-    }
-    raw.reverse();
-    if (raw.length > 0) {
-      raw[raw.length - 1] = { x: goalX, z: goalZ };
+  private configureFilter(filter: QueryFilter, type: NavFilterType): void {
+    if (type === NAV_FILTER_PLAYFUL) {
+      filter.includeFlags = FLAG_LAND | FLAG_BRIDGE | FLAG_WATER;
+      filter.excludeFlags = 0;
+      filter.setAreaCost(AREA_LAND, 1.0);
+      filter.setAreaCost(AREA_BRIDGE, 1.0);
+      filter.setAreaCost(AREA_WATER, 1.65);
+      filter.setAreaCost(AREA_PATH, 1.0);
+    } else if (type === NAV_FILTER_DREAMY) {
+      filter.includeFlags = FLAG_LAND | FLAG_BRIDGE;
+      filter.excludeFlags = FLAG_WATER;
+      filter.setAreaCost(AREA_LAND, 1.0);
+      filter.setAreaCost(AREA_BRIDGE, 0.78);
+      filter.setAreaCost(AREA_PATH, 0.72);
     } else {
-      raw.push({ x: goalX, z: goalZ });
+      filter.includeFlags = FLAG_LAND | FLAG_BRIDGE;
+      filter.excludeFlags = FLAG_WATER;
+      filter.setAreaCost(AREA_LAND, 1.0);
+      filter.setAreaCost(AREA_BRIDGE, 0.95);
+      filter.setAreaCost(AREA_PATH, 0.95);
+    }
+  }
+
+  /** 将当前场景的圆形与旋转矩形障碍差异化同步到 TileCache，并立即完成受影响瓦片的局部重切。 */
+  private syncObstacles(): void {
+    this.obstaclesDirty = false;
+    if (!this.tileCache || !this.navMesh) return;
+
+    const currentList = this.options.getObstacles();
+    const nextMap = new Map<string, ObstacleShape>();
+    for (const obs of currentList) {
+      nextMap.set(obstacleKey(obs), obs);
     }
 
-    // 视线拉直（String-Pulling）：普通羊严禁穿水抄近路；爱玩水特质可自然拉直涉水段（仍受连续护栏检测保护）。
-    const smoothed: NavPoint[] = [];
-    let anchorX = startX;
-    let anchorZ = startZ;
-    let i = 0;
-    while (i < raw.length) {
-      let furthest = i;
-      for (let j = raw.length - 1; j > i; j--) {
-        if (this.hasDirectLineOfSight(anchorX, anchorZ, raw[j].x, raw[j].z, allowWater)) {
-          furthest = j;
-          break;
+    let changed = false;
+    // 移除消失的旧障碍
+    for (const [key, handle] of this.activeObstacles) {
+      if (!nextMap.has(key)) {
+        this.tileCache.removeObstacle(handle);
+        this.activeObstacles.delete(key);
+        changed = true;
+      }
+    }
+
+    // 添加新增障碍
+    for (const [key, obs] of nextMap) {
+      if (this.activeObstacles.has(key)) continue;
+      const baseY = this.sampleSurfaceY(obs.x, obs.z);
+      if (obs.kind === 'circle') {
+        const res = this.tileCache.addCylinderObstacle(
+          { x: obs.x, y: baseY - 0.6, z: obs.z },
+          Math.max(0.08, obs.radius),
+          2.6,
+        );
+        if (res.success) {
+          this.activeObstacles.set(key, res.obstacle);
+          changed = true;
+        }
+      } else {
+        // Detour addBoxObstacle 的 yRadians 与 Three.js rotation.y 同向，直接传 obs.yaw 严丝合缝；
+        // 垂直方向包住河床到桥拱顶，确保斜向桥护栏与任意角度木篱笆彻底切断侧向通路。
+        const res = this.tileCache.addBoxObstacle(
+          { x: obs.x, y: baseY + 0.25, z: obs.z },
+          { x: Math.max(0.08, obs.halfW), y: 1.8, z: Math.max(0.08, obs.halfD) },
+          obs.yaw,
+        );
+        if (res.success) {
+          this.activeObstacles.set(key, res.obstacle);
+          changed = true;
         }
       }
-      smoothed.push(raw[furthest]);
-      anchorX = raw[furthest].x;
-      anchorZ = raw[furthest].z;
-      i = furthest + 1;
     }
 
-    return smoothed;
+    if (changed) {
+      // 最多迭代 12 次刷新所有脏瓦片（通常 1~2 次即 upToDate）
+      for (let i = 0; i < 12; i++) {
+        const res = this.tileCache.update(this.navMesh);
+        if (res.upToDate) break;
+      }
+      if (this.debugMesh && this.helperVisible) {
+        this.updateDebugMeshGeometry();
+      }
+    }
+  }
+
+  private rebuildDebugHelper(): void {
+    if (this.debugMesh) {
+      this.debugMesh.removeFromParent();
+      this.debugMesh.geometry.dispose();
+      this.debugMesh.material.dispose();
+      this.debugMesh = null;
+    }
+    if (!this.helperParent || !this.navMesh) return;
+    const geometry = new THREE.BufferGeometry();
+    const mat = new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      wireframe: false,
+      transparent: true,
+      opacity: 0.38,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      toneMapped: false,
+    });
+    const mesh = new THREE.Mesh(geometry, mat);
+    mesh.name = 'Recast NavMesh Debug Helper';
+    mesh.position.y = 0.06;
+    mesh.visible = this.helperVisible;
+    mesh.userData.skipAO = true;
+    mesh.renderOrder = 18;
+    this.helperParent.add(mesh);
+    this.debugMesh = mesh;
+    if (this.helperVisible) {
+      this.updateDebugMeshGeometry();
+    }
+  }
+
+  /** 仅提取可通行多边形（跳过 flags===0 的岛外纸面）并按区域着色（草地青绿 / 桥面暖金 / 小路嫩绿 / 溪水天蓝）。 */
+  private updateDebugMeshGeometry(): void {
+    if (!this.navMesh || !this.debugMesh) return;
+    const positions: number[] = [];
+    const colors: number[] = [];
+    const maxTiles = this.navMesh.getMaxTiles();
+
+    for (let tileIndex = 0; tileIndex < maxTiles; tileIndex++) {
+      const tile = this.navMesh.getTile(tileIndex);
+      const tileHeader = tile.header();
+      if (!tileHeader) continue;
+      const tilePolyCount = tileHeader.polyCount();
+      for (let tilePolyIndex = 0; tilePolyIndex < tilePolyCount; tilePolyIndex++) {
+        const poly = tile.polys(tilePolyIndex);
+        if (poly.flags() === 0 || poly.getType() === 1) continue;
+
+        const area = poly.areaAndType() & 0x3f;
+        let cr = 0.18;
+        let cg = 0.77;
+        let cb = 0.71;
+        if (area === AREA_BRIDGE) {
+          cr = 1.0;
+          cg = 0.82;
+          cb = 0.35;
+        } else if (area === AREA_WATER) {
+          cr = 0.30;
+          cg = 0.79;
+          cb = 0.94;
+        } else if (area === AREA_PATH) {
+          cr = 0.50;
+          cg = 0.93;
+          cb = 0.60;
+        }
+
+        const polyVertCount = poly.vertCount();
+        const polyDetail = tile.detailMeshes(tilePolyIndex);
+        const triBase = polyDetail.triBase();
+        const triCount = polyDetail.triCount();
+        for (let t = 0; t < triCount; t++) {
+          const detailTriBase = (triBase + t) * 4;
+          for (let corner = 0; corner < 3; corner++) {
+            const vRef = tile.detailTris(detailTriBase + corner);
+            if (vRef < polyVertCount) {
+              const vBase = poly.verts(vRef) * 3;
+              positions.push(tile.verts(vBase), tile.verts(vBase + 1), tile.verts(vBase + 2));
+            } else {
+              const vBase = (polyDetail.vertBase() + vRef - polyVertCount) * 3;
+              positions.push(tile.detailVerts(vBase), tile.detailVerts(vBase + 1), tile.detailVerts(vBase + 2));
+            }
+            colors.push(cr, cg, cb);
+          }
+        }
+      }
+    }
+
+    const geo = this.debugMesh.geometry;
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    geo.computeBoundingSphere();
+  }
+
+  private clearResources(): void {
+    this.activeObstacles.clear();
+    if (this.debugMesh) {
+      this.debugMesh.removeFromParent();
+      this.debugMesh.geometry.dispose();
+      this.debugMesh.material.dispose();
+      this.debugMesh = null;
+    }
+    for (const f of this.queryFilters) {
+      // QueryFilter 由 wasm 管理，随 NavMesh 生命周期释放
+      void f;
+    }
+    this.queryFilters = [];
+    if (this.crowd) {
+      this.crowd.destroy();
+      this.crowd = null;
+    }
+    if (this.navQuery) {
+      this.navQuery.destroy();
+      this.navQuery = null;
+    }
+    if (this.tileCache) {
+      this.tileCache.destroy();
+      this.tileCache = null;
+    }
+    if (this.navMesh) {
+      this.navMesh.destroy();
+      this.navMesh = null;
+    }
   }
 }

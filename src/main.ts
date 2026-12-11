@@ -286,6 +286,8 @@ interface SheepDebug {
   isShowColliders(): boolean;
   setShowSheepPaths(enabled: boolean): void;
   isShowSheepPaths(): boolean;
+  setShowNavMesh(enabled: boolean): void;
+  isShowNavMesh(): boolean;
   setShowEcologyInspector(enabled: boolean): void;
   isShowEcologyInspector(): boolean;
   resetView(): void;
@@ -645,11 +647,19 @@ const getAllSolidObstacles = () => [
   ...props.getSheepStaticObstacles(),
 ];
 
+// 寻路动态障碍层：仅含玩家可增删/移动/开关锁的物件；桥护栏与村口路牌已随真实静态 Mesh 喂给 threeToTileCache，不再重复注入。
+const getDynamicNavObstacles = () => [
+  ...decorations.getSolidObstacles(),
+  ...fences.getSolidObstacles(),
+];
+
 const navGrid = new PastureNavGrid({
   field: diorama.field,
-  getObstacles: getAllSolidObstacles,
+  getStaticMeshes: () => [diorama.terrainMesh, ...props.getNavStaticMeshes()],
+  getObstacles: getDynamicNavObstacles,
   getBridgeSurfaceHeight: (x, z) => props.getBridgeSurfaceHeight(x, z),
 });
+navGrid.attachDebugHelper(engine.scene);
 
 flock.setObstacleProvider(getAllSolidObstacles);
 flock.setNavGrid(navGrid);
@@ -1132,11 +1142,14 @@ const captureCleanScreenshot = (): string | null => {
   flock.setSelectionRingHidden(true);
   const wasColliderVisible = colliderOverlay.isEnabled();
   const wasPathVisible = pathOverlay.isEnabled();
+  const wasNavMeshVisible = navGrid.isDebugMeshVisible();
   if (wasColliderVisible) colliderOverlay.setEnabled(false);
   if (wasPathVisible) pathOverlay.setEnabled(false);
+  if (wasNavMeshVisible) navGrid.setDebugMeshVisible(false);
   const dataUrl = engine.captureScreenshot();
   if (wasColliderVisible) colliderOverlay.setEnabled(true);
   if (wasPathVisible) pathOverlay.setEnabled(true);
+  if (wasNavMeshVisible) navGrid.setDebugMeshVisible(true);
   flock.setSelectionRingHidden(false);
   cornerControls.setHiddenForCapture(false);
   debugConsole?.setHiddenForCapture(false);
@@ -1444,6 +1457,7 @@ debugConsole = new DebugConsole({
       postProcessing: engine.isPostProcessingEnabled(),
       showColliders: colliderOverlay.isEnabled(),
       showSheepPaths: pathOverlay.isEnabled(),
+      showNavMesh: navGrid.isDebugMeshVisible(),
       showEcologyInspector: ecologyInspector.isVisible(),
       avgPlantGrowth,
       placingType:
@@ -1679,6 +1693,7 @@ debugConsole = new DebugConsole({
   },
   onSetShowColliders: (enabled) => colliderOverlay.setEnabled(enabled),
   onSetShowSheepPaths: (enabled) => pathOverlay.setEnabled(enabled),
+  onSetShowNavMesh: (enabled) => navGrid.setDebugMeshVisible(enabled),
   onSetShowEcologyInspector: (enabled) => ecologyInspector.setVisible(enabled),
   onResetView: () => pastureCamera.resetView(),
   onSaveNow: () => persistSaveNow(),
@@ -1840,16 +1855,19 @@ window.addEventListener('pagehide', (event) => {
 window.addEventListener('beforeunload', () => persistSaveNow());
 
 engine.onResize((width, height) => pastureCamera.resize(width, height));
-let lastBridgeNavReady = props.getBridgeWaypoints().ready;
+let lastBridgeNavReady = props.isBridgeNavReady();
+let lastStageNavBucket = Math.round(diorama.field.expansionProgress * 2);
 engine.onUpdate((dt, elapsed) => {
   autoSaveElapsed += dt;
   totalPlaySeconds += dt;
   if (autoSaveElapsed >= AUTO_SAVE_INTERVAL_SECONDS) persistSaveNow();
 
-  const bridgeNavReady = props.getBridgeWaypoints().ready;
-  if (bridgeNavReady !== lastBridgeNavReady) {
+  const bridgeNavReady = props.isBridgeNavReady();
+  const stageNavBucket = Math.round(diorama.field.expansionProgress * 2);
+  if (bridgeNavReady !== lastBridgeNavReady || stageNavBucket !== lastStageNavBucket) {
     lastBridgeNavReady = bridgeNavReady;
-    navGrid.markDirty();
+    lastStageNavBucket = stageNavBucket;
+    navGrid.markTerrainDirty();
   }
 
   motesTime.value = elapsed;
@@ -1987,6 +2005,11 @@ window.__sheepDebug = {
     debugConsole?.refresh();
   },
   isShowSheepPaths: () => pathOverlay.isEnabled(),
+  setShowNavMesh: (enabled) => {
+    navGrid.setDebugMeshVisible(enabled);
+    debugConsole?.refresh();
+  },
+  isShowNavMesh: () => navGrid.isDebugMeshVisible(),
   setShowEcologyInspector: (enabled) => {
     ecologyInspector.setVisible(enabled);
     debugConsole?.refresh();
