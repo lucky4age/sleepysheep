@@ -82,6 +82,7 @@ export class PastureCamera {
   private readonly defaultTargetX: number;
   private readonly defaultTargetZ: number;
   private readonly targetSpring: Spring2D;
+  private readonly targetYOffsetSpring: Spring1D;
   private readonly azimuthSpring: Spring1D;
   private readonly elevationSpring: Spring1D;
 
@@ -130,6 +131,7 @@ export class PastureCamera {
     this.defaultTargetX = (this.panBounds.minX + this.panBounds.maxX) * 0.5;
     this.defaultTargetZ = (this.panBounds.minZ + this.panBounds.maxZ) * 0.5;
     this.targetSpring = new Spring2D(this.defaultTargetX, this.defaultTargetZ, TACTILE_SNAP_PRESETS.gentle);
+    this.targetYOffsetSpring = new Spring1D(0, TACTILE_SNAP_PRESETS.gentle);
     this.azimuthSpring = new Spring1D(
       this.defaultAzimuthRad,
       TACTILE_SNAP_PRESETS.gentle,
@@ -151,6 +153,7 @@ export class PastureCamera {
   update(dt: number): void {
     this.distanceSpring.step(dt);
     this.targetSpring.step(dt);
+    this.targetYOffsetSpring.step(dt);
     this.azimuthSpring.step(dt);
     this.elevationSpring.step(dt);
 
@@ -176,7 +179,8 @@ export class PastureCamera {
       0,
       1,
     );
-    const targetY = 0.36 * Math.max(lowView, closeView * 0.75);
+    const baseTargetY = 0.36 * Math.max(lowView, closeView * 0.75);
+    const targetY = Math.max(baseTargetY, this.targetYOffsetSpring.value);
     const cameraY = Math.max(targetY + offsetY, 0.42);
 
     this.camera.position.set(
@@ -200,6 +204,7 @@ export class PastureCamera {
     const cx = (this.panBounds.minX + this.panBounds.maxX) * 0.5;
     const cz = (this.panBounds.minZ + this.panBounds.maxZ) * 0.5;
     this.targetSpring.setTarget(cx, cz);
+    this.targetYOffsetSpring.setTarget(0);
     this.elevationSpring.setTarget(this.defaultElevationRad);
 
     // 方位角沿最短角度回到默认朝向，避免旋转多圈后才复位。
@@ -241,9 +246,12 @@ export class PastureCamera {
    * 复用边界钳制逻辑夹紧注视点；显式传入 preferredDistance 时按该距离平滑缩放，
    * 否则当镜头较远（target > 11）时柔和拉近到 8.5，便于近看聚焦目标。
    */
-  focusOn(x: number, z: number, preferredDistance?: number): void {
+  focusOn(x: number, z: number, preferredDistance?: number, targetY?: number): void {
     const clamped = this.clampToSafeTarget(x, z);
     this.targetSpring.setTarget(clamped.x, clamped.z);
+    this.targetYOffsetSpring.setTarget(
+      typeof targetY === 'number' && Number.isFinite(targetY) ? Math.max(0, targetY) : 0,
+    );
     if (typeof preferredDistance === 'number' && Number.isFinite(preferredDistance)) {
       const clampedDist = THREE.MathUtils.clamp(preferredDistance, this.minDistance, this.maxDistance);
       this.distanceSpring.setTarget(clampedDist);
@@ -254,10 +262,13 @@ export class PastureCamera {
     }
   }
 
-  /** 持续跟踪目标世界坐标（仅更新注视点，保留玩家自由缩放与 360° 旋转）。 */
-  followPoint(x: number, z: number): void {
+  /** 持续跟踪目标世界坐标（同步对准目标重心高度，保留玩家自由缩放与 360° 旋转）。 */
+  followPoint(x: number, z: number, targetY?: number): void {
     const safe = this.clampToSafeTarget(x, z);
     this.targetSpring.setTarget(safe.x, safe.z);
+    if (typeof targetY === 'number' && Number.isFinite(targetY)) {
+      this.targetYOffsetSpring.setTarget(Math.max(0, targetY));
+    }
   }
 
   dispose(): void {
@@ -313,6 +324,7 @@ export class PastureCamera {
       this.lastMiddleDownTime = now;
       this.lastMiddleDownX = event.clientX;
       this.lastMiddleDownY = event.clientY;
+      this.targetYOffsetSpring.setTarget(0);
       this.onUserPan?.();
       mode = 'pan';
     } else {

@@ -12,6 +12,7 @@ export interface DebugConsoleSnapshot {
   powerSave: boolean;
   postProcessing: boolean;
   showColliders: boolean;
+  showSheepPaths: boolean;
   showEcologyInspector: boolean;
   avgPlantGrowth: number | null;
   placingType: DecorationType | null;
@@ -39,6 +40,7 @@ export interface DebugConsoleOptions {
   onSetPostProcessing: (enabled: boolean) => void;
   onSetPowerSave: (enabled: boolean) => void;
   onSetShowColliders: (enabled: boolean) => void;
+  onSetShowSheepPaths: (enabled: boolean) => void;
   onSetShowEcologyInspector: (enabled: boolean) => void;
   onResetView: () => void;
   onSaveNow: () => void;
@@ -366,6 +368,7 @@ export class DebugConsole {
   private readonly postBtn: HTMLButtonElement;
   private readonly powerBtn: HTMLButtonElement;
   private readonly colliderBtn: HTMLButtonElement;
+  private readonly pathBtn: HTMLButtonElement;
   private readonly ecologyBtn: HTMLButtonElement;
   private readonly resetBtn: HTMLButtonElement;
 
@@ -679,6 +682,13 @@ export class DebugConsole {
       this.refresh();
       this.setStatus(next ? '已显示：橙=物件OBB · 蓝=小羊核心 · 绿=桥栏路点' : '碰撞体积线框已关闭');
     });
+    this.pathBtn = this.button('小羊行动路线', () => {
+      const snap = this.options.getSnapshot();
+      const next = !snap.showSheepPaths;
+      this.options.onSetShowSheepPaths(next);
+      this.refresh();
+      this.setStatus(next ? '已显示路线：蓝=喝水 · 绿=吃草 · 紫=休息 · 金=摇铃 · 粉=社交' : '小羊行动路线已关闭');
+    });
     this.ecologyBtn = this.button('展开羊群花名册', () => {
       const snap = this.options.getSnapshot();
       const next = !snap.showEcologyInspector;
@@ -694,6 +704,7 @@ export class DebugConsole {
       this.postBtn,
       this.powerBtn,
       this.colliderBtn,
+      this.pathBtn,
       this.ecologyBtn,
       resetViewBtn,
     );
@@ -782,6 +793,7 @@ export class DebugConsole {
     this.postBtn.classList.toggle('dc-btn--active', snap.postProcessing);
     this.powerBtn.classList.toggle('dc-btn--active', snap.powerSave);
     this.colliderBtn.classList.toggle('dc-btn--active', snap.showColliders);
+    this.pathBtn.classList.toggle('dc-btn--active', snap.showSheepPaths);
     this.ecologyBtn.classList.toggle('dc-btn--active', snap.showEcologyInspector);
 
     if (snap.avgPlantGrowth !== null) {

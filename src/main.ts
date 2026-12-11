@@ -25,6 +25,7 @@ import { BreedCodexPanel } from './ui/breedCodex';
 import { DebugConsole } from './ui/debugConsole';
 import { EcologyInspector } from './ui/ecologyInspector';
 import { ColliderDebugOverlay } from './ui/colliderDebugOverlay';
+import { PathDebugOverlay } from './ui/pathDebugOverlay';
 import { PropToolbar } from './ui/propToolbar';
 import { SheepToolbar } from './ui/sheepToolbar';
 import { TransientWoolHud } from './ui/transientHud';
@@ -283,6 +284,8 @@ interface SheepDebug {
   isPostProcessing(): boolean;
   setShowColliders(enabled: boolean): void;
   isShowColliders(): boolean;
+  setShowSheepPaths(enabled: boolean): void;
+  isShowSheepPaths(): boolean;
   setShowEcologyInspector(enabled: boolean): void;
   isShowEcologyInspector(): boolean;
   resetView(): void;
@@ -586,6 +589,13 @@ const colliderOverlay = new ColliderDebugOverlay({
 });
 engine.scene.add(colliderOverlay.group);
 
+const pathOverlay = new PathDebugOverlay({
+  field: diorama.field,
+  getBridgeSurfaceHeight: (x, z) => props.getBridgeSurfaceHeight(x, z),
+  getPaths: () => flock.getDebugPaths(),
+});
+engine.scene.add(pathOverlay.group);
+
 const syncWishNotes = () => {
   decorations.setWishNoteTints(activeWishes.map((w) => w.noteTint));
 };
@@ -682,7 +692,7 @@ const ecologyInspector = new EcologyInspector({
     const agent = flock.agents.find((s) => s.id === id);
     if (!agent) return;
     followedSheepId = id;
-    pastureCamera.focusOn(agent.x, agent.z, 7.6);
+    pastureCamera.focusOn(agent.x, agent.z, 7.6, agent.mesh.root.position.y + 0.32);
     ecologyInspector.refreshNow();
   },
   onRosterChange: () => debugConsole?.refresh(),
@@ -1121,9 +1131,12 @@ const captureCleanScreenshot = (): string | null => {
   // 截图同步渲染一帧，必须在 render 前立即隐藏光环（仅视觉隐藏，保留选中状态）。
   flock.setSelectionRingHidden(true);
   const wasColliderVisible = colliderOverlay.isEnabled();
+  const wasPathVisible = pathOverlay.isEnabled();
   if (wasColliderVisible) colliderOverlay.setEnabled(false);
+  if (wasPathVisible) pathOverlay.setEnabled(false);
   const dataUrl = engine.captureScreenshot();
   if (wasColliderVisible) colliderOverlay.setEnabled(true);
+  if (wasPathVisible) pathOverlay.setEnabled(true);
   flock.setSelectionRingHidden(false);
   cornerControls.setHiddenForCapture(false);
   debugConsole?.setHiddenForCapture(false);
@@ -1430,6 +1443,7 @@ debugConsole = new DebugConsole({
       powerSave: engine.isPowerSave(),
       postProcessing: engine.isPostProcessingEnabled(),
       showColliders: colliderOverlay.isEnabled(),
+      showSheepPaths: pathOverlay.isEnabled(),
       showEcologyInspector: ecologyInspector.isVisible(),
       avgPlantGrowth,
       placingType:
@@ -1664,6 +1678,7 @@ debugConsole = new DebugConsole({
     scheduleSave();
   },
   onSetShowColliders: (enabled) => colliderOverlay.setEnabled(enabled),
+  onSetShowSheepPaths: (enabled) => pathOverlay.setEnabled(enabled),
   onSetShowEcologyInspector: (enabled) => ecologyInspector.setVisible(enabled),
   onResetView: () => pastureCamera.resetView(),
   onSaveNow: () => persistSaveNow(),
@@ -1851,7 +1866,7 @@ engine.onUpdate((dt, elapsed) => {
   if (followedSheepId !== null) {
     const followed = flock.agents.find((s) => s.id === followedSheepId);
     if (followed) {
-      pastureCamera.followPoint(followed.x, followed.z);
+      pastureCamera.followPoint(followed.x, followed.z, followed.mesh.root.position.y + 0.32);
     } else {
       followedSheepId = null;
     }
@@ -1946,6 +1961,7 @@ engine.onUpdate((dt, elapsed) => {
   sheepToolbar.update(dt, pastureCamera.camera);
   propToolbar.update(dt, pastureCamera.camera);
   colliderOverlay.update();
+  pathOverlay.update();
   ecologyInspector.update(dt);
 });
 engine.start(pastureCamera.camera);
@@ -1966,6 +1982,11 @@ window.__sheepDebug = {
     debugConsole?.refresh();
   },
   isShowColliders: () => colliderOverlay.isEnabled(),
+  setShowSheepPaths: (enabled) => {
+    pathOverlay.setEnabled(enabled);
+    debugConsole?.refresh();
+  },
+  isShowSheepPaths: () => pathOverlay.isEnabled(),
   setShowEcologyInspector: (enabled) => {
     ecologyInspector.setVisible(enabled);
     debugConsole?.refresh();
