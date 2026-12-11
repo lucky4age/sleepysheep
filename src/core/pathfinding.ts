@@ -452,7 +452,7 @@ export class PastureNavGrid {
       detailSampleDist: 6,
       detailSampleMaxError: 1,
       expectedLayersPerTile: 3,
-      maxObstacles: 256,
+      maxObstacles: 512,
       tileCacheMeshProcess: meshProcess,
     });
 
@@ -522,6 +522,15 @@ export class PastureNavGrid {
     }
   }
 
+  /** 立即冲刷 TileCache 内部障碍队列（Detour 单批队列上限为 64，超过会静默丢弃后续障碍）。 */
+  private flushTileCache(): void {
+    if (!this.tileCache || !this.navMesh) return;
+    for (let i = 0; i < 64; i++) {
+      const res = this.tileCache.update(this.navMesh);
+      if (res.upToDate) break;
+    }
+  }
+
   /** 将当前场景的圆形与旋转矩形障碍差异化同步到 TileCache，并立即完成受影响瓦片的局部重切。 */
   private syncObstacles(): void {
     this.obstaclesDirty = false;
@@ -534,50 +543,66 @@ export class PastureNavGrid {
     }
 
     let changed = false;
+    let pendingRequests = 0;
+    const flushIfNeeded = () => {
+      if (pendingRequests >= 48) {
+        this.flushTileCache();
+        pendingRequests = 0;
+      }
+    };
+
     // 移除消失的旧障碍
     for (const [key, handle] of this.activeObstacles) {
       if (!nextMap.has(key)) {
         this.tileCache.removeObstacle(handle);
         this.activeObstacles.delete(key);
         changed = true;
+        pendingRequests += 1;
+        flushIfNeeded();
       }
     }
 
-    // 添加新增障碍
+    // 添加新增障碍（分批 flush 防止超过 Detour 64 请求队列上限；
+    // Detour TileCache 动态障碍不会自动按 walkableRadius 膨胀，手动补齐 0.14m 代理清距，与静态网格侵蚀保持一致）
+    const OBSTACLE_CLEARANCE = 0.14;
     for (const [key, obs] of nextMap) {
       if (this.activeObstacles.has(key)) continue;
       const baseY = this.sampleSurfaceY(obs.x, obs.z);
       if (obs.kind === 'circle') {
         const res = this.tileCache.addCylinderObstacle(
           { x: obs.x, y: baseY - 0.6, z: obs.z },
-          Math.max(0.08, obs.radius),
+          Math.max(0.12, obs.radius + OBSTACLE_CLEARANCE),
           2.6,
         );
         if (res.success) {
           this.activeObstacles.set(key, res.obstacle);
           changed = true;
+          pendingRequests += 1;
+          flushIfNeeded();
         }
       } else {
         // Detour addBoxObstacle 的 yRadians 与 Three.js rotation.y 同向，直接传 obs.yaw 严丝合缝；
-        // 垂直方向包住河床到桥拱顶，确保斜向桥护栏与任意角度木篱笆彻底切断侧向通路。
+        // 补齐清距后，任意斜向木篱笆与锁门在 NavMesh 上形成 ~0.48m 清晰隔离带，小羊圆身绝不穿模。
         const res = this.tileCache.addBoxObstacle(
           { x: obs.x, y: baseY + 0.25, z: obs.z },
-          { x: Math.max(0.08, obs.halfW), y: 1.8, z: Math.max(0.08, obs.halfD) },
+          {
+            x: Math.max(0.14, obs.halfW + 0.10),
+            y: 1.8,
+            z: Math.max(0.14, obs.halfD + OBSTACLE_CLEARANCE),
+          },
           obs.yaw,
         );
         if (res.success) {
           this.activeObstacles.set(key, res.obstacle);
           changed = true;
+          pendingRequests += 1;
+          flushIfNeeded();
         }
       }
     }
 
     if (changed) {
-      // 最多迭代 12 次刷新所有脏瓦片（通常 1~2 次即 upToDate）
-      for (let i = 0; i < 12; i++) {
-        const res = this.tileCache.update(this.navMesh);
-        if (res.upToDate) break;
-      }
+      this.flushTileCache();
       if (this.debugMesh && this.helperVisible) {
         this.updateDebugMeshGeometry();
       }
