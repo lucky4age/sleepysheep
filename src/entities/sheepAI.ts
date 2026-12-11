@@ -11,7 +11,14 @@ import {
   resolveCapsuleObstacles,
   type ObstacleShape,
 } from '../core/obstacles';
-import type { PastureNavGrid } from '../core/pathfinding';
+import type { CrowdAgent } from 'recast-navigation';
+import {
+  NAV_FILTER_DREAMY,
+  NAV_FILTER_NORMAL,
+  NAV_FILTER_PLAYFUL,
+  type NavFilterType,
+  type PastureNavGrid,
+} from '../core/pathfinding';
 import type { EcologyField, EcologyQueryWeights } from '../systems/ecologyField';
 import {
   createEmptyExposure,
@@ -414,6 +421,12 @@ interface SheepRuntime {
   slopeRoll: number;
   /** 当前生理目标中途受阻后的原地重算次数，避免反复卡死在不可达区域。 */
   goalRetryCount: number;
+  /** Detour Crowd 群体避让与 NavMesh 走廊移动代理。 */
+  crowdAgent: CrowdAgent | null;
+  crowdDestX: number;
+  crowdDestZ: number;
+  crowdMoving: boolean;
+  wasExternalControl: boolean;
 }
 
 export class SheepFlock {
@@ -443,8 +456,9 @@ export class SheepFlock {
   private bridgeWaypointsProvider: (() => BridgeWaypointsLike) | null = null;
   /** 实体障碍提供器；用于散步选点避让与每帧胶囊硬投影防穿模。 */
   private obstacleProvider: (() => ReadonlyArray<CircleObstacle>) | null = null;
-  /** 2D 网格 A* 寻路器；让小羊在围栏前自动寻找小木门、跨溪自动走小木桥。 */
+  /** 2D 网格 A* / Recast Detour 导航系统。 */
   private navGrid: PastureNavGrid | null = null;
+  private syncedNavGeneration = 0;
   private ecologyField: EcologyField | null = null;
   private waterSipHandler: ((x: number, z: number, strength: number) => void) | null = null;
   private readonly emotes = new SheepEmoteLayer();
@@ -499,23 +513,38 @@ export class SheepFlock {
     return this.selectedSheepId;
   }
 
-  /** 返回当前正在行走的小羊实时路径快照（供调试台 3D 行动路线可视化使用）。 */
+  /** 返回当前正在行走的小羊实时路径快照（使用 Detour 完整漏斗路径，绝不把局部拐点硬连终点造成穿墙假象）。 */
   getDebugPaths(): SheepDebugPath[] {
     const out: SheepDebugPath[] = [];
     for (const rt of this.runtimes) {
       const a = rt.agent;
       if (a.externalControl || (a.state !== 'walk' && a.state !== 'wade')) continue;
-      const points: Array<{ x: number; z: number }> = [
-        { x: a.x, z: a.z },
-        { x: rt.targetX, z: rt.targetZ },
-      ];
-      for (const wp of rt.waypoints) points.push({ x: wp.x, z: wp.z });
-      out.push({
-        id: a.id,
-        goal: rt.goal,
-        selected: this.selectedSheepId === a.id,
-        points,
-      });
+      const points: Array<{ x: number; z: number }> = [{ x: a.x, z: a.z }];
+      if (rt.crowdAgent && rt.crowdMoving) {
+        const filterType = this.getTraitNavFilter(a);
+        const full = this.navGrid?.findPath(a.x, a.z, rt.crowdDestX, rt.crowdDestZ, {
+          filterType,
+          allowWater: this.canWadeStream(a),
+        });
+        if (full && full.length > 0) {
+          for (const p of full) points.push({ x: p.x, z: p.z });
+        } else {
+          // 仅展示 Detour 真实的局部拐点，不再用假直线硬连终点
+          const corners = rt.crowdAgent.corners();
+          for (const c of corners) points.push({ x: c.x, z: c.z });
+        }
+      } else {
+        points.push({ x: rt.targetX, z: rt.targetZ });
+        for (const wp of rt.waypoints) points.push({ x: wp.x, z: wp.z });
+      }
+      if (points.length >= 2) {
+        out.push({
+          id: a.id,
+          goal: rt.goal,
+          selected: this.selectedSheepId === a.id,
+          points,
+        });
+      }
     }
     return out;
   }
@@ -712,8 +741,80 @@ export class SheepFlock {
     const step = clamp(dt, 0, 0.1);
     this.waterCheckTimer = Math.max(0, this.waterCheckTimer - step);
     this.emotes.update(step, elapsed);
+    this.syncCrowdBeforeStep();
+    this.navGrid?.stepCrowd(step);
     for (const runtime of this.runtimes) this.updateAgent(runtime, step, elapsed);
     this.updateSelectionRing(step, elapsed);
+  }
+
+  /** 将小羊群同步到 Detour Crowd（处理 WASM 就绪、扩建/修桥重绑、拎起传送与静止占位）。 */
+  private syncCrowdBeforeStep(): void {
+    const nav = this.navGrid;
+    if (!nav || !nav.isReady()) return;
+
+    const gen = nav.getGeneration();
+    if (gen !== this.syncedNavGeneration) {
+      this.syncedNavGeneration = gen;
+      for (const rt of this.runtimes) {
+        rt.crowdAgent = null;
+      }
+    }
+
+    for (const rt of this.runtimes) {
+      const a = rt.agent;
+      const filterType = this.getTraitNavFilter(a);
+      if (!rt.crowdAgent) {
+        rt.crowdAgent = nav.addCrowdAgent(a.x, a.z, {
+          radius: a.lifeStage === 'lamb' ? 0.19 : 0.26,
+          maxSpeed: 0.72,
+          filterType,
+        });
+        if (rt.crowdAgent && (a.state === 'walk' || a.state === 'wade') && rt.crowdMoving) {
+          const dest = nav.snapToNavMesh(rt.crowdDestX, rt.crowdDestZ, filterType);
+          if (dest) rt.crowdAgent.requestMoveTarget(dest);
+        }
+      }
+      const ca = rt.crowdAgent;
+      if (!ca) continue;
+
+      if (a.externalControl) {
+        rt.wasExternalControl = true;
+        if (rt.crowdMoving) {
+          ca.resetMoveTarget();
+          rt.crowdMoving = false;
+        }
+        continue;
+      }
+
+      // 幼羊成长为成羊后同步更新 Crowd 避让半径。
+      const desiredRadius = a.lifeStage === 'lamb' ? 0.19 : 0.25;
+      if (Math.abs(ca.radius - desiredRadius) > 0.02) {
+        ca.radius = desiredRadius;
+      }
+
+      if (rt.wasExternalControl) {
+        rt.wasExternalControl = false;
+        const snapped = nav.snapToNavMesh(a.x, a.z, filterType)
+          ?? { x: a.x, y: this.field.getGroundHeight(a.x, a.z), z: a.z };
+        ca.teleport(snapped);
+        ca.resetMoveTarget();
+        rt.crowdMoving = false;
+      }
+
+      if (a.state !== 'walk' && a.state !== 'wade') {
+        if (rt.crowdMoving) {
+          ca.resetMoveTarget();
+          rt.crowdMoving = false;
+        }
+        // 非行走态（如 hop 小跳落地、静态微调）若与 Crowd 内部位置产生偏差，立刻同步避免下次起步瞬移。
+        const caPos = ca.position();
+        if (Math.hypot(caPos.x - a.x, caPos.z - a.z) > 0.08) {
+          const snapped = nav.snapToNavMesh(a.x, a.z, filterType)
+            ?? { x: a.x, y: this.field.getGroundHeight(a.x, a.z), z: a.z };
+          ca.teleport(snapped);
+        }
+      }
+    }
   }
 
   /** 弹簧步进 + 光环跟随选中羊；无选中 / 淡出到底时隐藏。 */
@@ -936,7 +1037,12 @@ export class SheepFlock {
     const index = this.agents.findIndex((agent) => agent.id === id);
     if (index < 0) return null;
     const agent = this.agents[index];
-    const snapshot = this.toSavedSheep(agent, this.runtimes[index]);
+    const rt = this.runtimes[index];
+    if (rt.crowdAgent) {
+      this.navGrid?.removeCrowdAgent(rt.crowdAgent);
+      rt.crowdAgent = null;
+    }
+    const snapshot = this.toSavedSheep(agent, rt);
     this.group.remove(agent.mesh.root);
     agent.mesh.dispose();
     this.agents.splice(index, 1);
@@ -1259,6 +1365,11 @@ export class SheepFlock {
       slopePitch: 0,
       slopeRoll: 0,
       goalRetryCount: 0,
+      crowdAgent: null,
+      crowdDestX: agent.x,
+      crowdDestZ: agent.z,
+      crowdMoving: false,
+      wasExternalControl: false,
     };
     // 错开初始状态与计时器，避免整齐划一的机械感。
     const roll = this.random();
@@ -1487,9 +1598,11 @@ export class SheepFlock {
         const dz = b.z - z;
         if (dx * dx + dz * dz < r2) return true;
       } else if (other.pendingIntent !== 'none') {
-        const dest = other.waypoints.length > 0
-          ? other.waypoints[other.waypoints.length - 1]
-          : { x: other.targetX, z: other.targetZ };
+        const dest = other.crowdMoving
+          ? { x: other.crowdDestX, z: other.crowdDestZ }
+          : (other.waypoints.length > 0
+            ? other.waypoints[other.waypoints.length - 1]
+            : { x: other.targetX, z: other.targetZ });
         const dx = dest.x - x;
         const dz = dest.z - z;
         if (dx * dx + dz * dz < r2) return true;
@@ -1528,7 +1641,14 @@ export class SheepFlock {
     }
     if (!foundWater) return null;
     // 从水岸线往岸侧退 0.20m 站稳：前蹄挨着水边、低头鼻尖正好亲到清澈水面。
-    const stand = { x: curX - dir * 0.20, z };
+    let stand = { x: curX - dir * 0.20, z };
+    // 若 NavMesh 已就绪，将饮水落点贴合到 NavMesh 合法陆地表面，避免落点超出网格边缘导致无法到达。
+    if (this.navGrid?.isReady()) {
+      const snapped = this.navGrid.snapToNavMesh(stand.x, stand.z, NAV_FILTER_NORMAL);
+      if (snapped && Math.hypot(snapped.x - stand.x, snapped.z - stand.z) <= 0.35) {
+        stand = { x: snapped.x, z: snapped.z };
+      }
+    }
     if (!this.isDrinkStandPoint(stand.x, stand.z, obstacles)) return null;
     return this.getSipPoint(stand.x, stand.z) ? stand : null;
   }
@@ -1947,31 +2067,25 @@ export class SheepFlock {
     return agent.traitId === 'playful';
   }
 
-  /** 计算从当前位置到目标点的真实 A* 步行路线及实际路程（不可达返回 null）。 */
+  /** 将小羊特质映射到对应的 Detour QueryFilter（原生支持区域通行权与路径偏好）。 */
+  private getTraitNavFilter(agent: SheepAgent): NavFilterType {
+    if (agent.traitId === 'playful') return NAV_FILTER_PLAYFUL;
+    if (agent.traitId === 'dreamy') return NAV_FILTER_DREAMY;
+    return NAV_FILTER_NORMAL;
+  }
+
+  /** 计算从当前位置到目标点的真实 Detour NavMesh 步行路线及实际路程（不可达返回 null）。 */
   private computeRoute(
-    rt: SheepRuntime, tx: number, tz: number, allowDirectWade = false, preferBridge = false,
+    rt: SheepRuntime, tx: number, tz: number, allowDirectWade = false, _preferBridge = false,
   ): { path: PasturePoint[] | null; length: number } | null {
     const a = rt.agent;
     const nav = this.navGrid;
     const allowWater = allowDirectWade || this.canWadeStream(a);
-    const navOpts = { allowWater, waterCost: allowWater ? 2.0 : 18 };
-    let path = nav && !allowDirectWade
-      ? nav.findPath(a.x, a.z, tx, tz, navOpts)
+    const filterType: NavFilterType = allowWater ? NAV_FILTER_PLAYFUL : this.getTraitNavFilter(a);
+    const path = nav && !allowDirectWade
+      ? nav.findPath(a.x, a.z, tx, tz, { allowWater, filterType })
       : undefined;
     if (path === null || path?.length === 0) return null;
-    if (path && nav && preferBridge && !allowWater) {
-      const bridge = this.bridgeWaypointsProvider?.();
-      const startSide = a.x - this.field.getStreamCenterX(a.z);
-      const endSide = tx - this.field.getStreamCenterX(tz);
-      if (bridge?.ready && startSide * endSide < -0.15) {
-        const entry = startSide > 0 ? bridge.east : bridge.west;
-        const exit = startSide > 0 ? bridge.west : bridge.east;
-        const approach = nav.findPath(a.x, a.z, entry.x, entry.z, navOpts);
-        const deck = nav.findPath(entry.x, entry.z, exit.x, exit.z, navOpts);
-        const departure = nav.findPath(exit.x, exit.z, tx, tz, navOpts);
-        if (approach && deck && departure) path = [...approach, ...deck, ...departure];
-      }
-    }
     if (path) {
       let length = 0;
       let px = a.x;
@@ -1998,33 +2112,36 @@ export class SheepFlock {
     rt.stuckTimer = 0;
     rt.progressX = a.x;
     rt.progressZ = a.z;
+    rt.crowdDestX = tx;
+    rt.crowdDestZ = tz;
+    rt.crowdMoving = false;
+
+    // 优先交由 Detour Crowd 执行工业级 NavMesh 走廊移动与群体 RVO 避让。
+    if (rt.crowdAgent && this.navGrid?.isReady() && !allowDirectWade) {
+      const filterType = this.getTraitNavFilter(a);
+      const snapped = this.navGrid.snapToNavMesh(tx, tz, filterType);
+      if (snapped) {
+        rt.crowdDestX = snapped.x;
+        rt.crowdDestZ = snapped.z;
+        rt.targetX = snapped.x;
+        rt.targetZ = snapped.z;
+        rt.crowdAgent.requestMoveTarget(snapped);
+        rt.crowdMoving = true;
+        rt.stateDuration = Math.max(rt.stateDuration, 8 + route.length * 3.2);
+        return;
+      }
+    }
+
     if (route.path) {
       for (const p of route.path) rt.waypoints.push({ x: p.x, z: p.z });
       const first = rt.waypoints.shift()!;
       rt.targetX = first.x;
       rt.targetZ = first.z;
-      // 无论 A* 路径是否被拉直成单段，一律按真实路程给足时间，杜绝长路程走一半超时重算。
+      // 无论路径是否被拉直成单段，一律按真实路程给足时间，杜绝长路程走一半超时重算。
       rt.stateDuration = Math.max(rt.stateDuration, 8 + route.length * 3.2);
       return;
     }
 
-    const bridge = this.bridgeWaypointsProvider?.();
-    if (bridge?.ready) {
-      const startSide = a.x - this.field.getStreamCenterX(a.z);
-      const endSide = tx - this.field.getStreamCenterX(tz);
-      if (!allowDirectWade && startSide * endSide < -0.15) {
-        const routePts = startSide > 0
-          ? [bridge.east, bridge.center, bridge.west]
-          : [bridge.west, bridge.center, bridge.east];
-        for (const p of routePts) rt.waypoints.push({ x: p.x, z: p.z });
-        rt.waypoints.push({ x: tx, z: tz });
-        const first = rt.waypoints.shift()!;
-        rt.targetX = first.x;
-        rt.targetZ = first.z;
-        rt.stateDuration = Math.max(rt.stateDuration, 12);
-        return;
-      }
-    }
     rt.targetX = tx;
     rt.targetZ = tz;
   }
@@ -2413,6 +2530,7 @@ export class SheepFlock {
     let moveX = 0;
     let moveZ = 0;
     let poseWalkSpeed = 0;
+    let crowdDriven = false;
     const prevX = a.x;
     const prevZ = a.z;
     const prevYaw = a.yaw;
@@ -2504,9 +2622,36 @@ export class SheepFlock {
 
         const dx = rt.targetX - a.x;
         const dz = rt.targetZ - a.z;
-        const dist = Math.hypot(dx, dz);
+        const dist = rt.crowdAgent && rt.crowdMoving
+          ? Math.hypot(rt.crowdDestX - a.x, rt.crowdDestZ - a.z)
+          : Math.hypot(dx, dz);
         let yieldingOrTurning = false;
-        if (dist > 0.001) {
+        let crowdSettledNearGoal = false;
+
+        if (rt.crowdAgent && rt.crowdMoving) {
+          // 工业级 Detour Crowd 驱动：由 Recast NavMesh 走廊 + RVO 群体避让直接输出平滑位置与速度。
+          crowdDriven = true;
+          const desiredSpeed = speed * (wading ? 0.65 : 1);
+          if (Math.abs(rt.crowdAgent.maxSpeed - desiredSpeed) > 0.02) {
+            rt.crowdAgent.maxSpeed = desiredSpeed;
+          }
+          const cPos = rt.crowdAgent.position();
+          const cVel = rt.crowdAgent.velocity();
+          const vMag = Math.hypot(cVel.x, cVel.z);
+          if (vMag > 0.04) {
+            const targetYaw = Math.atan2(cVel.x, cVel.z);
+            const yawErr = angleDelta(a.yaw, targetYaw);
+            if (Math.abs(yawErr) > 0.6) yieldingOrTurning = true;
+            const turnRate = Math.abs(yawErr) > 0.7 ? 7.8 : 6.2;
+            a.yaw += yawErr * (1 - Math.exp(-turnRate * dt));
+          } else if (dist < 0.36) {
+            crowdSettledNearGoal = true;
+          } else {
+            yieldingOrTurning = true;
+          }
+          a.x = cPos.x;
+          a.z = cPos.z;
+        } else if (dist > 0.001) {
           let steerX = dx / dist;
           let steerZ = dz / dist;
           let speedScale = 1;
@@ -2612,10 +2757,11 @@ export class SheepFlock {
           rt.stuckTimer += dt * (yieldingOrTurning ? 0.35 : 1);
         }
 
-        const arrivalRadius = rt.pendingIntent === 'drink' ? 0.14
+        const arrivalRadius = rt.pendingIntent === 'drink' ? 0.16
           : rt.pendingIntent === 'none' ? 0.28 : 0.38;
+        const reachedEnd = dist < arrivalRadius || crowdSettledNearGoal;
         const drinkReadyNow = rt.pendingIntent === 'drink' && rt.waypoints.length === 0
-          && dist < 0.32 && this.getSipPoint(a.x, a.z) !== null
+          && dist < 0.34 && this.getSipPoint(a.x, a.z) !== null
           && this.field.getGroundHeight(a.x, a.z) >= this.field.waterLevel - 0.06;
         // 临近终点时动态检测目标坑位是否被其他静止小羊占住：不等卡死，立刻换旁边空位！
         if (rt.pendingIntent !== 'none'
@@ -2626,7 +2772,7 @@ export class SheepFlock {
           && this.isDestinationOccupiedByStationary(rt, rt.targetX, rt.targetZ, 0.68)) {
           moveX = moveZ = 0;
           this.resumeOrFallbackGoal(rt);
-        } else if (rt.pendingIntent !== 'none' && rt.waypoints.length === 0 && (dist < arrivalRadius || drinkReadyNow)) {
+        } else if (rt.pendingIntent !== 'none' && rt.waypoints.length === 0 && (reachedEnd || drinkReadyNow)) {
           moveX = moveZ = 0;
           if (!this.finishActivityWalk(rt)) this.resumeOrFallbackGoal(rt);
         } else if (rt.stuckTimer >= (rt.goal !== 'none' ? 3.2 : 2.0)) {
@@ -2644,7 +2790,7 @@ export class SheepFlock {
           rt.stuckTimer = 0;
           rt.progressX = a.x;
           rt.progressZ = a.z;
-        } else if (rt.stateTime >= rt.stateDuration || dist < arrivalRadius) {
+        } else if (rt.stateTime >= rt.stateDuration || reachedEnd) {
           if (rt.pendingIntent === 'none') this.chooseNext(rt);
           else this.resumeOrFallbackGoal(rt);
         }
@@ -2770,43 +2916,43 @@ export class SheepFlock {
       }
     }
 
-    // 羊间极克制防穿模兜底：每只羊无论在做什么都有稳重的地面分量，
-    // 绝不随意被同伴推着滑行；仅在真正贴身快穿模（< 0.78m）时做极微幅错开，
-    // 且静止站立的羊几乎纹丝不动，靠走路方主动礼貌减速绕行。
+    // Detour Crowd 接管行走时自带 RVO 群体避让与 NavMesh 边界约束；仅在非 Crowd 态走轻量防穿模兜底。
     let sepX = 0;
     let sepZ = 0;
-    const selfStationary = isStationary(a.state);
-    const selfMass = (a.lifeStage === 'lamb' ? 0.8 : 1.25) * (selfStationary ? 8.0 : 1.8);
-    for (const other of this.runtimes) {
-      if (other === rt) continue;
-      const dx = a.x - other.agent.x;
-      const dz = a.z - other.agent.z;
-      const d = Math.hypot(dx, dz);
-      const bodyDist = (a.lifeStage === 'lamb' || other.agent.lifeStage === 'lamb') ? 0.44 : 0.54;
-      if (d > 0 && d < bodyDist) {
-        const otherStationary = isStationary(other.agent.state);
-        const otherMass = (other.agent.lifeStage === 'lamb' ? 0.8 : 1.25) * (otherStationary ? 8.0 : 1.8);
-        const yieldRatio = otherMass / (selfMass + otherMass);
-        const strength = ((bodyDist - d) * 1.45 * yieldRatio) / d;
-        sepX += dx * strength;
-        sepZ += dz * strength;
-      } else if (d === 0) {
-        sepX += (this.random() - 0.5) * 0.2;
-        sepZ += (this.random() - 0.5) * 0.2;
+    if (!crowdDriven) {
+      const selfStationary = isStationary(a.state);
+      const selfMass = (a.lifeStage === 'lamb' ? 0.8 : 1.25) * (selfStationary ? 8.0 : 1.8);
+      for (const other of this.runtimes) {
+        if (other === rt) continue;
+        const dx = a.x - other.agent.x;
+        const dz = a.z - other.agent.z;
+        const d = Math.hypot(dx, dz);
+        const bodyDist = (a.lifeStage === 'lamb' || other.agent.lifeStage === 'lamb') ? 0.44 : 0.54;
+        if (d > 0 && d < bodyDist) {
+          const otherStationary = isStationary(other.agent.state);
+          const otherMass = (other.agent.lifeStage === 'lamb' ? 0.8 : 1.25) * (otherStationary ? 8.0 : 1.8);
+          const yieldRatio = otherMass / (selfMass + otherMass);
+          const strength = ((bodyDist - d) * 1.45 * yieldRatio) / d;
+          sepX += dx * strength;
+          sepZ += dz * strength;
+        } else if (d === 0) {
+          sepX += (this.random() - 0.5) * 0.2;
+          sepZ += (this.random() - 0.5) * 0.2;
+        }
       }
-    }
-    const maxSep = selfStationary ? 0.08 : 0.45;
-    const sepMag = Math.hypot(sepX, sepZ);
-    if (sepMag > maxSep) {
-      sepX = (sepX / sepMag) * maxSep;
-      sepZ = (sepZ / sepMag) * maxSep;
+      const maxSep = selfStationary ? 0.08 : 0.45;
+      const sepMag = Math.hypot(sepX, sepZ);
+      if (sepMag > maxSep) {
+        sepX = (sepX / sepMag) * maxSep;
+        sepZ = (sepZ / sepMag) * maxSep;
+      }
     }
 
     // 靠近岛屿边缘时向中心(0,0)温和回拉，并重新规划散步目标。
-    // 踩在桥面时不回拉，让小羊沿桥中心线平稳过溪而不被推下桥。
+    // 踩在桥面或 Crowd 驱动时不回拉，避免干扰 NavMesh 走廊。
     let pullX = 0;
     let pullZ = 0;
-    if (bridgeYBefore === null && !this.field.isInsidePasture(a.x, a.z, 1.05)) {
+    if (!crowdDriven && bridgeYBefore === null && !this.field.isInsidePasture(a.x, a.z, 1.05)) {
       const d = Math.max(0.001, Math.hypot(a.x, a.z));
       pullX = (-a.x / d) * 1.35;
       pullZ = (-a.z / d) * 1.35;
@@ -2818,26 +2964,29 @@ export class SheepFlock {
       rt.wasOutside = false;
     }
 
-    a.x += (moveX + sepX + pullX) * dt;
-    a.z += (moveZ + sepZ + pullZ) * dt;
-
-    // 普通羊防误入深水兜底：若被同伴挤推滑进真实水面，沿远离溪心方向温和推回湿润沙岸。
-    if (!this.canWadeStream(a) && bridgeYBefore === null) {
-      if (this.field.getBiomeAt(a.x, a.z) === 'stream'
-        && this.field.getGroundHeight(a.x, a.z) < this.field.waterLevel - 0.03) {
-        const awayDir = Math.sign(a.x - this.field.getStreamCenterX(a.z)) || 1;
-        a.x += awayDir * 1.15 * dt;
-      }
+    if (!crowdDriven) {
+      a.x += (moveX + sepX + pullX) * dt;
+      a.z += (moveZ + sepZ + pullZ) * dt;
     }
 
-    // 随朝向旋转的双圆胶囊（前胸 + 后臀）× 3 次迭代硬投影防穿模：
-    // 头尾不再扎进栅栏或树干，在墙角或同伴拥挤时也保证零穿模。
-    const obstacles = this.obstacleProvider?.();
-    if (obstacles && obstacles.length > 0) {
-      const cap = a.lifeStage === 'lamb' ? SHEEP_CAPSULE_LAMB : SHEEP_CAPSULE_ADULT;
-      const resolved = resolveCapsuleObstacles(a.x, a.z, a.yaw, cap.halfLen, cap.radius, obstacles, 3);
-      a.x = resolved.x;
-      a.z = resolved.z;
+    // 行走态完全交由 Detour Crowd（NavMesh + RVO + 特质 QueryFilter）权威控制，
+    // 绝不叠加旧的硬投影或水岸回推，彻底消除两套系统在窄口/桥面/岸边抢位置抖动；
+    // 非行走态（静止、小跳、拎起落位、WASM 尚未加载的前 ~20ms）保留双圆胶囊硬防穿模，并在下帧自动同步回 Crowd。
+    if (!crowdDriven) {
+      if (!this.canWadeStream(a) && bridgeYBefore === null) {
+        if (this.field.getBiomeAt(a.x, a.z) === 'stream'
+          && this.field.getGroundHeight(a.x, a.z) < this.field.waterLevel - 0.03) {
+          const awayDir = Math.sign(a.x - this.field.getStreamCenterX(a.z)) || 1;
+          a.x += awayDir * 1.15 * dt;
+        }
+      }
+      const obstacles = this.obstacleProvider?.();
+      if (obstacles && obstacles.length > 0) {
+        const cap = a.lifeStage === 'lamb' ? SHEEP_CAPSULE_LAMB : SHEEP_CAPSULE_ADULT;
+        const resolved = resolveCapsuleObstacles(a.x, a.z, a.yaw, cap.halfLen, cap.radius, obstacles, 3);
+        a.x = resolved.x;
+        a.z = resolved.z;
+      }
     }
 
     // 用真实地面位移 1:1 驱动步频与步幅，被挡住减速或掉头时绝不滑冰空转。

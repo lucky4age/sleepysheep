@@ -13,6 +13,7 @@ export interface DebugConsoleSnapshot {
   postProcessing: boolean;
   showColliders: boolean;
   showSheepPaths: boolean;
+  showNavMesh: boolean;
   showEcologyInspector: boolean;
   avgPlantGrowth: number | null;
   placingType: DecorationType | null;
@@ -41,6 +42,7 @@ export interface DebugConsoleOptions {
   onSetPowerSave: (enabled: boolean) => void;
   onSetShowColliders: (enabled: boolean) => void;
   onSetShowSheepPaths: (enabled: boolean) => void;
+  onSetShowNavMesh: (enabled: boolean) => void;
   onSetShowEcologyInspector: (enabled: boolean) => void;
   onResetView: () => void;
   onSaveNow: () => void;
@@ -369,6 +371,7 @@ export class DebugConsole {
   private readonly powerBtn: HTMLButtonElement;
   private readonly colliderBtn: HTMLButtonElement;
   private readonly pathBtn: HTMLButtonElement;
+  private readonly navMeshBtn: HTMLButtonElement;
   private readonly ecologyBtn: HTMLButtonElement;
   private readonly resetBtn: HTMLButtonElement;
 
@@ -689,6 +692,13 @@ export class DebugConsole {
       this.refresh();
       this.setStatus(next ? '已显示路线：蓝=喝水 · 绿=吃草 · 紫=休息 · 金=摇铃 · 粉=社交' : '小羊行动路线已关闭');
     });
+    this.navMeshBtn = this.button('NavMesh 网格', () => {
+      const snap = this.options.getSnapshot();
+      const next = !snap.showNavMesh;
+      this.options.onSetShowNavMesh(next);
+      this.refresh();
+      this.setStatus(next ? '已显示 Recast 3D 导航网格（含动态障碍实时挖洞）' : 'NavMesh 导航网格已关闭');
+    });
     this.ecologyBtn = this.button('展开羊群花名册', () => {
       const snap = this.options.getSnapshot();
       const next = !snap.showEcologyInspector;
@@ -705,6 +715,7 @@ export class DebugConsole {
       this.powerBtn,
       this.colliderBtn,
       this.pathBtn,
+      this.navMeshBtn,
       this.ecologyBtn,
       resetViewBtn,
     );
@@ -794,6 +805,7 @@ export class DebugConsole {
     this.powerBtn.classList.toggle('dc-btn--active', snap.powerSave);
     this.colliderBtn.classList.toggle('dc-btn--active', snap.showColliders);
     this.pathBtn.classList.toggle('dc-btn--active', snap.showSheepPaths);
+    this.navMeshBtn.classList.toggle('dc-btn--active', snap.showNavMesh);
     this.ecologyBtn.classList.toggle('dc-btn--active', snap.showEcologyInspector);
 
     if (snap.avgPlantGrowth !== null) {
