@@ -57,6 +57,9 @@ interface InternalDecoration extends PlacedDecorationHandle {
   glowDisc?: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>;
   blades?: THREE.Group;
   swayPivot?: THREE.Group;
+  bellPivot?: THREE.Group;
+  bellWaveMat?: THREE.ShaderMaterial;
+  bellRingElapsed: number;
   notePivots?: Array<{ pivot: THREE.Group; mat: THREE.MeshStandardMaterial; phase: number }>;
   phase: number;
 }
@@ -73,6 +76,8 @@ export function getWorldEntityCollider(
       return { kind: 'circle', x, z, radius: 0.24 };
     case 'warm_lantern':
       return { kind: 'circle', x, z, radius: 0.14 };
+    case 'pasture_bell':
+      return { kind: 'circle', x, z, radius: 0.16 };
     case 'stone_lantern':
       return { kind: 'circle', x, z, radius: 0.20 };
     case 'river_stone':
@@ -93,6 +98,8 @@ export function getWorldEntityGroundMarginRadius(type: WorldEntityType): number 
   switch (type) {
     case 'warm_lantern':
       return 0.14;
+    case 'pasture_bell':
+      return 0.16;
     case 'stone_lantern':
       return 0.18;
     case 'wish_board':
@@ -122,6 +129,8 @@ function getToolbarHeight(type: WorldEntityType): number {
       return 1.72;
     case 'wish_board':
       return 1.45;
+    case 'pasture_bell':
+      return 1.22;
     case 'stone_lantern':
       return 1.18;
     case 'garden_cart':
@@ -284,6 +293,7 @@ export function createDefaultWorldProps(field: DioramaField): SavedDecoration[] 
     }
   });
 
+  // 牧场小木铃铛为 2 阶推车解锁道具：1 阶草甸保持纯净，2 阶起由玩家购置摆在心仪草坡/院落。
   return list;
 }
 
@@ -411,6 +421,9 @@ export class PastureDecorations {
       glowDisc: built.glowDisc,
       blades: built.blades,
       swayPivot: built.swayPivot,
+      bellPivot: built.bellPivot,
+      bellWaveMat: built.bellWaveMat,
+      bellRingElapsed: 99,
       notePivots: built.notePivots,
       phase: (this.phaseCounter++) * 1.7 + 0.4,
     };
@@ -450,6 +463,21 @@ export class PastureDecorations {
     return Array.from(this.items.values());
   }
 
+  getBellHandles(): PlacedDecorationHandle[] {
+    return this.getAll().filter((entry) => entry.type === 'pasture_bell');
+  }
+
+  ringBell(id: string): { x: number; z: number } | null {
+    const entry = this.items.get(id);
+    if (!entry || entry.type !== 'pasture_bell') return null;
+    entry.bellRingElapsed = 0;
+    if (entry.bellPivot) entry.bellPivot.rotation.z = 0;
+    if (entry.bellWaveMat) entry.bellWaveMat.uniforms.uProgress.value = 0;
+    entry.scaleSpring.snapTo(0.94);
+    entry.scaleSpring.setTarget(entry.lifted ? 1.06 : 1);
+    return { x: entry.x, z: entry.z };
+  }
+
   /** 仅返回当前阶段可见的实体（用于射线拾取，避免点到雾里的未开放物件）。 */
   getVisibleAll(): ReadonlyArray<PlacedDecorationHandle> {
     const out: PlacedDecorationHandle[] = [];
@@ -476,6 +504,9 @@ export class PastureDecorations {
           break;
         case 'stone_lantern':
           out.push({ kind: 'circle', x: d.x, z: d.z, radius: 0.18 });
+          break;
+        case 'pasture_bell':
+          out.push(getWorldEntityCollider(d.type, d.x, d.z, d.yaw));
           break;
         case 'river_stone':
           out.push({ kind: 'circle', x: d.x, z: d.z, radius: 0.28 });
@@ -720,6 +751,13 @@ export class PastureDecorations {
       entry.liftSpring.step(dt);
       entry.yawSpring.step(dt);
       entry.root.rotation.y = entry.yawSpring.value;
+
+      if (entry.bellPivot && entry.bellRingElapsed < 1.8) {
+        const t = Math.min(1.8, entry.bellRingElapsed + dt);
+        entry.bellRingElapsed = t;
+        entry.bellPivot.rotation.z = t < 1.8 ? Math.sin(t * 18) * Math.exp(-t * 2.6) * 0.48 : 0;
+        if (entry.bellWaveMat) entry.bellWaveMat.uniforms.uProgress.value = Math.min(1, t / 1.35);
+      }
 
       if (!visible) {
         if (entry.light) entry.light.visible = false;

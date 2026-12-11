@@ -12,6 +12,7 @@ export interface DebugConsoleSnapshot {
   powerSave: boolean;
   postProcessing: boolean;
   showColliders: boolean;
+  showEcologyInspector: boolean;
   avgPlantGrowth: number | null;
   placingType: DecorationType | null;
 }
@@ -38,6 +39,7 @@ export interface DebugConsoleOptions {
   onSetPostProcessing: (enabled: boolean) => void;
   onSetPowerSave: (enabled: boolean) => void;
   onSetShowColliders: (enabled: boolean) => void;
+  onSetShowEcologyInspector: (enabled: boolean) => void;
   onResetView: () => void;
   onSaveNow: () => void;
   onResetSaveAndReload: () => void;
@@ -364,6 +366,7 @@ export class DebugConsole {
   private readonly postBtn: HTMLButtonElement;
   private readonly powerBtn: HTMLButtonElement;
   private readonly colliderBtn: HTMLButtonElement;
+  private readonly ecologyBtn: HTMLButtonElement;
   private readonly resetBtn: HTMLButtonElement;
 
   private opened = false;
@@ -676,11 +679,24 @@ export class DebugConsole {
       this.refresh();
       this.setStatus(next ? '已显示：橙=物件OBB · 蓝=小羊核心 · 绿=桥栏路点' : '碰撞体积线框已关闭');
     });
+    this.ecologyBtn = this.button('展开羊群花名册', () => {
+      const snap = this.options.getSnapshot();
+      const next = !snap.showEcologyInspector;
+      this.options.onSetShowEcologyInspector(next);
+      this.refresh();
+      this.setStatus(next ? '已展开左侧牧场羊群花名册' : '羊群花名册已收起');
+    });
     const resetViewBtn = this.button('重置视角', () => {
       this.options.onResetView();
       this.setStatus('镜头已平滑复位');
     });
-    renderGrid.append(this.postBtn, this.powerBtn, this.colliderBtn, resetViewBtn);
+    renderGrid.append(
+      this.postBtn,
+      this.powerBtn,
+      this.colliderBtn,
+      this.ecologyBtn,
+      resetViewBtn,
+    );
     envSec.append(renderGrid);
     body.append(envSec);
 
@@ -766,6 +782,7 @@ export class DebugConsole {
     this.postBtn.classList.toggle('dc-btn--active', snap.postProcessing);
     this.powerBtn.classList.toggle('dc-btn--active', snap.powerSave);
     this.colliderBtn.classList.toggle('dc-btn--active', snap.showColliders);
+    this.ecologyBtn.classList.toggle('dc-btn--active', snap.showEcologyInspector);
 
     if (snap.avgPlantGrowth !== null) {
       const pct = Math.round(snap.avgPlantGrowth * 100);

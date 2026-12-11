@@ -10,6 +10,7 @@ import {
 } from './diorama';
 import { Spring1D, TACTILE_SNAP_PRESETS } from '../core/spring';
 import { buildPolylineObstacles, type ObstacleShape } from '../core/obstacles';
+import { ECOLOGY_BOUNDS, MIN_GRASS_LUSH } from '../systems/ecologyField';
 
 const TAU = Math.PI * 2;
 const V = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z);
@@ -553,12 +554,15 @@ export class PastureProps {
   private readonly instanced: THREE.InstancedMesh[] = [];
   private readonly textures = new Set<THREE.Texture>();
   private readonly time = { value: 0 };
+  private readonly defaultGrassLushMap = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
   private readonly grassUniforms = {
     uTime: this.time,
     uSunDir: { value: new THREE.Vector3(0, 1, 0) },
     uSheepCount: { value: 0 },
     uSheepPositions: { value: Array.from({ length: 12 }, () => new THREE.Vector4()) },
     uGrassImpulses: { value: Array.from({ length: 6 }, () => new THREE.Vector4(0, 0, -10, 0)) },
+    uGrassLushMap: { value: this.defaultGrassLushMap },
+    uGrassMapBounds: { value: ECOLOGY_BOUNDS.clone() },
   };
   private grassImpulseCursor = 0;
   private waterSplashHandler: ((x: number, z: number, strength: number) => void) | null = null;
@@ -603,6 +607,8 @@ export class PastureProps {
     farmlandUniforms?: FarmlandUniformData,
   ) {
     this.field = field;
+    this.defaultGrassLushMap.needsUpdate = true;
+    this.textures.add(this.defaultGrassLushMap);
     this.expansionProgress = expansionProgress;
     this.farmlandUniforms = farmlandUniforms ?? {
       rects: { value: Array.from({ length: MAX_FARMLAND_PLOTS }, () => new THREE.Vector4()) },
@@ -684,6 +690,11 @@ export class PastureProps {
   /** 共享给动态耕地麦穗的风浪/小羊拨麦/草浪波纹 Uniform 引用。 */
   getFieldWindUniforms(): FieldWindUniforms {
     return this.grassUniforms;
+  }
+
+  setGrassLushMap(texture: THREE.DataTexture | null, bounds = ECOLOGY_BOUNDS): void {
+    this.grassUniforms.uGrassLushMap.value = texture ?? this.defaultGrassLushMap;
+    this.grassUniforms.uGrassMapBounds.value.copy(bounds);
   }
 
   /** 同步昼夜画纸底色，让未开放边界处的草木平滑渐隐融入背景纸面。 */
@@ -1285,6 +1296,7 @@ export class PastureProps {
       shader.fragmentShader = `
         uniform vec3 uSunDir;
         varying float vBladeT, vWindHighlight, vTrample, vFarmGold;
+        varying float vGrassLush;
         varying vec2 vTint;
         varying vec3 vGrassWorldPos;
       ` + shader.fragmentShader;
@@ -1296,6 +1308,8 @@ export class PastureProps {
         vec3 leaf = mix(vec3(0.098, 0.262, 0.034), vec3(0.25, 0.479, 0.068), vTint.x);
         leaf = mix(leaf, vec3(0.31, 0.33, 0.063), tip * smoothstep(0.73, 0.92, vTint.x));
         leaf = mix(leaf, vec3(0.52, 0.36, 0.075), tip * max(vTint.y, vFarmGold));
+        float grazed = 1.0 - smoothstep(0.38, 0.94, vGrassLush);
+        leaf = mix(leaf, vec3(0.36, 0.48, 0.14), grazed * 0.58);
         diffuseColor.rgb = mix(root, leaf, smoothstep(0.0, 0.96, vBladeT))
           * mix(0.46, 1.0, smoothstep(0.0, 0.52, vBladeT));
         diffuseColor.rgb *= 1.0 - 0.14 * (1.0 - vWindHighlight) * tip;
@@ -1322,8 +1336,11 @@ export class PastureProps {
       uniform vec4 uSheepPositions[12];
       uniform vec4 uGrassImpulses[6];
       uniform int uSheepCount;
+      uniform sampler2D uGrassLushMap;
+      uniform vec4 uGrassMapBounds;
       ${FARMLAND_MASK_GLSL}
       varying float vBladeT, vWindHighlight, vTrample, vFarmGold;
+      varying float vGrassLush;
       varying vec3 vGrassWorldPos;
     ` + shader.vertexShader;
     shader.vertexShader = shader.vertexShader.replace('#include <beginnormal_vertex>', `
@@ -1334,18 +1351,25 @@ export class PastureProps {
       float farmMask = evalFarmlandMask(p, farmGrowth, farmLocalX);
       // 耕地内草叶平滑缩矮退让入土；退田时 activeAlpha 归零，草海原地柔和长回。
       float grassKeep = 1.0 - smoothstep(0.06, 0.68, farmMask);
+      vec2 lushUv = clamp((p - uGrassMapBounds.xy) * uGrassMapBounds.zw, vec2(0.0), vec2(1.0));
+      float grassLush = clamp(texture2D(uGrassLushMap, lushUv).r, ${MIN_GRASS_LUSH}, 1.0);
+      vGrassLush = grassLush;
+      float lushHeight = mix(0.05, 1.0, (grassLush - ${MIN_GRASS_LUSH}) / (1.0 - ${MIN_GRASS_LUSH}));
+      float effectiveKeep = grassKeep * lushHeight;
       vBladeT = uv.y;
       vWindHighlight = smoothstep(0.18, 0.92, wave);
       vTrample = pressure;
       vFarmGold = smoothstep(0.04, 0.45, farmMask) * smoothstep(0.35, 0.95, farmGrowth) * 0.65;
-      float height = length(placement[1].xyz) * grassKeep;
+      float farmHeight = length(placement[1].xyz) * grassKeep;
+      float height = length(placement[1].xyz) * effectiveKeep;
       bend += windDir * (0.18 * wave * (1.0 - pressure));
       drop += 0.09 * wave * wave * (1.0 - pressure);
       vec3 offset = vec3(bend.x, -drop, bend.y) * (height * position.y * uv.y);
       // The instance axes are orthogonal: project the world offset back into blade space.
+      // Keep the original projection scale so grazing shortens the wind offset too.
       vec3 localOffset = vec3(dot(offset, placement[0].xyz), dot(offset, placement[1].xyz),
                               dot(offset, placement[2].xyz))
-        / vec3(dot(placement[0].xyz, placement[0].xyz), max(height * height, 0.0004),
+        / vec3(dot(placement[0].xyz, placement[0].xyz), max(farmHeight * farmHeight, 0.0004),
                dot(placement[2].xyz, placement[2].xyz));
     `).replace('#include <defaultnormal_vertex>', `
       #include <defaultnormal_vertex>
@@ -1358,7 +1382,7 @@ export class PastureProps {
       if (grassKeep <= 0.015) {
         transformed = vec3(0.0, -3.5, 0.0);
       } else {
-        transformed.y *= grassKeep;
+        transformed.y *= effectiveKeep;
         transformed += localOffset * grassKeep;
       }
       vGrassWorldPos = (placement * vec4(transformed, 1.0)).xyz;

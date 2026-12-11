@@ -724,6 +724,14 @@ const DECORATION_ICONS: Record<DecorationType, string> = {
   <path d="M10 22c3-4 10-5 15-2.5 2 1 3 2.5 3.2 4-5.5 1.8-13.5 1.5-18.2-1.5z" fill="#6f874d" opacity="0.85" />
   <ellipse cx="29.5" cy="28.5" rx="4.6" ry="3.1" fill="#837b6d" />
 </svg>`,
+  pasture_bell: `
+<svg viewBox="0 0 40 40" aria-hidden="true" focusable="false">
+  <path d="M13 34V11c0-1.5 1-2.4 2.4-2.4h11" fill="none" stroke="#9b724c" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M13 16l5-7" fill="none" stroke="#b3855a" stroke-width="1.8" stroke-linecap="round" />
+  <line x1="24" y1="9" x2="24" y2="14" stroke="#c85c48" stroke-width="2" stroke-linecap="round" />
+  <path d="M18.2 25.5c.8-4.5 2-9.5 5.8-9.5s5 5 5.8 9.5H18.2z" fill="#e6b55c" stroke="#b88435" stroke-width="1.3" stroke-linejoin="round" />
+  <circle cx="24" cy="26.8" r="2.1" fill="#c98e3a" />
+</svg>`,
   warm_lantern: `
 <svg viewBox="0 0 40 40" aria-hidden="true" focusable="false">
   <path d="M14 34V9" fill="none" stroke="#7d7568" stroke-width="2.4" stroke-linecap="round" />

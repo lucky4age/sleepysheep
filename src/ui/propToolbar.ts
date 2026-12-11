@@ -12,6 +12,8 @@ export interface PropToolbarOptions {
   onRecall: (handle: PlacedDecorationHandle) => void;
   /** 轻推开关自适应小木门 */
   onToggleGateSwing?: (handle: FenceEntityHandle) => void;
+  onToggleGateLock?: (handle: FenceEntityHandle) => void;
+  onRingBell?: (handle: PlacedDecorationHandle) => void;
   /** 收回已有木篱笆或小木门 */
   onRecallFence?: (handle: FenceEntityHandle) => void;
   /** 退田恢复草地 */
@@ -30,6 +32,8 @@ const SVG_ATTRS = 'fill="none" stroke="currentColor" stroke-width="1.6" stroke-l
 
 const ROTATE_ICON = `<svg viewBox="0 0 24 24" ${SVG_ATTRS}><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>`;
 const OPEN_ICON = `<svg viewBox="0 0 24 24" ${SVG_ATTRS}><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>`;
+const LOCK_ICON = `<svg viewBox="0 0 24 24" ${SVG_ATTRS}><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3m-4 4v3"/></svg>`;
+const BELL_ICON = `<svg viewBox="0 0 24 24" ${SVG_ATTRS}><path d="M12 3a5 5 0 0 1 5 5c0 4 1.5 6 3 8H4c1.5-2 3-4 3-8a5 5 0 0 1 5-5Zm-2 17a2 2 0 0 0 4 0"/></svg>`;
 const RECALL_ICON = `<svg viewBox="0 0 24 24" ${SVG_ATTRS}><path d="M3 10h14l-1.5 9h-11Z"/><path d="M8 10V6a4 4 0 0 1 8 0v4"/><path d="M12 13v3"/></svg>`;
 
 const TOOLBAR_STYLE = `
@@ -188,8 +192,12 @@ export class PropToolbar {
   private readonly options: PropToolbarOptions;
   private readonly root: HTMLDivElement;
   private readonly openBtn: HTMLButtonElement;
+  private readonly openIcon: HTMLSpanElement;
   private readonly openLabel: HTMLSpanElement;
   private readonly openSep: HTMLSpanElement;
+  private readonly lockBtn: HTMLButtonElement;
+  private readonly lockLabel: HTMLSpanElement;
+  private readonly lockSep: HTMLSpanElement;
   private readonly rotateBtn: HTMLButtonElement;
   private readonly rotateLabel: HTMLSpanElement;
   private readonly recallBtn: HTMLButtonElement;
@@ -219,16 +227,27 @@ export class PropToolbar {
 
     this.openBtn = this.makeButton('打开', OPEN_ICON, 'pt-btn pt-btn--open', () => {
       if (this.fenceTarget) {
-        this.options.onToggleGateSwing?.(this.fenceTarget.handle);
+        if (this.fenceTarget.handle.locked !== true) this.options.onToggleGateSwing?.(this.fenceTarget.handle);
         return;
       }
       if (!this.target) return;
       const handle = this.target;
       this.hide();
-      this.options.onOpenEntry?.(handle);
+      if (handle.type === 'pasture_bell') this.options.onRingBell?.(handle);
+      else this.options.onOpenEntry?.(handle);
     });
+    this.openIcon = this.openBtn.querySelector('.pt-icon') as HTMLSpanElement;
     this.openLabel = this.openBtn.querySelector('span:last-child') as HTMLSpanElement;
     this.openSep = this.makeSep();
+
+    this.lockBtn = this.makeButton('上锁轮牧', LOCK_ICON, 'pt-btn', () => {
+      const target = this.fenceTarget;
+      if (target?.handle.type !== 'wooden_gate') return;
+      this.options.onToggleGateLock?.(target.handle);
+      if (this.fenceTarget === target) this.refreshGateButtons(target.handle);
+    });
+    this.lockLabel = this.lockBtn.querySelector('span:last-child') as HTMLSpanElement;
+    this.lockSep = this.makeSep();
 
     this.rotateBtn = this.makeButton('转向', ROTATE_ICON, 'pt-btn', () => {
       if (this.target) this.options.onToggleRotate(this.target);
@@ -278,6 +297,8 @@ export class PropToolbar {
       this.statusSep,
       this.openBtn,
       this.openSep,
+      this.lockBtn,
+      this.lockSep,
       this.rotateBtn,
       this.recallSep,
       this.recallBtn,
@@ -301,9 +322,13 @@ export class PropToolbar {
     this.statusTag.style.display = 'none';
     this.statusSep.style.display = 'none';
     const isEntry = handle.type === 'wish_board' || handle.type === 'garden_cart';
-    this.openLabel.textContent = '打开';
-    this.openBtn.style.display = isEntry ? '' : 'none';
-    this.openSep.style.display = isEntry ? '' : 'none';
+    const isBell = handle.type === 'pasture_bell';
+    this.openIcon.innerHTML = isBell ? BELL_ICON : OPEN_ICON;
+    this.openLabel.textContent = isBell ? '摇铃唤羊' : '打开';
+    this.openBtn.style.display = isEntry || isBell ? '' : 'none';
+    this.openSep.style.display = isEntry || isBell ? '' : 'none';
+    this.lockBtn.style.display = 'none';
+    this.lockSep.style.display = 'none';
     this.rotateBtn.style.display = '';
 
     this.recallLabel.textContent = '收回';
@@ -333,10 +358,9 @@ export class PropToolbar {
 
     this.statusTag.style.display = 'none';
     this.statusSep.style.display = 'none';
-    const isGate = handle.kind === 'gate';
+    this.openIcon.innerHTML = OPEN_ICON;
     this.openLabel.textContent = '推门';
-    this.openBtn.style.display = isGate ? '' : 'none';
-    this.openSep.style.display = isGate ? '' : 'none';
+    this.refreshGateButtons(handle);
     this.rotateBtn.style.display = 'none';
     this.recallSep.style.display = 'none';
     this.recallLabel.textContent = '收回';
@@ -348,6 +372,17 @@ export class PropToolbar {
       this.scaleSpring.snapTo(0.84);
       this.scaleSpring.setTarget(1);
     }
+  }
+
+  private refreshGateButtons(handle: FenceEntityHandle): void {
+    const isGate = handle.type === 'wooden_gate';
+    const locked = handle.locked === true;
+    this.openBtn.style.display = isGate && !locked ? '' : 'none';
+    this.openSep.style.display = this.openBtn.style.display;
+    this.lockBtn.style.display = isGate ? '' : 'none';
+    this.lockSep.style.display = this.lockBtn.style.display;
+    this.lockLabel.textContent = locked ? '已上锁·解锁' : '上锁轮牧';
+    this.lockBtn.classList.toggle('pt-btn--active', locked);
   }
 
   /** 为已有动态麦田地块展示头顶气泡动作条（生长状态 + 退田恢复草地）。 */
@@ -375,6 +410,8 @@ export class PropToolbar {
 
     this.openBtn.style.display = 'none';
     this.openSep.style.display = 'none';
+    this.lockBtn.style.display = 'none';
+    this.lockSep.style.display = 'none';
     this.rotateBtn.style.display = 'none';
     this.recallSep.style.display = 'none';
     this.recallLabel.textContent = '退田恢复草地';
@@ -461,7 +498,11 @@ export class PropToolbar {
       const h = window.innerHeight;
       const rawX = (this.projected.x * 0.5 + 0.5) * w;
       const rawY = (-this.projected.y * 0.5 + 0.5) * h - HEAD_GAP_PX;
-      const x = THREE.MathUtils.clamp(rawX, SIDE_MARGIN_PX, Math.max(SIDE_MARGIN_PX, w - SIDE_MARGIN_PX));
+      const hasNewActions = this.fenceTarget?.handle.type === 'wooden_gate' || this.target?.type === 'pasture_bell';
+      const sideMargin = hasNewActions
+        ? Math.min(w * 0.5, Math.max(SIDE_MARGIN_PX, this.root.offsetWidth * 0.5 + 8))
+        : SIDE_MARGIN_PX;
+      const x = THREE.MathUtils.clamp(rawX, sideMargin, Math.max(sideMargin, w - sideMargin));
       const y = THREE.MathUtils.clamp(rawY, TOP_MARGIN_PX, Math.max(TOP_MARGIN_PX, h - BOTTOM_MARGIN_PX));
       const lift = (1 - Math.min(1, s)) * ENTER_LIFT_PX;
 

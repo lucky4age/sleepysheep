@@ -30,6 +30,7 @@ export interface FenceEntityHandle {
   readonly midZ: number;
   readonly toolbarHeight: number;
   readonly hitMeshes: THREE.Object3D[];
+  readonly locked?: boolean;
 }
 
 export interface GateGapCandidate {
@@ -83,6 +84,9 @@ interface InternalGate extends FenceEntityHandle {
   readonly width: number;
   readonly root: THREE.Group;
   readonly obstacles: [ObstacleShape, ObstacleShape];
+  readonly closedObstacle: ObstacleShape;
+  readonly lockVisual: THREE.Group;
+  locked: boolean;
   readonly entrySpring: Spring1D;
   entrySettled: boolean;
   readonly swingSpring: Spring1D;
@@ -240,6 +244,11 @@ export class PastureFences {
   private readonly fenceMap = new Map<string, InternalFence>();
   private readonly gateMap = new Map<string, InternalGate>();
   private readonly hingeMat: THREE.MeshStandardMaterial;
+  private readonly lockMat = new THREE.MeshStandardMaterial({
+    color: 0xe2ad58,
+    roughness: 0.42,
+    metalness: 0.45,
+  });
   private idCounter = 1;
 
   constructor(
@@ -269,6 +278,7 @@ export class PastureFences {
         id: gate.id,
         seed: gate.seed,
         animate: false,
+        locked: gate.locked === true,
       });
     }
   }
@@ -434,7 +444,7 @@ export class PastureFences {
     z1: number,
     x2: number,
     z2: number,
-    options: { id?: string; seed?: number; animate?: boolean } = {},
+    options: { id?: string; seed?: number; animate?: boolean; locked?: boolean } = {},
   ): FenceEntityHandle | null {
     const dx = x2 - x1;
     const dz = z2 - z1;
@@ -446,6 +456,7 @@ export class PastureFences {
 
     const seed = options.seed ?? deriveDecorationSeed(id);
     const animate = options.animate !== false;
+    const locked = options.locked === true;
     const midX = (x1 + x2) * 0.5;
     const midZ = (z1 + z2) * 0.5;
     const y1 = this.field.getGroundHeight(x1, z1);
@@ -503,6 +514,30 @@ export class PastureFences {
       root.add(leafB);
     }
 
+    const lockVisual = new THREE.Group();
+    lockVisual.position.set(-leafA.position.x, 0.395, 0);
+    lockVisual.visible = locked;
+    leafA.add(lockVisual);
+
+    const latchGeo = new THREE.CapsuleGeometry(0.019, 0.122, 5, 12);
+    const ringGeo = new THREE.TorusGeometry(0.023, 0.007, 8, 16);
+    const lockGeo = new THREE.SphereGeometry(1, 16, 12);
+    geometries.push(latchGeo, ringGeo, lockGeo);
+
+    const latch = new THREE.Mesh(latchGeo, this.hingeMat);
+    latch.rotation.z = Math.PI * 0.5;
+    latch.position.z = 0.041;
+    const ring = new THREE.Mesh(ringGeo, this.hingeMat);
+    ring.position.set(0, -0.025, 0.059);
+    const lock = new THREE.Mesh(lockGeo, this.lockMat);
+    lock.position.set(0, -0.053, 0.06);
+    lock.scale.set(0.031, 0.029, 0.018);
+    const keyhole = new THREE.Mesh(lockGeo, this.hingeMat);
+    keyhole.position.set(0, -0.054, 0.077);
+    keyhole.scale.set(0.004, 0.007, 0.002);
+    lockVisual.add(latch, ring, lock, keyhole);
+    for (const part of [latch, ring, lock]) part.castShadow = true;
+
     // 隐形拾取盒
     const hitGeo = new THREE.BoxGeometry(width + 0.16, 0.64, 0.34);
     geometries.push(hitGeo);
@@ -539,6 +574,9 @@ export class PastureFences {
       width,
       root,
       obstacles,
+      closedObstacle: { kind: 'box', x: midX, z: midZ, halfW: Math.max(0.2, halfW - 0.06), halfD: 0.08, yaw },
+      lockVisual,
+      locked,
       entrySpring,
       entrySettled: !animate,
       swingSpring: new Spring1D(0, TACTILE_SNAP_PRESETS.gentle),
@@ -557,13 +595,36 @@ export class PastureFences {
   /** 手动轻推开关小木门（动作条交互用，打开约 2.8 秒后温柔弹回闭合）。 */
   toggleGateSwing(id: string): void {
     const gate = this.gateMap.get(id);
-    if (!gate) return;
+    if (!gate || gate.locked) return;
     if (gate.manualPulseTimer > 0.1) {
       gate.manualPulseTimer = 0;
     } else {
       gate.manualPulseDir = -gate.manualPulseDir;
       gate.manualPulseTimer = 2.8;
     }
+  }
+
+  setGateLocked(id: string, locked: boolean): boolean {
+    const gate = this.gateMap.get(id);
+    if (!gate) return false;
+    gate.locked = locked;
+    gate.lockVisual.visible = locked;
+    if (locked) {
+      gate.manualPulseTimer = 0;
+      gate.swingSpring.setTarget(0);
+    }
+    return true;
+  }
+
+  toggleGateLock(id: string): boolean | null {
+    const gate = this.gateMap.get(id);
+    if (!gate) return null;
+    this.setGateLocked(id, !gate.locked);
+    return gate.locked;
+  }
+
+  isGateLocked(id: string): boolean {
+    return this.gateMap.get(id)?.locked === true;
   }
 
   /** 寻找距离 (x, z) 最近的已有篱笆或木门端点，供拉墙首尾无缝吸附。 */
@@ -852,11 +913,14 @@ export class PastureFences {
     return { group, updateCandidate, setVisible, dispose };
   }
 
-  /** 返回所有木篱笆 OBB + 小木门双门柱圆碰撞体（门洞中间保持畅通）。 */
+  /** 返回木篱笆、门柱与已上锁门洞的碰撞体。 */
   getSolidObstacles(): ObstacleShape[] {
     const result: ObstacleShape[] = [];
     for (const f of this.fenceMap.values()) result.push(f.obstacle);
-    for (const g of this.gateMap.values()) result.push(g.obstacles[0], g.obstacles[1]);
+    for (const g of this.gateMap.values()) {
+      result.push(...g.obstacles);
+      if (g.locked) result.push(g.closedObstacle);
+    }
     return result;
   }
 
@@ -921,6 +985,7 @@ export class PastureFences {
         x2: Number(g.x2.toFixed(3)),
         z2: Number(g.z2.toFixed(3)),
         seed: g.seed,
+        locked: g.locked || undefined,
       });
     }
     return { fences, gates };
@@ -960,29 +1025,31 @@ export class PastureFences {
         }
       }
 
-      // 检测门洞附近是否有小羊经过
-      const nx = Math.sin(g.yaw);
-      const nz = Math.cos(g.yaw);
-      let nearestDistSq = 1.22 * 1.22;
-      let nearestSide = 0;
-
-      for (const s of sheepPositions) {
-        const dx = s.x - g.midX;
-        const dz = s.z - g.midZ;
-        const dSq = dx * dx + dz * dz;
-        if (dSq < nearestDistSq) {
-          nearestDistSq = dSq;
-          // 羊在 +Z 法线侧时向 -Z 推开（正角），反之向 +Z 推开（负角）
-          nearestSide = dx * nx + dz * nz >= 0 ? 1 : -1;
-        }
-      }
-
       let targetSwing = 0;
-      if (nearestSide !== 0) {
-        targetSwing = nearestSide * 1.18;
-      } else if (g.manualPulseTimer > 0) {
-        g.manualPulseTimer = Math.max(0, g.manualPulseTimer - clampedDt);
-        targetSwing = g.manualPulseDir * 1.12;
+      if (!g.locked) {
+        // 检测门洞附近是否有小羊经过
+        const nx = Math.sin(g.yaw);
+        const nz = Math.cos(g.yaw);
+        let nearestDistSq = 1.22 * 1.22;
+        let nearestSide = 0;
+
+        for (const s of sheepPositions) {
+          const dx = s.x - g.midX;
+          const dz = s.z - g.midZ;
+          const dSq = dx * dx + dz * dz;
+          if (dSq < nearestDistSq) {
+            nearestDistSq = dSq;
+            // 羊在 +Z 法线侧时向 -Z 推开（正角），反之向 +Z 推开（负角）
+            nearestSide = dx * nx + dz * nz >= 0 ? 1 : -1;
+          }
+        }
+
+        if (nearestSide !== 0) {
+          targetSwing = nearestSide * 1.18;
+        } else if (g.manualPulseTimer > 0) {
+          g.manualPulseTimer = Math.max(0, g.manualPulseTimer - clampedDt);
+          targetSwing = g.manualPulseDir * 1.12;
+        }
       }
 
       g.swingSpring.setTarget(targetSwing);
@@ -1006,6 +1073,7 @@ export class PastureFences {
     this.fenceMap.clear();
     this.gateMap.clear();
     this.hingeMat.dispose();
+    this.lockMat.dispose();
   }
 }
 

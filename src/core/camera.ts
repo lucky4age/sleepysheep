@@ -25,6 +25,8 @@ export interface PastureCameraOptions {
   maxDistance?: number;
   panBounds?: PanBounds;
   /** 可选自定义注视点安全区约束（如按实际不规则岛屿轮廓回夹，防止拖到空白区）。 */
+  /** 用户开始中键平移或双击复位时回调（用于退出小羊跟踪模式，不抢镜头）。 */
+  onUserPan?: () => void;
   clampTarget?: (x: number, z: number) => { x: number; z: number };
   /** 左键旋转准入钩子，供后续 Step 1.4 命中检测解耦。 */
   canStartOrbit?: (event: PointerEvent) => boolean;
@@ -70,6 +72,7 @@ export class PastureCamera {
   private readonly maxDistance: number;
   private readonly canStartOrbit?: (event: PointerEvent) => boolean;
   private readonly canStartPan?: (event: PointerEvent) => boolean;
+  private readonly onUserPan?: () => void;
   private readonly clampTargetFn?: (x: number, z: number) => { x: number; z: number };
 
   private panBounds: PanBounds;
@@ -114,6 +117,7 @@ export class PastureCamera {
     };
     this.canStartOrbit = options.canStartOrbit;
     this.canStartPan = options.canStartPan;
+    this.onUserPan = options.onUserPan;
     this.clampTargetFn = options.clampTarget;
 
     this.camera = new THREE.PerspectiveCamera(this.fov, options.aspect, 0.1, 1000);
@@ -233,17 +237,27 @@ export class PastureCamera {
   }
 
   /**
-   * 平滑引导镜头聚焦到世界坐标 (x, z)，可选同时调整推拉距离。
-   * 目标点夹紧到当前平移边界与岛屿安全区内、距离夹紧到 [minDistance, maxDistance]；
-   * 仅设置弹簧目标，用户左键旋转 / 中键平移 / 滚轮缩放仍可随时打断。
+   * 将镜头平滑聚焦到指定世界坐标（不锁死，随时可被玩家拖拽或滚轮打断）。
+   * 复用边界钳制逻辑夹紧注视点；显式传入 preferredDistance 时按该距离平滑缩放，
+   * 否则当镜头较远（target > 11）时柔和拉近到 8.5，便于近看聚焦目标。
    */
-  focusOn(x: number, z: number, distance?: number): void {
+  focusOn(x: number, z: number, preferredDistance?: number): void {
+    const clamped = this.clampToSafeTarget(x, z);
+    this.targetSpring.setTarget(clamped.x, clamped.z);
+    if (typeof preferredDistance === 'number' && Number.isFinite(preferredDistance)) {
+      const clampedDist = THREE.MathUtils.clamp(preferredDistance, this.minDistance, this.maxDistance);
+      this.distanceSpring.setTarget(clampedDist);
+    } else if (this.distanceSpring.target > 11) {
+      this.distanceSpring.setTarget(
+        THREE.MathUtils.clamp(Math.min(this.distanceSpring.target, 8.5), this.minDistance, this.maxDistance),
+      );
+    }
+  }
+
+  /** 持续跟踪目标世界坐标（仅更新注视点，保留玩家自由缩放与 360° 旋转）。 */
+  followPoint(x: number, z: number): void {
     const safe = this.clampToSafeTarget(x, z);
     this.targetSpring.setTarget(safe.x, safe.z);
-    if (typeof distance === 'number' && Number.isFinite(distance)) {
-      const clampedDist = THREE.MathUtils.clamp(distance, this.minDistance, this.maxDistance);
-      this.distanceSpring.setTarget(clampedDist);
-    }
   }
 
   dispose(): void {
@@ -292,12 +306,14 @@ export class PastureCamera {
       ) {
         this.lastMiddleDownTime = 0;
         event.preventDefault();
+        this.onUserPan?.();
         this.resetView();
         return;
       }
       this.lastMiddleDownTime = now;
       this.lastMiddleDownX = event.clientX;
       this.lastMiddleDownY = event.clientY;
+      this.onUserPan?.();
       mode = 'pan';
     } else {
       return;

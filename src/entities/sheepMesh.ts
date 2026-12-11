@@ -57,6 +57,7 @@ export interface SheepPoseInput {
   inAirKick: number;
   expression: SheepExpression;
   woolTremble?: number;
+  lieDown?: number;
 }
 
 const clamp = THREE.MathUtils.clamp;
@@ -652,6 +653,7 @@ export class SheepMesh {
   private rubTargetStrength = 0;
   private readonly random: () => number;
   private readonly phase: number;
+  private interactionLieDown = 0;
   private blinkIn: number;
   private happy = 0;
   private sleepy = 0;
@@ -968,12 +970,25 @@ export class SheepMesh {
     this.rubTargetStrength = clamp(strength, 0, 1);
   }
 
+  /** Retain the wake-up blend while pointer poses own the rest of the rig. */
+  setInteractionLieDown(lieDown: number): void {
+    this.interactionLieDown = lieDown;
+  }
+
   applyPose(pose: SheepPoseInput) {
     const t = pose.elapsed, cycle = pose.walkCycle, speed = clamp(pose.walkSpeed, 0, 1.4);
     const lift = Math.max(0, pose.liftHeight), kick = clamp(pose.inAirKick, 0, 1);
     const stretch = clamp(pose.squashY, 0.35, 2.5), width = 1 / Math.sqrt(stretch);
-    this.bodyGroup.scale.set(width, stretch, width);
-    this.bodyGroup.position.y = lift + Math.abs(Math.sin(cycle)) * 0.009 * speed;
+    const lie = clamp(pose.lieDown ?? this.interactionLieDown, 0, 1);
+    if (lie > 0.001) {
+      const breathe = Math.sin(t * 2.1 + this.phase) * 0.016 * lie;
+      const bodyWidth = width * (1 + 0.045 * lie + breathe * 0.6);
+      this.bodyGroup.scale.set(bodyWidth, stretch * (1 - 0.06 * lie - breathe * 0.4), bodyWidth);
+      this.bodyGroup.position.y = lift + Math.abs(Math.sin(cycle)) * 0.009 * speed * (1 - lie) - 0.118 * lie + breathe;
+    } else {
+      this.bodyGroup.scale.set(width, stretch, width);
+      this.bodyGroup.position.y = lift + Math.abs(Math.sin(cycle)) * 0.009 * speed;
+    }
     // The neck reaches out of the chest as the muzzle approaches the grass.
     const reach = THREE.MathUtils.smoothstep(pose.headPitch, 0.15, 1.55);
     this.headGroup.position.set(0, 0.385 - 0.091 * reach, 0.134 + 0.048 * reach);
@@ -981,9 +996,12 @@ export class SheepMesh {
       pose.headYaw, pose.headRoll, 'YXZ');
     for (let i = 0; i < 4; i++) {
       const diagonal = i === 0 || i === 3 ? 1 : -1;
-      this.legPivots[i].rotation.x = diagonal * Math.sin(cycle) * speed * 0.54
+      const stride = diagonal * Math.sin(cycle) * speed * 0.54
         + kick * (0.18 + 0.40 * Math.sin(t * 11 + i * 1.9 + this.phase))
         + (i < 2 ? 0.35 : -0.30) * Math.min(lift * 3, 1);
+      this.legPivots[i].rotation.x = lie > 0.001
+        ? THREE.MathUtils.lerp(stride, i < 2 ? -1.15 : 1.10, lie)
+        : stride;
     }
     const flutter = 0.085 * speed * Math.sin(2 * cycle - 0.65)
       + (0.22 * pose.earBounce + 0.10 * kick) * Math.sin(t * 13 + this.phase);
@@ -997,7 +1015,7 @@ export class SheepMesh {
 
     const fade = 1 / (1 + 1.7 * lift);
     this.groundShadow.material.uniforms.opacity.value = 0.24 * fade;
-    this.groundShadow.scale.setScalar(0.73 + 0.27 * fade);
+    this.groundShadow.scale.setScalar((0.73 + 0.27 * fade) * (1 + 0.12 * lie));
     this.groundShadow.position.set(0.055 * (1 - fade), 0.018, -0.027 * (1 - fade));
 
     const dt = Math.max(0, pose.dt), ease = 1 - Math.exp(-15 * dt);

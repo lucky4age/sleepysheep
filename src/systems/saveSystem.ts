@@ -92,6 +92,7 @@ export interface SavedFenceGate {
   x2: number;
   z2: number;
   seed?: number;
+  locked?: boolean;
 }
 
 export interface SaveSettings {
@@ -741,7 +742,9 @@ function sanitizeFenceSegment(raw: unknown): SavedFenceSegment | null {
 }
 
 function sanitizeFenceGate(raw: unknown): SavedFenceGate | null {
-  return sanitizeFenceLine(raw);
+  const gate = sanitizeFenceLine(raw);
+  if (!gate) return null;
+  return (raw as Record<string, unknown>).locked === true ? { ...gate, locked: true } : gate;
 }
 
 function sanitizeTimeMode(raw: unknown): TimeMode {
