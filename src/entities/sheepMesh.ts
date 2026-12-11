@@ -580,11 +580,16 @@ function earGeometry(outer: THREE.Color, inner: THREE.Color) {
 
 function legGeometry(hind: boolean) {
   return loft([
-    [0.019, 0, 0, 0], [0.005, 0.041, 0.046, 0], [-0.032, 0.048, 0.054, 0],
+    [0.088, 0, 0, 0],
+    [0.072, 0.042, 0.046, hind ? 0.006 : -0.006],
+    [0.040, 0.049, 0.055, hind ? 0.004 : -0.004],
+    [0.005, 0.050, 0.056, 0],
+    [-0.032, 0.048, 0.054, 0],
     [-0.071, 0.040, 0.043, hind ? 0.012 : 0.006],
     [-0.108, 0.033, 0.035, hind ? -0.010 : 0.001],
     [-0.135, 0.031, 0.036, hind ? -0.016 : -0.005],
-    [-0.160, 0.027, 0.029, -0.003], [-0.184, 0.031, 0.033, 0.003],
+    [-0.160, 0.027, 0.029, -0.003],
+    [-0.184, 0.031, 0.033, 0.003],
     [-0.194, 0, 0, 0.004],
   ], 9);
 }
@@ -712,6 +717,12 @@ export class SheepMesh {
     };
     const fleeceGeo = fleeceGeometry(this.random);
     const trunk = part(this.woolGroup, fleeceGeo, fleece, 0, 0, 0);
+    // 贴身短绒内芯：固定包覆四肢根部、脖颈与尾根，确保剪毛后（growth -> 0）绝不露缝穿帮。
+    const innerGeo = new THREE.SphereGeometry(1, 18, 14);
+    const innerColors = new Float32Array(innerGeo.attributes.position.count * 3);
+    innerColors.fill(1);
+    innerGeo.setAttribute('color', new THREE.BufferAttribute(innerColors, 3));
+    part(this.bodyGroup, innerGeo, fleece, 0, 0.312, -0.034, 0.162, 0.142, 0.236, false);
     const tail = fleeceGeometry(this.random, 8, 2);
     const pom = part(this.tailPivot, tail, fleece, 0, 0.018, -0.051, 0.33, 0.36, 0.25);
     const face = felt(suede.color, false, { value: 0.078 });
@@ -954,7 +965,8 @@ export class SheepMesh {
     const furStageMul = isLamb ? THREE.MathUtils.lerp(0.58, 0.94, this.growthProgress) : 1;
     const fluff = THREE.MathUtils.lerp(1, this.breedFluffBoost, isLamb ? this.growthProgress : 1);
     this.furLength.value = (0.008 + 0.024 * this.growth) * furStageMul * fluff;
-    this.woolGroup.scale.setScalar((0.78 + 0.48 * this.growth) * (0.94 + 0.06 * fluff));
+    this.woolGroup.scale.setScalar((0.85 + 0.41 * this.growth) * (0.94 + 0.06 * fluff));
+    this.tailPivot.position.z = THREE.MathUtils.lerp(-0.258, -0.322, this.growth);
     this.sheen.value = 0.065 + 0.045 * this.growth;
   }
 
@@ -980,25 +992,36 @@ export class SheepMesh {
     const lift = Math.max(0, pose.liftHeight), kick = clamp(pose.inAirKick, 0, 1);
     const stretch = clamp(pose.squashY, 0.35, 2.5), width = 1 / Math.sqrt(stretch);
     const lie = clamp(pose.lieDown ?? this.interactionLieDown, 0, 1);
+    const groundContact = clamp(1 - lift * 6, 0, 1) * (1 - lie);
+    const stepBob = Math.abs(Math.sin(cycle)) * 0.015 * speed * groundContact;
     if (lie > 0.001) {
       const breathe = Math.sin(t * 2.1 + this.phase) * 0.016 * lie;
       const bodyWidth = width * (1 + 0.045 * lie + breathe * 0.6);
       this.bodyGroup.scale.set(bodyWidth, stretch * (1 - 0.06 * lie - breathe * 0.4), bodyWidth);
-      this.bodyGroup.position.y = lift + Math.abs(Math.sin(cycle)) * 0.009 * speed * (1 - lie) - 0.118 * lie + breathe;
+      this.bodyGroup.position.y = lift + stepBob - 0.118 * lie + breathe;
     } else {
       this.bodyGroup.scale.set(width, stretch, width);
-      this.bodyGroup.position.y = lift + Math.abs(Math.sin(cycle)) * 0.009 * speed;
+      this.bodyGroup.position.y = lift + stepBob;
     }
+    // 扎实踩地的轻微重心左右摇摆与前后微倾，消除贴地漂浮感。
+    this.bodyGroup.rotation.z = Math.sin(cycle) * 0.042 * speed * groundContact;
+    this.bodyGroup.rotation.x = Math.sin(2 * cycle - 0.4) * 0.020 * speed * groundContact;
     // The neck reaches out of the chest as the muzzle approaches the grass.
     const reach = THREE.MathUtils.smoothstep(pose.headPitch, 0.15, 1.55);
     this.headGroup.position.set(0, 0.385 - 0.091 * reach, 0.134 + 0.048 * reach);
-    this.headGroup.rotation.set(pose.headPitch + Math.sin(2 * cycle) * speed * 0.035,
+    this.headGroup.rotation.set(pose.headPitch + Math.sin(2 * cycle) * speed * 0.04,
       pose.headYaw, pose.headRoll, 'YXZ');
     for (let i = 0; i < 4; i++) {
-      const diagonal = i === 0 || i === 3 ? 1 : -1;
-      const stride = diagonal * Math.sin(cycle) * speed * 0.54
+      const diagonal = i === 0 || i === 3 ? 0 : Math.PI;
+      const hindLag = i >= 2 ? -0.26 : 0;
+      const legPhase = cycle + diagonal + hindLag;
+      const swing = Math.sin(legPhase);
+      const liftPhase = Math.max(0, Math.cos(legPhase));
+      const stride = swing * speed * 0.60
         + kick * (0.18 + 0.40 * Math.sin(t * 11 + i * 1.9 + this.phase))
         + (i < 2 ? 0.35 : -0.30) * Math.min(lift * 3, 1);
+      const stepLift = liftPhase * 0.026 * Math.min(speed, 1.15) * groundContact;
+      this.legPivots[i].position.y = 0.216 + stepLift;
       this.legPivots[i].rotation.x = lie > 0.001
         ? THREE.MathUtils.lerp(stride, i < 2 ? -1.15 : 1.10, lie)
         : stride;

@@ -245,12 +245,22 @@ export class EcologyField {
     };
   }
 
-  findBestSpot(
-    originX: number, originZ: number, weights: EcologyQueryWeights, options: EcologyQueryOptions = {},
-  ): { x: number; z: number; score: number } | null {
+  /**
+   * 扫描牧场返回最多 `limit` 个空间分散的高分候选点（默认彼此间距 >= 1.4m），
+   * 供 AI 进一步按 A* 真实步行距离择优，避免只看直线距离绕远路。
+   */
+  findTopSpots(
+    originX: number,
+    originZ: number,
+    weights: EcologyQueryWeights,
+    options: EcologyQueryOptions = {},
+    limit = 4,
+    minSeparation = 1.4,
+  ): Array<{ x: number; z: number; score: number; rawScore: number }> {
     const { excludeSheepId, minDist = 0, maxDist = Infinity, requireDry, nearWaterBank, predicate, random = Math.random } = options;
     const { forage = 0, moisture = 0, shelter = 0, novelty = 0, enclosure = 0, distancePenalty = 0.035, avoidCrowd = 0 } = weights;
-    const best: Array<{ x: number; z: number; score: number }> = [];
+    const best: Array<{ x: number; z: number; score: number; rawScore: number }> = [];
+    const sep2 = minSeparation * minSeparation;
     for (let i = 0; i < TOTAL_CELLS; i++) {
       if ((requireDry || nearWaterBank) && !this.dryLand[i]) continue;
       const x = cellX(i % ECOLOGY_COLS);
@@ -261,18 +271,43 @@ export class EcologyField {
       if (nearWaterBank && this.field.getStreamDistance(x, z) > this.field.streamHalfWidth + 1.45) continue;
       if (predicate && !predicate(x, z)) continue;
       const crowd = novelty || avoidCrowd ? this.crowdAt(x, z, excludeSheepId) : 0;
-      const score = forage * clamp(this.staticForage[i] + 0.72 * this.grassLush[i] * this.dryLand[i], 0, 1)
+      const rawScore = forage * clamp(this.staticForage[i] + 0.72 * this.grassLush[i] * this.dryLand[i], 0, 1)
         + moisture * this.baseMoisture[i]
         + shelter * clamp(this.staticShelter[i], 0, 1)
         + novelty * clamp(this.staticNovelty[i] + this.hotspotNovelty(x, z) + 0.18 * crowd, 0, 1)
-        + enclosure * this.enclosureField[i] - distancePenalty * distance - avoidCrowd * crowd
+        + enclosure * this.enclosureField[i] - avoidCrowd * crowd
         + 0.006 * (random() - 0.5);
-      if (best.length === 4 && score <= best[3].score) continue;
-      best.push({ x, z, score });
+      const score = rawScore - distancePenalty * distance;
+
+      // 同一片区域内只保留最高分格，保证返回的多候选点覆盖不同方向/岸边/草坡。
+      let merged = false;
+      for (let j = 0; j < best.length; j++) {
+        const dx = best[j].x - x;
+        const dz = best[j].z - z;
+        if (dx * dx + dz * dz < sep2) {
+          if (score > best[j].score) {
+            best[j] = { x, z, score, rawScore };
+            best.sort((a, b) => b.score - a.score);
+          }
+          merged = true;
+          break;
+        }
+      }
+      if (merged) continue;
+      if (best.length >= limit && score <= best[best.length - 1].score) continue;
+      best.push({ x, z, score, rawScore });
       best.sort((a, b) => b.score - a.score);
-      if (best.length > 4) best.pop();
+      if (best.length > limit) best.pop();
     }
+    return best;
+  }
+
+  findBestSpot(
+    originX: number, originZ: number, weights: EcologyQueryWeights, options: EcologyQueryOptions = {},
+  ): { x: number; z: number; score: number } | null {
+    const best = this.findTopSpots(originX, originZ, weights, options, 4, 1.4);
     if (best.length === 0) return null;
+    const random = options.random ?? Math.random;
     const chances = best.map(spot => Math.exp((spot.score - best[0].score) / 0.12));
     let roll = random() * chances.reduce((sum, chance) => sum + chance, 0);
     for (let i = 0; i < best.length - 1; i++) {
