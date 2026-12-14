@@ -2,6 +2,8 @@
 
 A cozy 3D miniature sheep pasture diorama and micro-ecology sandbox built with **Three.js**, **TypeScript**, **Vite**, and **Recast/Detour** navigation.
 
+![SleepySheep Miniature Pasture Preview](./docs/assets/preview.png)
+
 > **Core philosophy:** *"The land has feelings, sheep follow their instincts, and their behavior reshapes the land."*
 
 ---
